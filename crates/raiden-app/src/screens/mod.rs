@@ -1,0 +1,21 @@
+use bevy::prelude::*;
+
+mod home;
+mod safety_gate;
+mod workout_preview;
+
+/// Top-level UI screens. The workout session state machine (sets, rests,
+/// reps) will be added inside `Screen::WorkoutPreview` in later milestones.
+#[derive(States, Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub enum Screen {
+    #[default]
+    SafetyGate,
+    Home,
+    WorkoutPreview,
+}
+
+pub fn plugin(app: &mut App) {
+    safety_gate::plugin(app);
+    home::plugin(app);
+    workout_preview::plugin(app);
+}
