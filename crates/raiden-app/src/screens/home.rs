@@ -203,7 +203,7 @@ fn spawn_exercise_card(parent: &mut ChildSpawnerCommands<'_>, target_reps: u8, r
                  session: Res<AppSession>,
                  mut next_screen: ResMut<NextState<Screen>>| {
                     if session.can_start_workout() {
-                        next_screen.set(Screen::WorkoutPreview);
+                        next_screen.set(Screen::Demonstration);
                     } else {
                         next_screen.set(Screen::SafetyGate);
                     }

@@ -3,6 +3,7 @@ resolver = "3"
 members = [
     "crates/raiden-domain",
     "crates/raiden-store",
+    "crates/raiden-avatar",
     "crates/raiden-app",
 ]
 
@@ -14,11 +15,18 @@ rust-version = "1.97.1"
 [workspace.dependencies]
 bevy = { version = "0.20.1", default-features = false, features = [
     "ui",
+    "bevy_gltf",
+    "bevy_pbr",
+    "bevy_light",
+    "bevy_camera",
+    "bevy_animation",
     "system_font_discovery",
     "complex_script_segmentation",
 ] }
 raiden-domain = { path = "crates/raiden-domain" }
 raiden-store = { path = "crates/raiden-store" }
+raiden-avatar = { path = "crates/raiden-avatar" }
+rfd = { version = "0.15", default-features = false }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 tempfile = "3"

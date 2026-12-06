@@ -1,6 +1,8 @@
+use bevy::asset::AssetPlugin;
 use bevy::prelude::*;
 use raiden_store::{LoadStatus, SessionStore};
 
+use crate::avatar::{AvatarAssetCache, AvatarPlugin, AvatarState};
 use crate::screens;
 use crate::session::{self, AppSession, SaveStatus, SessionStoreResource};
 use crate::{font, theme, ui};
@@ -18,22 +20,42 @@ pub fn run() {
         SaveStatus::Idle
     };
 
+    // Avatar bytes are validated and copied into this directory before Bevy
+    // loads them. Making it the asset root means user models never need to be
+    // placed inside the installation or source tree.
+    let avatar_cache = AvatarAssetCache::prepare();
+    let asset_root = avatar_cache
+        .as_ref()
+        .map(AvatarAssetCache::asset_root_string)
+        .unwrap_or_else(|| "assets".to_string());
+    if avatar_cache.is_none() {
+        warn!("无法创建本地角色缓存，示范将使用内置资源路径。");
+    }
+
     let mut app = App::new();
-    app.add_plugins(DefaultPlugins.set(WindowPlugin {
-        primary_window: Some(Window {
-            title: "Raiden Health · 哑铃高脚杯深蹲".to_string(),
-            resolution: (1180, 820).into(),
-            resizable: true,
-            ..default()
-        }),
-        ..default()
-    }))
+    app.add_plugins(
+        DefaultPlugins
+            .set(WindowPlugin {
+                primary_window: Some(Window {
+                    title: "Raiden Health · 哑铃高脚杯深蹲".to_string(),
+                    resolution: (1180, 820).into(),
+                    resizable: true,
+                    ..default()
+                }),
+                ..default()
+            })
+            .set(AssetPlugin {
+                file_path: asset_root,
+                ..default()
+            }),
+    )
     .insert_resource(ClearColor(theme::BACKGROUND))
     .insert_resource(SessionStoreResource(store))
     .insert_resource(app_session)
     .insert_resource(initial_save_status)
+    .insert_resource(AvatarState::with_cache(avatar_cache))
     .insert_state(initial_screen)
-    .add_plugins(RaidenUiPlugin)
+    .add_plugins((RaidenUiPlugin, AvatarPlugin))
     .add_systems(Startup, (setup_camera, font::log_font_availability));
 
     match outcome.status {
