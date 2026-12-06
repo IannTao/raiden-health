@@ -24,7 +24,7 @@ date: 2026-12-06
 
 | 候选 | 体积 | 授权/来源 | 结论 |
 | --- | --- | --- | --- |
-| `vits-icefall-zh-aishell3`（本仓库采用） | `model.onnx` 30,482,262 B ≈ 29.1 MiB；7 个必需文件合计约 31.6 MiB | icefall（Apache-2.0）+ AISHELL-3 语料（Apache-2.0） | **采用**：单文件在 30 MiB 内，直接提交；174 个说话人，输出 8 kHz |
+| `vits-icefall-zh-aishell3`（本仓库采用） | `model.onnx` 30,482,262 B ≈ 29.1 MiB；7 个必需文件合计约 31.2 MiB | icefall（Apache-2.0）+ AISHELL-3 语料（Apache-2.0） | **采用**：单文件在 30 MiB 内，直接提交；174 个说话人，输出 8 kHz |
 | `vits-zh-aishell3` 的 `vits-aishell3.int8.onnx` | 39.9 MB | 同上，22.05 kHz | 放弃：单文件超过 30 MB 预算，且需额外转换/校验 |
 | Piper `zh_CN-xiao_ya-medium-int8` | 模型 18.6 MB | 模型卡注明数据集 BZNSYP **非商用** | 放弃：不满足商用硬门槛 |
 | Piper `zh_CN-chaowen-medium-int8` | 模型 18.6 MB | 数据集 CC0，但模型卡写明由 Xiao Ya 微调，许可链不清 | 放弃：商用授权无法明确核实 |

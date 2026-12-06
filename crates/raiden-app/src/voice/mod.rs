@@ -331,15 +331,36 @@ fn sync_mute_buttons(
         ("声音：开", theme::TEXT_PRIMARY)
     };
     for (mut text, mut text_color) in &mut labels {
-        **text = label.to_string();
-        text_color.0 = color;
+        if text.as_str() != label {
+            **text = label.to_string();
+        }
+        if text_color.0 != color {
+            text_color.0 = color;
+        }
     }
 }
 
+type StatusSignature = (VoiceEngineKind, bool, Option<String>);
+
 fn sync_voice_status(
     voice: Res<VoiceRuntime>,
+    mut last: Local<Option<(StatusSignature, String)>>,
     mut labels: Query<(&mut Text, &mut TextColor), With<VoiceStatusText>>,
 ) {
+    let signature = (voice.engine_kind(), voice.is_muted(), voice.notice.clone());
+    let cached = last
+        .as_ref()
+        .filter(|(cached_signature, _)| *cached_signature == signature)
+        .map(|(_, label)| label.as_str());
+
+    let needs_update = match cached {
+        Some(label) => labels.iter().any(|(text, _)| text.as_str() != label),
+        None => true,
+    };
+    if !needs_update {
+        return;
+    }
+
     let label = voice.status_label();
     let color = match voice.engine_kind() {
         VoiceEngineKind::Unavailable => theme::WARNING,
@@ -349,6 +370,7 @@ fn sync_voice_status(
         **text = label.clone();
         text_color.0 = color;
     }
+    *last = Some((signature, label));
 }
 
 /// Compact global mute button. Used on both the home and demonstration screens.

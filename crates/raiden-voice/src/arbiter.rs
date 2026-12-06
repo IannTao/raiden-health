@@ -228,6 +228,11 @@ mod tests {
             0,
             "nothing may be stopped or restarted"
         );
+        assert_eq!(
+            recorder.active_utterances(),
+            1,
+            "exactly one utterance may be active"
+        );
         assert_eq!(arbiter.dropped_count(), 8);
         assert_eq!(arbiter.current_id(), Some(CueId::new(1)));
         assert_eq!(
@@ -278,6 +283,7 @@ mod tests {
         assert_eq!(arbiter.current_id(), Some(CueId::new(2)));
         assert_eq!(recorder.speak_count(), 2);
         assert_eq!(recorder.stop_count(), 1);
+        assert_eq!(recorder.active_utterances(), 1);
     }
 
     #[test]
@@ -311,6 +317,7 @@ mod tests {
             SubmitOutcome::Started(_)
         ));
         assert_eq!(recorder.speak_count(), 2);
+        assert_eq!(recorder.active_utterances(), 1);
     }
 
     #[test]
