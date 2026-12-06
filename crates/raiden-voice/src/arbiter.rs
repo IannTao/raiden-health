@@ -1,0 +1,375 @@
+//! Anti-overlap / mute / preemption state machine.
+//!
+//! The arbiter never queues a cue. While a cue is speaking:
+//!
+//! - a cue with the same or lower priority is dropped;
+//! - a strictly higher-priority cue stops the current one and starts
+//!   immediately (one stop, one start, no overlap).
+//!
+//! Muting stops the current cue immediately and suppresses every later cue
+//! until unmuted. Unmuting does not replay the interrupted sentence; the next
+//! newly arriving cue starts normally.
+
+use crate::coach::{CueId, CuePriority, SpeechCue, VoiceCoach};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DropReason {
+    /// The global mute switch is on.
+    Muted,
+    /// Another cue is speaking and the new one is not more important.
+    Busy,
+    /// The text was empty or only whitespace.
+    EmptyText,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StopReason {
+    Muted,
+    Skipped,
+    EngineFallback,
+    Shutdown,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SubmitOutcome {
+    /// Nothing was speaking; the cue started.
+    Started(CueId),
+    /// A lower-priority cue was stopped to let this one start.
+    Preempted { started: CueId, stopped: CueId },
+    /// The cue did not reach the backend.
+    Dropped(DropReason),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct ActiveCue {
+    id: CueId,
+    priority: CuePriority,
+}
+
+/// Owns the "is speaking / muted / drop or preempt" decision and the backend.
+///
+/// `C` is the backend; production uses the app's neural-or-system engine and
+/// tests use [`crate::RecordingCoach`]. The important part is that the state
+/// machine has no Bevy, audio-device or OS dependency.
+pub struct CueArbiter<C: VoiceCoach> {
+    coach: C,
+    next_id: u64,
+    muted: bool,
+    current: Option<ActiveCue>,
+    dropped: u64,
+}
+
+impl<C: VoiceCoach> CueArbiter<C> {
+    pub fn new(coach: C) -> Self {
+        Self {
+            coach,
+            next_id: 1,
+            muted: false,
+            current: None,
+            dropped: 0,
+        }
+    }
+
+    pub fn coach(&self) -> &C {
+        &self.coach
+    }
+
+    pub fn coach_mut(&mut self) -> &mut C {
+        &mut self.coach
+    }
+
+    pub fn is_muted(&self) -> bool {
+        self.muted
+    }
+
+    pub fn is_speaking(&self) -> bool {
+        self.current.is_some()
+    }
+
+    pub fn current_id(&self) -> Option<CueId> {
+        self.current.map(|active| active.id)
+    }
+
+    pub fn current_priority(&self) -> Option<CuePriority> {
+        self.current.map(|active| active.priority)
+    }
+
+    pub fn dropped_count(&self) -> u64 {
+        self.dropped
+    }
+
+    /// Changes the global mute state.
+    ///
+    /// Returns the cue that was stopped because of the transition to muted,
+    /// if any. Unmuting never resumes an interrupted sentence.
+    pub fn set_muted(&mut self, muted: bool) -> Option<CueId> {
+        if self.muted == muted {
+            return None;
+        }
+        self.muted = muted;
+        if muted {
+            self.stop_current(StopReason::Muted)
+        } else {
+            None
+        }
+    }
+
+    /// Flips mute and returns the new state.
+    pub fn toggle_muted(&mut self) -> bool {
+        let next = !self.muted;
+        self.set_muted(next);
+        next
+    }
+
+    /// Offers a cue to the coach.
+    pub fn submit(&mut self, text: impl Into<String>, priority: CuePriority) -> SubmitOutcome {
+        let text = text.into();
+        if text.trim().is_empty() {
+            self.dropped += 1;
+            return SubmitOutcome::Dropped(DropReason::EmptyText);
+        }
+        if self.muted {
+            self.dropped += 1;
+            return SubmitOutcome::Dropped(DropReason::Muted);
+        }
+
+        let id = CueId::new(self.next_id);
+        self.next_id += 1;
+
+        if let Some(current) = self.current {
+            if priority <= current.priority {
+                self.dropped += 1;
+                return SubmitOutcome::Dropped(DropReason::Busy);
+            }
+
+            self.coach.stop();
+            self.current = None;
+            self.start(id, text, priority);
+            return SubmitOutcome::Preempted {
+                started: id,
+                stopped: current.id,
+            };
+        }
+
+        self.start(id, text, priority);
+        SubmitOutcome::Started(id)
+    }
+
+    /// Reports that playback of `id` finished.
+    ///
+    /// Returns `false` for a stale completion (the cue was already stopped or
+    /// replaced), so a late synthesis/playback result can never clear the
+    /// state of a newer cue.
+    pub fn finish(&mut self, id: CueId) -> bool {
+        if self.current.is_some_and(|active| active.id == id) {
+            self.current = None;
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Lets the backend report completion (used by the system-TTS fallback).
+    pub fn poll_finished(&mut self) -> Option<CueId> {
+        let id = self.coach.poll_finished()?;
+        if self.finish(id) { Some(id) } else { None }
+    }
+
+    /// Stops the current cue immediately (skip, exit, engine fallback).
+    pub fn stop(&mut self, _reason: StopReason) -> Option<CueId> {
+        self.stop_current(_reason)
+    }
+
+    fn start(&mut self, id: CueId, text: String, priority: CuePriority) {
+        self.current = Some(ActiveCue { id, priority });
+        self.coach.speak(&SpeechCue::new(id, text, priority));
+    }
+
+    fn stop_current(&mut self, _reason: StopReason) -> Option<CueId> {
+        let active = self.current.take()?;
+        self.coach.stop();
+        Some(active.id)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::recording::{CoachCall, RecordingCoach};
+
+    fn low(text: &str) -> (&str, CuePriority) {
+        (text, CuePriority::Low)
+    }
+
+    #[test]
+    fn low_priority_cues_are_dropped_while_speaking_and_never_queued() {
+        let coach = RecordingCoach::default();
+        let recorder = coach.clone();
+        let mut arbiter = CueArbiter::new(coach);
+
+        let (text, priority) = low("第一句");
+        assert!(matches!(
+            arbiter.submit(text, priority),
+            SubmitOutcome::Started(_)
+        ));
+
+        for index in 0..8 {
+            let (text, priority) = low("后续提示");
+            assert_eq!(
+                arbiter.submit(text, priority),
+                SubmitOutcome::Dropped(DropReason::Busy),
+                "cue {index} must be dropped"
+            );
+        }
+
+        assert_eq!(recorder.speak_count(), 1, "only one utterance may start");
+        assert_eq!(
+            recorder.stop_count(),
+            0,
+            "nothing may be stopped or restarted"
+        );
+        assert_eq!(arbiter.dropped_count(), 8);
+        assert_eq!(arbiter.current_id(), Some(CueId::new(1)));
+        assert_eq!(
+            recorder.calls(),
+            vec![CoachCall::Speak {
+                id: CueId::new(1),
+                text: "第一句".to_string(),
+                priority: CuePriority::Low,
+            }]
+        );
+    }
+
+    #[test]
+    fn a_more_important_cue_preempts_once_without_overlap() {
+        let coach = RecordingCoach::default();
+        let recorder = coach.clone();
+        let mut arbiter = CueArbiter::new(coach);
+
+        arbiter.submit("普通提示", CuePriority::Low);
+        assert_eq!(
+            arbiter.submit("安全提示", CuePriority::Critical),
+            SubmitOutcome::Preempted {
+                started: CueId::new(2),
+                stopped: CueId::new(1),
+            }
+        );
+        assert_eq!(
+            arbiter.submit("再来一条", CuePriority::Normal),
+            SubmitOutcome::Dropped(DropReason::Busy)
+        );
+
+        assert_eq!(
+            recorder.calls(),
+            vec![
+                CoachCall::Speak {
+                    id: CueId::new(1),
+                    text: "普通提示".to_string(),
+                    priority: CuePriority::Low,
+                },
+                CoachCall::Stop,
+                CoachCall::Speak {
+                    id: CueId::new(2),
+                    text: "安全提示".to_string(),
+                    priority: CuePriority::Critical,
+                },
+            ]
+        );
+        assert_eq!(arbiter.current_id(), Some(CueId::new(2)));
+        assert_eq!(recorder.speak_count(), 2);
+        assert_eq!(recorder.stop_count(), 1);
+    }
+
+    #[test]
+    fn mute_stops_immediately_and_suppresses_every_later_cue() {
+        let coach = RecordingCoach::default();
+        let recorder = coach.clone();
+        let mut arbiter = CueArbiter::new(coach);
+
+        arbiter.submit("正在播报", CuePriority::Low);
+        assert_eq!(arbiter.set_muted(true), Some(CueId::new(1)));
+        assert!(arbiter.is_muted());
+        assert!(!arbiter.is_speaking());
+        assert_eq!(recorder.calls().last(), Some(&CoachCall::Stop));
+
+        for _ in 0..5 {
+            assert_eq!(
+                arbiter.submit("静音期间", CuePriority::Critical),
+                SubmitOutcome::Dropped(DropReason::Muted)
+            );
+        }
+        assert_eq!(
+            recorder.speak_count(),
+            1,
+            "muted cues never reach the coach"
+        );
+        assert_eq!(recorder.stop_count(), 1);
+
+        assert!(!arbiter.toggle_muted());
+        assert!(matches!(
+            arbiter.submit("恢复后的新提示", CuePriority::Low),
+            SubmitOutcome::Started(_)
+        ));
+        assert_eq!(recorder.speak_count(), 2);
+    }
+
+    #[test]
+    fn muting_while_idle_does_not_touch_the_coach() {
+        let coach = RecordingCoach::default();
+        let recorder = coach.clone();
+        let mut arbiter = CueArbiter::new(coach);
+
+        assert_eq!(arbiter.set_muted(true), None);
+        assert_eq!(recorder.calls(), vec![]);
+        assert_eq!(
+            arbiter.submit("提示", CuePriority::Low),
+            SubmitOutcome::Dropped(DropReason::Muted)
+        );
+    }
+
+    #[test]
+    fn emergency_skip_clears_the_current_utterance_once() {
+        let coach = RecordingCoach::default();
+        let recorder = coach.clone();
+        let mut arbiter = CueArbiter::new(coach);
+
+        arbiter.submit("讲解", CuePriority::Low);
+        assert_eq!(arbiter.stop(StopReason::Skipped), Some(CueId::new(1)));
+        assert!(!arbiter.is_speaking());
+        assert_eq!(arbiter.stop(StopReason::Skipped), None);
+        assert_eq!(recorder.stop_count(), 1);
+    }
+
+    #[test]
+    fn stale_finish_events_cannot_clear_a_newer_cue() {
+        let coach = RecordingCoach::default();
+        let mut arbiter = CueArbiter::new(coach);
+
+        let first = match arbiter.submit("第一句", CuePriority::Low) {
+            SubmitOutcome::Started(id) => id,
+            other => panic!("expected start, got {other:?}"),
+        };
+        assert!(arbiter.finish(first));
+        assert!(!arbiter.is_speaking());
+
+        let second = match arbiter.submit("第二句", CuePriority::Low) {
+            SubmitOutcome::Started(id) => id,
+            other => panic!("expected start, got {other:?}"),
+        };
+        assert!(!arbiter.finish(first), "stale id must be ignored");
+        assert_eq!(arbiter.current_id(), Some(second));
+    }
+
+    #[test]
+    fn empty_text_is_not_sent_to_the_backend() {
+        let coach = RecordingCoach::default();
+        let recorder = coach.clone();
+        let mut arbiter = CueArbiter::new(coach);
+
+        assert_eq!(
+            arbiter.submit("   ", CuePriority::Low),
+            SubmitOutcome::Dropped(DropReason::EmptyText)
+        );
+        assert_eq!(recorder.calls(), vec![]);
+    }
+}

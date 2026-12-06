@@ -18,7 +18,13 @@ bevy = { workspace = true }
 raiden-domain = { workspace = true }
 raiden-store = { workspace = true }
 raiden-avatar = { workspace = true }
+raiden-voice = { workspace = true }
+sherpa-onnx = { workspace = true }
+crossbeam-channel = { workspace = true }
 rfd = { workspace = true }
+
+[target.'cfg(windows)'.dependencies]
+tts = { version = "0.26.3", default-features = false }
 
 [dev-dependencies]
 tempfile = { workspace = true }

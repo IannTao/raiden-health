@@ -5,7 +5,7 @@ use raiden_store::{LoadStatus, SessionStore};
 use crate::avatar::{AvatarAssetCache, AvatarPlugin, AvatarState};
 use crate::screens;
 use crate::session::{self, AppSession, SaveStatus, SessionStoreResource};
-use crate::{font, theme, ui};
+use crate::{font, theme, ui, voice};
 
 /// Assembles the desktop application and runs Bevy's event loop.
 pub fn run() {
@@ -79,6 +79,7 @@ impl Plugin for RaidenUiPlugin {
     fn build(&self, app: &mut App) {
         ui::plugin(app);
         screens::plugin(app);
+        voice::plugin(app);
     }
 }
 

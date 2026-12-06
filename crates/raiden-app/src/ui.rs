@@ -110,6 +110,37 @@ pub fn button(
     )
 }
 
+/// A standard button whose label text carries an extra marker component, so a
+/// system can update the label without searching the whole UI tree.
+pub fn button_marked<M: Component>(
+    label: impl Into<String>,
+    font_size: f32,
+    palette: ButtonPalette,
+    width: Val,
+    marker: M,
+) -> impl Bundle {
+    (
+        Button,
+        Pickable::default(),
+        Hovered::default(),
+        Node {
+            width,
+            height: px(52),
+            justify_content: JustifyContent::Center,
+            align_items: AlignItems::Center,
+            border: UiRect::all(px(1)),
+            border_radius: BorderRadius::all(px(12)),
+            padding: UiRect::horizontal(px(18)),
+            flex_shrink: 0.0,
+            ..default()
+        },
+        BackgroundColor(palette.normal),
+        BorderColor::all(palette.border),
+        palette,
+        children![(text(label, font_size, palette.text), marker)],
+    )
+}
+
 /// A compact square button used by the numeric steppers.
 pub fn stepper_button(label: &'static str, palette: ButtonPalette) -> impl Bundle {
     (

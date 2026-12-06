@@ -19,6 +19,38 @@ license here before committing a file.
   included.
 - **Size:** ~20 KB, committed intentionally (not under `local-assets/`).
 
+## `tts/vits-icefall-zh-aishell3/`
+
+- **Used by:** offline Chinese narration during 开场示范 (`VoiceCoach`, see
+  `docs/adr/0004-offline-chinese-voice-coach.md`).
+- **Source:** `https://github.com/k2-fsa/sherpa-onnx/releases/tag/tts-models`,
+  asset `vits-icefall-zh-aishell3.tar.bz2` (SHA-256
+  `ab468db3a3308cdd861495e0db2f25d79418a0c00639f74944c7cdf5dd8c6ec1`,
+  31,559,701 bytes), downloaded 2026-12-06. Packaged by the sherpa-onnx
+  project; converted from the icefall VITS recipe.
+- **Training data:** AISHELL-3 (Apache-2.0), 174 speakers.
+- **License:** Apache-2.0. The sherpa-onnx project, icefall and the AISHELL-3
+  corpus are all released under Apache-2.0; no non-commercial or research-only
+  data is included. The model is redistributable for commercial use.
+- **Output:** mono `f32`, 8 kHz. The app resamples to 48 kHz stereo for Bevy.
+- **Committed files (from the archive; `rule.far` is intentionally omitted as
+  an optional 180 MB heteronym-rule archive):**
+
+  | File | Bytes | SHA-256 |
+  | --- | ---: | --- |
+  | `model.onnx` | 30,482,262 | `5511d651b7840c0a93a6bbfd4afd070a2c7f39ca1ec3ff2ecd73191519bbb852` |
+  | `lexicon.txt` | 2,042,943 | `ab2e61d357551e7b24ddd965d924aca784c20165ff58c150794e539c6b5e9e35` |
+  | `tokens.txt` | 1,671 | `50b45a7b7de1752fd3c7b4755661c285f1547f59186eca2281089a81307ad953` |
+  | `phone.fst` | 88,630 | `1ac2b6fa56b1442320c4de7db08353bab8963a2b57f365eebcdd3a2d3562f8d7` |
+  | `date.fst` | 59,154 | `eb8aa079ae3cb81d8f4404992f39d61a0cb990947512b5b8d1e54d1f6980e718` |
+  | `number.fst` | 64,482 | `743f402181fcfebf76cc2f0546b71fa26476e626fbe4e460fb7b4c3a7a8bd5bd` |
+  | `new_heteronym.fst` | 21,974 | `ca14b2127e27baa571664e4bb791e143e7425f56a6bc29db08d74f97e6aa4e29` |
+
+- **Size policy:** the largest file is 29.07 MiB, below the project's 30 MiB
+  no-LFS threshold. No Git LFS is used. `raiden-voice::model` checks required
+  files and minimum sizes at startup; the test suite also validates the
+  checked-in directory.
+
 ## Forbidden material
 
 Do **not** commit, bundle or generate game-extracted models, especially any

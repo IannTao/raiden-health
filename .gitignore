@@ -32,8 +32,8 @@ Desktop.ini
 # Large / binary assets (MVP-2+)
 # Keep downloaded, converted and recorded material in local-only folders.
 # Only licensed, packaged assets belong under assets/; record their origin,
-# version and license in README.md. Raw benchmark videos and conversion work
-# files must not enter git history.
+# version and license in assets/LICENSE.md. Raw benchmark videos and conversion
+# work files must not enter git history.
 # ---------------------------------------------------------------------------
 /local-assets/
 /benchmarks/videos/

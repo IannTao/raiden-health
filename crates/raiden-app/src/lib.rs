@@ -11,5 +11,6 @@ mod screens;
 mod session;
 mod theme;
 mod ui;
+mod voice;
 
 pub use app::run;

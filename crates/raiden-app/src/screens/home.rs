@@ -4,6 +4,7 @@ use bevy::prelude::*;
 
 use crate::screens::Screen;
 use crate::session::{AppSession, SaveStatus, SessionStoreResource, persist};
+use crate::voice;
 use crate::{theme, ui};
 use raiden_domain::{DEFAULT_SETS, Exercise, REST_SECONDS_STEP};
 
@@ -112,14 +113,24 @@ fn header() -> impl Bundle {
             ),
             (
                 Node {
-                    padding: UiRect::axes(px(12), px(6)),
-                    border: UiRect::all(px(1)),
-                    border_radius: BorderRadius::all(px(999)),
+                    align_items: AlignItems::Center,
+                    column_gap: px(10),
                     ..default()
                 },
-                BackgroundColor(theme::SURFACE),
-                BorderColor::all(theme::SURFACE_BORDER),
-                children![ui::text("100% 离线", 13.0, theme::ACCENT)],
+                children![
+                    voice::mute_button(),
+                    (
+                        Node {
+                            padding: UiRect::axes(px(12), px(6)),
+                            border: UiRect::all(px(1)),
+                            border_radius: BorderRadius::all(px(999)),
+                            ..default()
+                        },
+                        BackgroundColor(theme::SURFACE),
+                        BorderColor::all(theme::SURFACE_BORDER),
+                        children![ui::text("100% 离线", 13.0, theme::ACCENT)],
+                    ),
+                ],
             ),
         ],
     )

@@ -1,0 +1,9 @@
+[package]
+name = "raiden-voice"
+description = "Pure offline voice-cue arbitration, narration script and PCM/WAV preparation"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+
+[dev-dependencies]
+tempfile = { workspace = true }
