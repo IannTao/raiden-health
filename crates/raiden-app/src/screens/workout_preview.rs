@@ -2,6 +2,7 @@ use bevy::picking::events::PointerClick;
 use bevy::prelude::*;
 use bevy::ui_widgets::observe;
 
+use crate::avatar::{DemoStatus, demo::DemoOutcome};
 use crate::screens::Screen;
 use crate::session::{AppSession, SaveStatus};
 use crate::{theme, ui};
@@ -15,6 +16,7 @@ fn setup(
     mut commands: Commands,
     session: Res<AppSession>,
     save_status: Res<SaveStatus>,
+    demo: Res<DemoStatus>,
     mut next_screen: ResMut<NextState<Screen>>,
 ) {
     if !session.can_start_workout() {
@@ -23,6 +25,20 @@ fn setup(
     }
 
     let preferences = session.preferences();
+    let (demo_title, demo_body) = match demo.0 {
+        DemoOutcome::Completed => (
+            "开场示范已完成",
+            "示范已自动播放完毕，可以开始跟练。正式跟练、站位自检、摄像头识别与中文语音将在后续里程碑接入。",
+        ),
+        DemoOutcome::Skipped => (
+            "已跳过开场示范",
+            "你选择直接进入准备阶段。正式跟练、站位自检、摄像头识别与中文语音将在后续里程碑接入。",
+        ),
+        DemoOutcome::Playing => (
+            "准备阶段",
+            "示范尚未播放。可返回观看开场示范，或直接开始后续训练。",
+        ),
+    };
 
     commands
         .spawn((
@@ -46,14 +62,9 @@ fn setup(
                 BorderColor::all(theme::SURFACE_BORDER),
                 children![
                     ui::text("RAIDEN HEALTH", 13.0, theme::ACCENT),
-                    ui::text("训练准备", 32.0, theme::TEXT_PRIMARY),
-                    ui::paragraph(
-                        "安全门禁已通过。本版本已完成安全确认与本地偏好保存，\
-                         3D 开场示范、站位自检、摄像头跟练和中文语音指导\
-                         将在后续里程碑接入。",
-                        16.0,
-                        theme::TEXT_MUTED,
-                    ),
+                    ui::text("准备阶段", 32.0, theme::TEXT_PRIMARY),
+                    ui::text(demo_title, 18.0, theme::ACCENT),
+                    ui::paragraph(demo_body, 16.0, theme::TEXT_MUTED),
                     ui::divider(),
                     ui::text(
                         format!("{} · 当前配置", Exercise::CURRENT.display_name()),
@@ -76,6 +87,19 @@ fn setup(
                         theme::WARNING,
                     ),
                     ui::text(save_status.message(), 13.0, theme::TEXT_FAINT),
+                    (
+                        ui::button(
+                            "重新观看开场示范",
+                            17.0,
+                            ui::ButtonPalette::primary(),
+                            percent(100),
+                        ),
+                        observe(
+                            |_: On<PointerClick>, mut next_screen: ResMut<NextState<Screen>>| {
+                                next_screen.set(Screen::Demonstration);
+                            },
+                        ),
+                    ),
                     (
                         ui::button(
                             "返回首页",

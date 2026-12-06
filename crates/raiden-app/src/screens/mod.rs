@@ -1,5 +1,6 @@
 use bevy::prelude::*;
 
+mod demonstration;
 mod home;
 mod safety_gate;
 mod workout_preview;
@@ -11,11 +12,13 @@ pub enum Screen {
     #[default]
     SafetyGate,
     Home,
+    Demonstration,
     WorkoutPreview,
 }
 
 pub fn plugin(app: &mut App) {
     safety_gate::plugin(app);
     home::plugin(app);
+    demonstration::plugin(app);
     workout_preview::plugin(app);
 }

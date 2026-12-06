@@ -5,6 +5,7 @@
 //! `raiden-store`.
 
 mod app;
+mod avatar;
 mod font;
 mod screens;
 mod session;

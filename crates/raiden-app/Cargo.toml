@@ -17,6 +17,8 @@ path = "src/main.rs"
 bevy = { workspace = true }
 raiden-domain = { workspace = true }
 raiden-store = { workspace = true }
+raiden-avatar = { workspace = true }
+rfd = { workspace = true }
 
 [dev-dependencies]
 tempfile = { workspace = true }
