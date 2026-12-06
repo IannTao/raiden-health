@@ -35,6 +35,10 @@ use sherpa::WorkerEvent;
 const VOICE_VOLUME: f32 = 0.92;
 /// Small grace period after the WAV duration before releasing "speaking".
 const PLAYBACK_GRACE_SECONDS: f32 = 0.08;
+/// Do not read a coaching tip that is already this late (for example while the
+/// model is still loading); wait for the next line instead of replaying stale
+/// advice.
+const MAX_NARRATION_LATENESS_SECONDS: f32 = 2.0;
 
 #[derive(Component)]
 pub struct MuteButtonLabel;
@@ -291,9 +295,16 @@ fn tick_narration(
     }
 
     let elapsed = timeline.0.elapsed();
-    if let Some(line) = voice.cursor.take_due(elapsed)
-        && voice.is_ready()
-    {
+    if !voice.is_ready() {
+        // Keep the cursor where it is. Once the model is ready, the cursor
+        // will return the newest due line instead of having silently skipped
+        // the opening tips during a slow cold start.
+        return;
+    }
+    if let Some(line) = voice.cursor.take_due(elapsed) {
+        if elapsed - line.at_seconds > MAX_NARRATION_LATENESS_SECONDS {
+            return;
+        }
         match voice.arbiter.submit(line.text, CuePriority::Low) {
             SubmitOutcome::Started(id) => {
                 info!("语音播报开始：{id:?} {}", line.text);
