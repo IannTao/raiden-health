@@ -1,0 +1,22 @@
+[package]
+name = "raiden-app"
+description = "Windows desktop shell for raiden-health"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+
+[lib]
+name = "raiden_app"
+path = "src/lib.rs"
+
+[[bin]]
+name = "raiden-health"
+path = "src/main.rs"
+
+[dependencies]
+bevy = { workspace = true }
+raiden-domain = { workspace = true }
+raiden-store = { workspace = true }
+
+[dev-dependencies]
+tempfile = { workspace = true }

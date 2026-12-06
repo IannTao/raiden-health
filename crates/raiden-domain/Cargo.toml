@@ -1,0 +1,6 @@
+[package]
+name = "raiden-domain"
+description = "Pure safety-gate and workout-preference rules for raiden-health"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
