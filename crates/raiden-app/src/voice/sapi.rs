@@ -74,7 +74,12 @@ mod platform {
                 }
                 Err(error) => {
                     warn!("系统语音播报失败：{error}");
-                    inner.active = None;
+                    // Report this cue as finished on the next poll so the
+                    // arbiter does not stay "speaking" forever after a
+                    // backend failure.
+                    inner.active = Some(cue.id);
+                    inner.started = Instant::now();
+                    inner.cap = Duration::ZERO;
                 }
             }
         }
