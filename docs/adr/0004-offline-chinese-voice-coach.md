@@ -1,0 +1,74 @@
+---
+status: accepted
+date: 2026-12-06
+---
+
+# MVP-3 离线中文语音：sherpa-onnx 神经网络默认、Windows 系统语音兜底
+
+为开场示范提供完全离线的中文动作讲解，并保证静音、跳过示范和防叠音行为可测试，MVP-3 引入 `raiden-voice`（纯规则）与 `raiden-app::voice`（真实音频接线）。默认使用 **sherpa-onnx + VITS 中文模型**；模型缺失或初始化失败时自动使用 **Windows 内置中文系统语音**。
+
+## 核实过的当前 API（2026-12-06）
+
+不是凭记忆写接口。实现前在 Windows 上用 `sherpa-onnx 2.0.3` 做了构建与真实合成验证（模型加载 0.57 s，首句合成 0.10–0.21 s），并核对了 crate 源码：
+
+- `sherpa_onnx::OfflineTts::create(&OfflineTtsConfig) -> Option<OfflineTts>`。部分旧文档写 `Result`，当前 crate 实际返回 `Option`，失败返回 `None`。
+- `OfflineTtsConfig { model: OfflineTtsModelConfig, rule_fsts, max_num_sentences, rule_fars, silence_scale }`。
+- `OfflineTtsModelConfig { vits: OfflineTtsVitsModelConfig, num_threads, debug, provider, .. }`；VITS 用 `model`、`lexicon`、`tokens`，`data_dir` 自 2.0.0 起已废弃。
+- 中文 VITS 的文本正则通过 `rule_fsts` 传入逗号分隔的 `phone.fst,date.fst,number.fst,new_heteronym.fst`。
+- `GenerationConfig { sid, speed, silence_scale, .. }`；`OfflineTts::generate_with_config(text, &config, callback)`。
+- `GeneratedAudio::{samples() -> &[f32], sample_rate() -> i32}`；模型输出为 **单声道 f32、8 kHz**。
+- `generate_with_config` 的 `None` 需要显式标注回调类型：`None::<fn(&[f32], f32) -> bool>`。
+- `sherpa-onnx-sys` 的 Windows 静态库由 build script 在**构建期**从 GitHub Release 下载；应用**运行期**不访问网络。
+
+## 模型选择（可商用 + 无 Git LFS）
+
+| 候选 | 体积 | 授权/来源 | 结论 |
+| --- | --- | --- | --- |
+| `vits-icefall-zh-aishell3`（本仓库采用） | `model.onnx` 30,482,262 B ≈ 29.1 MiB；7 个必需文件合计约 31.2 MiB | icefall（Apache-2.0）+ AISHELL-3 语料（Apache-2.0） | **采用**：单文件在 30 MiB 内，直接提交；174 个说话人，输出 8 kHz |
+| `vits-zh-aishell3` 的 `vits-aishell3.int8.onnx` | 39.9 MB | 同上，22.05 kHz | 放弃：单文件超过 30 MB 预算，且需额外转换/校验 |
+| Piper `zh_CN-xiao_ya-medium-int8` | 模型 18.6 MB | 模型卡注明数据集 BZNSYP **非商用** | 放弃：不满足商用硬门槛 |
+| Piper `zh_CN-chaowen-medium-int8` | 模型 18.6 MB | 数据集 CC0，但模型卡写明由 Xiao Ya 微调，许可链不清 | 放弃：商用授权无法明确核实 |
+| Piper `zh_CN-huayan-medium` | 67 MB | 数据集许可证标注 Unknown | 放弃：授权与体积都不合格 |
+| `matcha-icefall-zh-baker` / 更大的 HF 声音 | 75–167 MB | Baker/第三方语料授权需逐个核实 | 放弃：远超无 LFS 预算 |
+
+**取舍说明：** `vits-icefall-zh-aishell3` 的 8 kHz 输出是电话音质，但中文吐字清楚、短句可懂；它换取的是可审计的 Apache-2.0 授权、单文件不超预算、无需 LFS，以及 0.1–0.2 s 的短句合成延迟。22.05 kHz 的高音质候选要么超体积，要么授权不合格。未来若调整资产预算，可通过 `RAIDEN_TTS_DIR` 指向更高采样率的兼容 VITS 模型目录，无需改代码；`raiden-voice::model` 会校验必需文件与最小体积。
+
+模型文件、逐文件 SHA-256、来源与许可证记录在 `assets/LICENSE.md`。直接提交，不使用 Git LFS；`rule.far`（180 MB，仅用于可选异读词规则）明确不提交。
+
+## 系统语音兜底
+
+`sherpa-onnx` 模型缺失、文件被截断或 `OfflineTts::create` 失败时，启动流程改用 `tts` crate 的 Windows WinRT 后端（内部使用系统 SAPI/OneCore 语音）。它：
+
+- 只枚举本机已安装语音，选择 `zh-*` 的第一个；没有中文语音包则显示「离线语音不可用」并静默继续，不崩溃；
+- 全程离线，不访问网络；
+- 用 `Tts::speak(text, interrupt = true)` 保证不排队，`Tts::stop()` 立即停声，`is_speaking()` 报告完成，并带 20 s 硬上限防止状态卡死；
+- 合成发生在主线程，可能造成首次几十毫秒的卡顿；它只是兜底，默认路径不会走到这里。
+
+## 防叠音与静音契约（纯逻辑）
+
+`raiden-voice::CueArbiter` 不使用 Bevy、音频设备或 OS TTS，只持有 `VoiceCoach` 后端和状态：
+
+- 空闲时：`submit` 立即 `speak`，返回 `Started(id)`。
+- 正在播报时：新提示优先级 ≤ 当前提示 → 直接丢弃，**不排队**；优先级更高 → 先 `stop()` 再 `speak()`，返回 `Preempted`，最多一条在播。
+- 静音：立即 `stop()` 当前句并清空状态；静音期间所有 `submit` 返回 `Dropped(Muted)`；取消静音不会重播被打断的句子，只接受之后的新提示。
+- 跳过 / 退出 / 引擎回退：`stop(reason)` 立即清空。
+- 完成事件带 `CueId`：过期的合成结果或完成事件不能清掉更新的一句。
+- 录制型 `RecordingCoach` 在测试中记录 `Speak`/`Stop`，证明连续注入提示时 `speak_count == 1`、`stop_count == 0`、活动句数始终 ≤ 1。
+
+UI 静音按钮直接调用 arbiter；同时立即 despawn 正在播放的 Bevy `AudioPlayer` 实体。神经路径即使后台合成还没结束，迟到的 WAV 也会因 `CueId` 不匹配被丢弃；感知上立即静默。
+
+## 音频管线
+
+- 模型输出单声道 8 kHz f32 → `raiden-voice::pcm` 线性重采样到 48 kHz → 8 ms 首尾淡入淡出 → 复制为立体声 → 16-bit PCM WAV。
+- WAV 字节以 `Arc<[u8]>` 缓存在合成线程内（7 条固定讲解各缓存一次）；播放时 `AudioSource { bytes }` 只克隆 `Arc`，不复制、不重新分配大缓冲。
+- Bevy `AudioSource` 交给 rodio；若实际设备不是 48 kHz/立体声，rodio 再做最后一道设备格式转换。
+- 合成在名为 `raiden-tts` 的后台线程；Bevy 主线程只接收就绪的 WAV、创建 `AudioPlayer` 并按 WAV 时长计时释放「正在播报」状态。后台推理不能中途取消，但静音/跳过会立即停播并忽略迟到结果。
+
+## Consequences
+
+- 默认路径完全离线、可商用、无 LFS；系统语音只在模型不可用时兜底。
+- 8 kHz 是 MVP 音质上限。升级路径是替换为更高采样率、可商用的兼容 VITS 模型并通过 `RAIDEN_TTS_DIR` 或重新打包资产接入；仲裁/管线代码不变。
+- `sherpa-onnx-sys` 构建期需要访问 GitHub 下载静态库；CI 有网络，运行时无网络。若未来构建环境必须完全离线，需要把静态库 vendor 进构建镜像或改用 shared 动态库方案。
+- 中文系统语音依赖 Windows 语言包；没有时 UI 明确显示不可用，示范流程不中断。
+- 本期没有「暂停」按钮；跳过、Esc、离开示范页和引擎回退都走同一个立即停止路径。实时轻提示与 cue 仲裁 UI 属于 MVP-4/6，不在本次范围。
+- 开发机真实播报记录：8 kHz 模型、单句 2.5–3.9 s、静音时 `AudioSink` 立即消失、跳过时日志 `语音立即中止 …（Skipped）`；详见 PR 描述与 `cargo test -p raiden-app real_neural_voice -- --ignored --nocapture`。

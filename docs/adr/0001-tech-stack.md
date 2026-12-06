@@ -21,5 +21,5 @@ date: 2026-12-06
 
 - **3D 角色格式与热替换策略**：产品运行时统一加载标准 **glTF 2.0 (`.glb`)**——开箱内置 1 个开源可商用人形 `.glb` + 哑铃占位模型，支持本地选择任意合规人形 `.glb` 免重编译热替换（异常自动回退默认模型）。原型阶段个人自测《绝区零》仪玄官方 PMX 模型时，在本机用开源工具（如 Blender + `blender_mmd_tools`）离线转为本地临时 `.glb` 喂入热替换接口（绝不提交仓库、不打包分发），避免在 Rust 中从零开发 PMX/VMD/Bullet 物理子系统。
 - **摄像头与离线姿态边界**：推理层采用 Rust 原生 **`ort`（ONNX Runtime）** 运行轻量开源姿态模型（Windows 走 CPU XNNPACK / DirectML，未来 Android 走 NNAPI / XNNPACK）。采集层抽象为 **`CameraSource` Trait**：Windows 首版实现基于 **`nokhwa`**（Media Foundation）；基准视频自动化验收实现 **`VideoFileCameraSource`**；未来 Android 扩展仅需新增 Kotlin/JNI CameraX 适配器，核心姿态判定与训练状态机零改动。
-- **离线中文 TTS 边界**：抽象为 **`VoiceCoach` Trait**，首选 **`sherpa-onnx`（Apache-2.0）+ 轻量离线中文模型** 合成 PCM 送入 Bevy 音频管线，保证 Windows/Android 音色一致且不依赖系统语音包；保留系统 TTS（Windows SAPI / Android TTS）作为体积敏感时的可替换实现。
+- **离线中文 TTS 边界**：抽象为 **`VoiceCoach` Trait**，首选 **`sherpa-onnx`（Apache-2.0）+ 轻量离线中文模型** 合成 PCM 送入 Bevy 音频管线，保证 Windows/Android 音色一致且不依赖系统语音包；保留系统 TTS（Windows SAPI / Android TTS）作为体积敏感时的可替换实现。MVP-3 的实际模型、体积/授权取舍与 API 核实见 `docs/adr/0004-offline-chinese-voice-coach.md`。
 - **已接受的工程代价**：Bevy 自身的中文 UI/表单排版能力弱于 Web/Flutter，且后续扩展 Android 需承担 `cargo-ndk`、`GameActivity` 及摄像头/TTS 的 JNI 桥接工作量。

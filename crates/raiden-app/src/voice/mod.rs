@@ -1,0 +1,554 @@
+//! Offline voice-coach wiring for the Bevy desktop app.
+//!
+//! Pure decisions (mute, drop, preempt, stop) live in `raiden-voice`. This
+//! module owns the two real backends and the Bevy audio pipeline:
+//!
+//! - `sherpa` synthesises PCM on a background thread from the bundled
+//!   sherpa-onnx model; `pcm` normalises it to 48 kHz stereo WAV and Bevy's
+//!   `AudioSource`/rodio plays it.
+//! - `sapi` uses the offline Chinese Windows system voice when the model is
+//!   missing or fails to initialise.
+//!
+//! The demo calls [`CueArbiter::submit`] through [`VoiceRuntime`]; it has no
+//! queue, and muting/skipping despawns the active `AudioPlayer` in the same
+//! frame.
+
+mod engine;
+mod sapi;
+mod sherpa;
+
+pub use engine::VoiceEngineKind;
+
+use bevy::audio::{AudioPlayer, AudioSource, PlaybackSettings, Volume};
+use bevy::picking::events::PointerClick;
+use bevy::prelude::*;
+use bevy::ui_widgets::observe;
+use crossbeam_channel::{Receiver, TryRecvError};
+use raiden_voice::{CueArbiter, CueId, CuePriority, NarrationCursor, StopReason, SubmitOutcome};
+
+use crate::avatar::{DemoClock, DemoStatus, demo::DemoOutcome};
+use crate::screens::Screen;
+use crate::{theme, ui};
+use engine::VoiceEngine;
+use sherpa::WorkerEvent;
+
+const VOICE_VOLUME: f32 = 0.92;
+/// Small grace period after the WAV duration before releasing "speaking".
+const PLAYBACK_GRACE_SECONDS: f32 = 0.08;
+/// Do not read a coaching tip that is already this late (for example while the
+/// model is still loading); wait for the next line instead of replaying stale
+/// advice.
+const MAX_NARRATION_LATENESS_SECONDS: f32 = 2.0;
+
+#[derive(Component)]
+pub struct MuteButtonLabel;
+
+#[derive(Component)]
+pub struct VoiceStatusText;
+
+#[derive(Component)]
+struct VoicePlayback;
+
+struct ActivePlayback {
+    entity: Entity,
+    id: CueId,
+    remaining: f32,
+}
+
+/// Bevy resource owning the arbiter, the worker event stream and the active
+/// audio entity.
+#[derive(Resource)]
+pub struct VoiceRuntime {
+    arbiter: CueArbiter<VoiceEngine>,
+    cursor: NarrationCursor,
+    events: Option<Receiver<WorkerEvent>>,
+    playback: Option<ActivePlayback>,
+    notice: Option<String>,
+}
+
+impl VoiceRuntime {
+    fn new() -> Self {
+        let (engine, events) = VoiceEngine::bootstrap();
+        Self {
+            arbiter: CueArbiter::new(engine),
+            cursor: NarrationCursor::default(),
+            events,
+            playback: None,
+            notice: None,
+        }
+    }
+
+    pub fn is_muted(&self) -> bool {
+        self.arbiter.is_muted()
+    }
+
+    pub fn is_ready(&self) -> bool {
+        self.arbiter.coach().kind().is_ready()
+    }
+
+    pub fn engine_kind(&self) -> VoiceEngineKind {
+        self.arbiter.coach().kind()
+    }
+
+    pub fn status_label(&self) -> String {
+        let kind = self.engine_kind();
+        let mut label = match kind {
+            VoiceEngineKind::Neural { sample_rate } => {
+                format!("离线语音 · 神经网络 {} Hz", sample_rate)
+            }
+            _ => kind.label().to_string(),
+        };
+        if let Some(notice) = &self.notice {
+            label = format!("{label} · {notice}");
+        }
+        if self.is_muted() {
+            label = format!("{label} · 已静音");
+        }
+        label
+    }
+
+    /// Returns the new mute state. The caller despawns the active Bevy audio
+    /// entity immediately when the new state is muted.
+    pub fn toggle_muted(&mut self) -> bool {
+        let muted = self.arbiter.toggle_muted();
+        info!("全局静音：{}", if muted { "开" } else { "关" });
+        muted
+    }
+
+    pub fn stop(&mut self, reason: StopReason) {
+        if let Some(id) = self.arbiter.stop(reason) {
+            info!("语音立即中止：{id:?}（{reason:?}）");
+        }
+    }
+
+    pub fn stop_playback(&mut self, commands: &mut Commands) {
+        if let Some(playback) = self.playback.take()
+            && let Ok(mut entity) = commands.get_entity(playback.entity)
+        {
+            entity.despawn();
+        }
+    }
+
+    fn tick_playback(&mut self, delta_seconds: f32, commands: &mut Commands) {
+        let Some(playback) = self.playback.as_mut() else {
+            return;
+        };
+        playback.remaining -= delta_seconds.max(0.0);
+        if playback.remaining > 0.0 {
+            return;
+        }
+
+        let playback = self
+            .playback
+            .take()
+            .expect("playback was checked immediately above");
+        if let Ok(mut entity) = commands.get_entity(playback.entity) {
+            entity.despawn();
+        }
+        self.arbiter.finish(playback.id);
+        info!("语音播报结束：{:?}", playback.id);
+    }
+
+    fn spawn_clip(
+        &mut self,
+        commands: &mut Commands,
+        audio_sources: &mut Assets<AudioSource>,
+        id: CueId,
+        wav: std::sync::Arc<[u8]>,
+        duration_seconds: f32,
+    ) {
+        if self.is_muted() || self.arbiter.current_id() != Some(id) {
+            return;
+        }
+        self.stop_playback(commands);
+        self.notice = None;
+
+        let handle = audio_sources.add(AudioSource { bytes: wav });
+        let entity = commands
+            .spawn((
+                AudioPlayer::new(handle),
+                PlaybackSettings::DESPAWN.with_volume(Volume::Linear(VOICE_VOLUME)),
+                VoicePlayback,
+            ))
+            .id();
+        self.playback = Some(ActivePlayback {
+            entity,
+            id,
+            remaining: duration_seconds.max(0.0) + PLAYBACK_GRACE_SECONDS,
+        });
+        info!("开始播报语音：{:?}（{duration_seconds:.2}s）", id);
+    }
+
+    fn poll_events(&mut self, commands: &mut Commands, audio_sources: &mut Assets<AudioSource>) {
+        let Some(events) = self.events.clone() else {
+            return;
+        };
+
+        let mut disconnected = false;
+        loop {
+            match events.try_recv() {
+                Ok(WorkerEvent::Ready { sample_rate }) => {
+                    self.arbiter.coach_mut().mark_neural_ready(sample_rate);
+                    info!("离线神经网络语音就绪：{sample_rate} Hz");
+                }
+                Ok(WorkerEvent::Failed { reason }) => {
+                    warn!("神经网络语音失败：{reason}");
+                    self.fallback_to_system(commands);
+                    disconnected = true;
+                    break;
+                }
+                Ok(WorkerEvent::Clip {
+                    id,
+                    wav,
+                    duration_seconds,
+                }) => self.spawn_clip(commands, audio_sources, id, wav, duration_seconds),
+                Ok(WorkerEvent::ClipFailed { id, reason }) => {
+                    warn!("离线语音合成失败：{reason}");
+                    self.notice = Some("本条语音合成失败".to_string());
+                    if self.arbiter.current_id() == Some(id) {
+                        self.arbiter.finish(id);
+                    }
+                }
+                Err(TryRecvError::Empty) => break,
+                Err(TryRecvError::Disconnected) => {
+                    disconnected = true;
+                    break;
+                }
+            }
+        }
+
+        if disconnected {
+            self.events = None;
+            if matches!(
+                self.arbiter.coach().kind(),
+                VoiceEngineKind::Initializing | VoiceEngineKind::Neural { .. }
+            ) {
+                warn!("离线语音线程已退出，切换到系统语音");
+                self.fallback_to_system(commands);
+            }
+        }
+    }
+
+    fn fallback_to_system(&mut self, commands: &mut Commands) {
+        self.arbiter.stop(StopReason::EngineFallback);
+        self.stop_playback(commands);
+        if !self.arbiter.coach_mut().fallback_to_system() {
+            self.notice = Some("语音不可用".to_string());
+        }
+    }
+}
+
+pub fn plugin(app: &mut App) {
+    app.insert_resource(VoiceRuntime::new())
+        .add_systems(Startup, log_voice_startup)
+        .add_systems(
+            Update,
+            (
+                tick_narration,
+                poll_engine_events,
+                poll_system_voice,
+                tick_playback,
+                sync_mute_buttons,
+                sync_voice_status,
+            )
+                .chain(),
+        )
+        .add_systems(OnEnter(Screen::Demonstration), begin_narration)
+        .add_systems(OnExit(Screen::Demonstration), end_narration);
+}
+
+fn log_voice_startup(voice: Res<VoiceRuntime>) {
+    let kind = voice.engine_kind();
+    match kind {
+        VoiceEngineKind::Initializing => info!("离线语音：正在后台加载内置神经网络模型"),
+        VoiceEngineKind::Neural { .. } => info!("离线语音：神经网络"),
+        VoiceEngineKind::System => {
+            info!(
+                "离线语音：系统中文语音（{}）",
+                voice.arbiter.coach().detail()
+            )
+        }
+        VoiceEngineKind::Unavailable => {
+            warn!("离线语音不可用：{}", voice.arbiter.coach().detail())
+        }
+    }
+}
+
+fn begin_narration(mut voice: ResMut<VoiceRuntime>) {
+    voice.cursor.reset();
+    voice.notice = None;
+}
+
+fn end_narration(mut voice: ResMut<VoiceRuntime>, mut commands: Commands) {
+    voice.cursor.reset();
+    voice.stop(StopReason::Skipped);
+    voice.stop_playback(&mut commands);
+}
+
+fn tick_narration(
+    timeline: Res<DemoClock>,
+    status: Res<DemoStatus>,
+    mut voice: ResMut<VoiceRuntime>,
+) {
+    if status.0 != DemoOutcome::Playing {
+        return;
+    }
+
+    let elapsed = timeline.0.elapsed();
+    if !voice.is_ready() {
+        // Keep the cursor where it is. Once the model is ready, the cursor
+        // will return the newest due line instead of having silently skipped
+        // the opening tips during a slow cold start.
+        return;
+    }
+    if let Some(line) = voice.cursor.take_due(elapsed) {
+        if elapsed - line.at_seconds > MAX_NARRATION_LATENESS_SECONDS {
+            return;
+        }
+        match voice.arbiter.submit(line.text, CuePriority::Low) {
+            SubmitOutcome::Started(id) => {
+                info!("语音播报开始：{id:?} {}", line.text);
+            }
+            SubmitOutcome::Preempted { .. } | SubmitOutcome::Dropped(_) => {}
+        }
+    }
+}
+
+fn poll_engine_events(
+    mut commands: Commands,
+    mut voice: ResMut<VoiceRuntime>,
+    mut audio_sources: ResMut<Assets<AudioSource>>,
+) {
+    voice.poll_events(&mut commands, &mut audio_sources);
+}
+
+fn poll_system_voice(mut voice: ResMut<VoiceRuntime>) {
+    if let Some(id) = voice.arbiter.poll_finished() {
+        debug!("系统语音播报结束：{id:?}");
+    }
+}
+
+fn tick_playback(time: Res<Time>, mut voice: ResMut<VoiceRuntime>, mut commands: Commands) {
+    voice.tick_playback(time.delta_secs(), &mut commands);
+}
+
+fn sync_mute_buttons(
+    voice: Res<VoiceRuntime>,
+    mut labels: Query<(&mut Text, &mut TextColor), With<MuteButtonLabel>>,
+) {
+    let (label, color) = if voice.is_muted() {
+        ("声音：关", theme::WARNING)
+    } else {
+        ("声音：开", theme::TEXT_PRIMARY)
+    };
+    for (mut text, mut text_color) in &mut labels {
+        if text.as_str() != label {
+            **text = label.to_string();
+        }
+        if text_color.0 != color {
+            text_color.0 = color;
+        }
+    }
+}
+
+type StatusSignature = (VoiceEngineKind, bool, Option<String>);
+
+fn sync_voice_status(
+    voice: Res<VoiceRuntime>,
+    mut last: Local<Option<(StatusSignature, String)>>,
+    mut labels: Query<(&mut Text, &mut TextColor), With<VoiceStatusText>>,
+) {
+    let signature = (voice.engine_kind(), voice.is_muted(), voice.notice.clone());
+    let cached = last
+        .as_ref()
+        .filter(|(cached_signature, _)| *cached_signature == signature)
+        .map(|(_, label)| label.as_str());
+
+    let needs_update = match cached {
+        Some(label) => labels.iter().any(|(text, _)| text.as_str() != label),
+        None => true,
+    };
+    if !needs_update {
+        return;
+    }
+
+    let label = voice.status_label();
+    let color = match voice.engine_kind() {
+        VoiceEngineKind::Unavailable => theme::WARNING,
+        _ => theme::TEXT_FAINT,
+    };
+    for (mut text, mut text_color) in &mut labels {
+        **text = label.clone();
+        text_color.0 = color;
+    }
+    *last = Some((signature, label));
+}
+
+/// Compact global mute button. Used on both the home and demonstration screens.
+pub fn mute_button() -> impl Bundle {
+    (
+        ui::button_marked(
+            "声音：开",
+            14.0,
+            ui::ButtonPalette::secondary(),
+            px(112),
+            MuteButtonLabel,
+        ),
+        observe(
+            |_: On<PointerClick>, mut voice: ResMut<VoiceRuntime>, mut commands: Commands| {
+                if voice.toggle_muted() {
+                    voice.stop_playback(&mut commands);
+                }
+            },
+        ),
+    )
+}
+
+/// Bottom-bar status text for the active voice backend.
+pub fn status_text() -> impl Bundle {
+    (ui::text("", 12.0, theme::TEXT_FAINT), VoiceStatusText)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use bevy::asset::AssetPlugin;
+    use bevy::audio::{AudioPlugin, AudioSink, AudioSinkPlayback};
+    use bevy::log::LogPlugin;
+    use bevy::transform::TransformPlugin;
+    use raiden_voice::DEMO_NARRATION;
+    use std::thread::sleep;
+    use std::time::{Duration, Instant};
+
+    #[derive(Resource, Default)]
+    struct MuteRequest(bool);
+
+    fn apply_mute(
+        mut request: ResMut<MuteRequest>,
+        mut voice: ResMut<VoiceRuntime>,
+        mut commands: Commands,
+    ) {
+        if std::mem::take(&mut request.0) && voice.toggle_muted() {
+            voice.stop_playback(&mut commands);
+        }
+    }
+
+    fn run_for(app: &mut App, duration: Duration) {
+        let started = Instant::now();
+        while started.elapsed() < duration {
+            app.update();
+            sleep(Duration::from_millis(16));
+        }
+    }
+
+    fn sink_position(app: &mut App) -> Option<Duration> {
+        let world = app.world_mut();
+        let mut query = world.query::<&AudioSink>();
+        query.iter(world).next().map(AudioSinkPlayback::position)
+    }
+
+    /// Real audible verification, ignored by default so CI never opens an
+    /// audio device. Run on a Windows dev machine with:
+    ///
+    /// `cargo test -p raiden-app real_neural_voice -- --ignored --nocapture`
+    #[test]
+    #[ignore = "plays real audio through the default output device"]
+    fn real_neural_voice_plays_then_mutes_and_resumes() {
+        let mut app = App::new();
+        app.add_plugins((
+            MinimalPlugins,
+            TransformPlugin,
+            LogPlugin::default(),
+            AssetPlugin::default(),
+            AudioPlugin::default(),
+        ))
+        .insert_resource(VoiceRuntime::new())
+        .init_resource::<MuteRequest>()
+        .add_systems(
+            Update,
+            (
+                poll_engine_events,
+                poll_system_voice,
+                tick_playback,
+                apply_mute,
+            ),
+        );
+        app.finish();
+        app.cleanup();
+
+        let deadline = Instant::now() + Duration::from_secs(20);
+        while !app.world().resource::<VoiceRuntime>().is_ready() && Instant::now() < deadline {
+            app.update();
+            sleep(Duration::from_millis(20));
+        }
+        let kind = app.world().resource::<VoiceRuntime>().engine_kind();
+        println!("voice engine: {kind:?}");
+        assert!(
+            app.world().resource::<VoiceRuntime>().is_ready(),
+            "voice engine did not become ready"
+        );
+
+        app.world_mut()
+            .resource_mut::<VoiceRuntime>()
+            .arbiter
+            .submit(DEMO_NARRATION[0].text, CuePriority::Low);
+        let clip_deadline = Instant::now() + Duration::from_secs(10);
+        while app.world().resource::<VoiceRuntime>().playback.is_none()
+            && Instant::now() < clip_deadline
+        {
+            app.update();
+            sleep(Duration::from_millis(16));
+        }
+        assert!(
+            app.world().resource::<VoiceRuntime>().playback.is_some(),
+            "the first cue never reached Bevy audio"
+        );
+
+        run_for(&mut app, Duration::from_millis(900));
+        let position = sink_position(&mut app).expect("Bevy should have created an AudioSink");
+        println!("first cue sink position: {position:?}");
+        assert!(
+            position > Duration::ZERO,
+            "the audio sink never advanced, so nothing was really played"
+        );
+
+        app.world_mut().resource_mut::<MuteRequest>().0 = true;
+        app.update();
+        assert!(
+            app.world().resource::<VoiceRuntime>().playback.is_none(),
+            "muting must despawn the active audio entity immediately"
+        );
+        run_for(&mut app, Duration::from_millis(250));
+        assert!(
+            sink_position(&mut app).is_none(),
+            "no audio sink may remain after mute"
+        );
+        println!("muted: playback entity removed, no sink remains");
+
+        app.world_mut().resource_mut::<MuteRequest>().0 = true;
+        app.update();
+        assert!(!app.world().resource::<VoiceRuntime>().is_muted());
+
+        app.world_mut()
+            .resource_mut::<VoiceRuntime>()
+            .arbiter
+            .submit(DEMO_NARRATION[1].text, CuePriority::Low);
+        let clip_deadline = Instant::now() + Duration::from_secs(10);
+        while app.world().resource::<VoiceRuntime>().playback.is_none()
+            && Instant::now() < clip_deadline
+        {
+            app.update();
+            sleep(Duration::from_millis(16));
+        }
+        let remaining = app
+            .world()
+            .resource::<VoiceRuntime>()
+            .playback
+            .as_ref()
+            .expect("second cue should be playing")
+            .remaining;
+        run_for(&mut app, Duration::from_secs_f32(remaining + 0.4));
+        assert!(!app.world().resource::<VoiceRuntime>().arbiter.is_speaking());
+        println!("unmuted: second cue played and finished after {remaining:.2}s");
+    }
+}

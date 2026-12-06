@@ -1,0 +1,5 @@
+# Bundled model data must keep its exact bytes: the TTS lexicon/tokens are
+# hashed in assets/LICENSE.md and parsed line-by-line, and the ONNX/FST files
+# are binary. Never apply end-of-line conversion under assets/tts.
+assets/tts/** -text
+assets/models/*.glb binary

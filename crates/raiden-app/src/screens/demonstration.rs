@@ -10,7 +10,9 @@ use crate::avatar::{
 };
 use crate::screens::Screen;
 use crate::session::AppSession;
+use crate::voice::{self, VoiceRuntime};
 use crate::{theme, ui};
+use raiden_voice::StopReason;
 
 const PANEL: Color = Color::srgba(0.043, 0.055, 0.071, 0.86);
 const PANEL_BORDER: Color = Color::srgba(0.29, 0.34, 0.40, 0.7);
@@ -215,6 +217,7 @@ fn bottom_bar() -> impl Bundle {
                         min_width: px(8),
                         ..default()
                     },),
+                    voice::mute_button(),
                     skip_button(),
                 ],
             ),
@@ -227,6 +230,7 @@ fn bottom_bar() -> impl Bundle {
                 },
                 children![
                     (ui::text("", 13.0, theme::TEXT_MUTED), DemoAvatarText),
+                    voice::status_text(),
                     (ui::text("", 12.0, theme::TEXT_FAINT), DemoFpsText),
                 ],
             ),
@@ -285,7 +289,11 @@ fn skip_button() -> impl Bundle {
         observe(
             |_: On<PointerClick>,
              mut status: ResMut<DemoStatus>,
+             mut voice: ResMut<VoiceRuntime>,
+             mut commands: Commands,
              mut next_screen: ResMut<NextState<Screen>>| {
+                voice.stop(StopReason::Skipped);
+                voice.stop_playback(&mut commands);
                 status.0 = DemoOutcome::Skipped;
                 next_screen.set(Screen::WorkoutPreview);
             },
@@ -418,9 +426,13 @@ fn sync_preset_borders(
 fn skip_with_keyboard(
     keys: Res<ButtonInput<KeyCode>>,
     mut status: ResMut<DemoStatus>,
+    mut voice: ResMut<VoiceRuntime>,
+    mut commands: Commands,
     mut next_screen: ResMut<NextState<Screen>>,
 ) {
     if keys.just_pressed(KeyCode::Escape) {
+        voice.stop(StopReason::Skipped);
+        voice.stop_playback(&mut commands);
         status.0 = DemoOutcome::Skipped;
         next_screen.set(Screen::WorkoutPreview);
     }
