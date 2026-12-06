@@ -1,2 +1,43 @@
-/target
+# ---------------------------------------------------------------------------
+# Rust build artifacts
+# ---------------------------------------------------------------------------
+/target/
+**/target/
 **/*.rs.bk
+
+# Cargo.lock is intentionally committed: raiden-health is a binary application,
+# not a reusable library.
+
+# ---------------------------------------------------------------------------
+# Local runtime state
+# The app writes SessionStore data to %APPDATA%\raiden-health\session.json by
+# default. These rules keep a dev/test run pointed at the checkout from
+# accidentally committing the file or its atomic-write temporary file.
+# ---------------------------------------------------------------------------
+session.json
+session.json.*.tmp
+*.log
+/logs/
+
+# ---------------------------------------------------------------------------
+# Editor / OS metadata
+# ---------------------------------------------------------------------------
+.idea/
+.vs/
+.vscode/
+Thumbs.db
+Desktop.ini
+
+# ---------------------------------------------------------------------------
+# Large / binary assets (MVP-2+)
+# Keep downloaded, converted and recorded material in local-only folders.
+# Only licensed, packaged assets belong under assets/; record their origin,
+# version and license in README.md. Raw benchmark videos and conversion work
+# files must not enter git history.
+# ---------------------------------------------------------------------------
+/local-assets/
+/benchmarks/videos/
+
+# If a packaged asset must be committed, list that exact path explicitly rather
+# than un-ignoring a whole directory, e.g.:
+# !/assets/models/placeholder.glb
