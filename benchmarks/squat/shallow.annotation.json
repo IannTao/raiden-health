@@ -1,0 +1,14 @@
+{
+  "name": "shallow",
+  "description": "Synthetic shallow rep built from the first 25 frames of the public-domain clip and replayed back to standing, slowed to a 1.8x timeline. The motion is real footage; only the depth range and timing are edited.",
+  "source": "CDC Growing Stronger - Muscle Strengthening at Home - Half squat (public domain)",
+  "synthetic": true,
+  "target_reps": 10,
+  "expected": {
+    "reps": 10,
+    "pauses": 0,
+    "depth": "shallow",
+    "valgus": "stable",
+    "tempo": "steady"
+  }
+}

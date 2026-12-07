@@ -1,0 +1,14 @@
+{
+  "name": "fast",
+  "description": "The standard public-domain rep replayed on a 0.4x timeline so the lowering phase is faster than 1.2 seconds. Frames are unchanged; only their timestamps are compressed.",
+  "source": "CDC Growing Stronger - Muscle Strengthening at Home - Half squat (public domain)",
+  "synthetic": true,
+  "target_reps": 10,
+  "expected": {
+    "reps": 10,
+    "pauses": 0,
+    "depth": "sufficient",
+    "valgus": "stable",
+    "tempo": "fast"
+  }
+}

@@ -11,7 +11,7 @@ use bevy::prelude::*;
 
 use crate::screens::Screen;
 
-pub use worker::{CameraState, ModelState, PoseRuntime, PreviewFrame};
+pub use worker::{CameraState, ModelState, Observation, PoseRuntime, PreviewFrame};
 
 pub struct PosePlugin;
 
@@ -19,12 +19,21 @@ impl Plugin for PosePlugin {
     fn build(&self, app: &mut App) {
         app.init_resource::<PoseRuntime>()
             .add_systems(OnEnter(Screen::StationCheck), start_pipeline)
-            .add_systems(OnExit(Screen::StationCheck), stop_pipeline);
+            // The live workout continues on the same capture/inference workers,
+            // so the user does not lose the station lock when entering it.
+            .add_systems(OnEnter(Screen::WorkoutPreview), start_pipeline_if_stopped)
+            .add_systems(OnEnter(Screen::Home), stop_pipeline)
+            .add_systems(OnEnter(Screen::Demonstration), stop_pipeline)
+            .add_systems(OnEnter(Screen::SafetyGate), stop_pipeline);
     }
 }
 
 fn start_pipeline(mut runtime: ResMut<PoseRuntime>) {
     runtime.start();
+}
+
+fn start_pipeline_if_stopped(mut runtime: ResMut<PoseRuntime>) {
+    runtime.start_if_stopped();
 }
 
 fn stop_pipeline(mut runtime: ResMut<PoseRuntime>) {

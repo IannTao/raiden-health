@@ -181,6 +181,18 @@ impl PoseRuntime {
         self.shared = Some(shared);
     }
 
+    pub fn is_running(&self) -> bool {
+        self.shared.is_some()
+    }
+
+    /// Starts workers only when they are not already running. Used when moving
+    /// from the station self-check into the live workout.
+    pub fn start_if_stopped(&mut self) {
+        if !self.is_running() {
+            self.start();
+        }
+    }
+
     /// Stops the workers and joins them. Called when leaving the screen so the
     /// camera is released promptly for the next visit.
     pub fn stop(&mut self) {

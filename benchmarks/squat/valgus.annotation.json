@@ -1,0 +1,14 @@
+{
+  "name": "valgus",
+  "description": "Synthetic knee-inward variant: the standard real frames are squeezed horizontally around knee height, strongest at the bottom and absent while standing. Keypoints were extracted from the warped frames with the bundled RTMPose model.",
+  "source": "CDC Growing Stronger - Muscle Strengthening at Home - Half squat (public domain), warped by this repository",
+  "synthetic": true,
+  "target_reps": 10,
+  "expected": {
+    "reps": 10,
+    "pauses": 0,
+    "depth": "sufficient",
+    "valgus": "tendency",
+    "tempo": "steady"
+  }
+}

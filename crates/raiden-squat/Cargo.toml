@@ -1,0 +1,9 @@
+[package]
+name = "raiden-squat"
+description = "Deterministic squat rep counting and set-summary rules for raiden-health"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+raiden-pose = { workspace = true }

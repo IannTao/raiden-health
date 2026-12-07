@@ -1,0 +1,14 @@
+{
+  "name": "standard",
+  "description": "Public-domain CDC half-squat demonstration, one clean rep looped 10 times at its original timing. Real footage, no visual edits.",
+  "source": "CDC Growing Stronger - Muscle Strengthening at Home - Half squat (public domain)",
+  "synthetic": false,
+  "target_reps": 10,
+  "expected": {
+    "reps": 10,
+    "pauses": 0,
+    "depth": "sufficient",
+    "valgus": "stable",
+    "tempo": "steady"
+  }
+}

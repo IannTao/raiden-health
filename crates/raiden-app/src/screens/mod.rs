@@ -6,8 +6,9 @@ mod safety_gate;
 mod station_check;
 mod workout_preview;
 
-/// Top-level UI screens. The workout session state machine (sets, rests,
-/// reps) will be added inside `Screen::WorkoutPreview` in later milestones.
+/// Top-level UI screens. `WorkoutPreview` is the live MVP-5 workout (rep
+/// counter, pause guidance and per-set summary); the multi-set rest flow is a
+/// later milestone.
 #[derive(States, Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
 pub enum Screen {
     #[default]
