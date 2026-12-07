@@ -13,7 +13,17 @@ pub fn run() {
     let store_path = store.path().display().to_string();
     let outcome = store.load();
     let app_session = AppSession::from_snapshot(outcome.session);
-    let initial_screen = session::initial_screen(&app_session);
+    let initial_screen = std::env::var("RAIDEN_START_SCREEN")
+        .ok()
+        .and_then(|value| match value.as_str() {
+            // Developer switch used by the acceptance record and manual QA;
+            // it never bypasses the safety gate.
+            "station" if app_session.can_start_workout() => Some(screens::Screen::StationCheck),
+            "demo" if app_session.can_start_workout() => Some(screens::Screen::Demonstration),
+            "home" if app_session.can_start_workout() => Some(screens::Screen::Home),
+            _ => None,
+        })
+        .unwrap_or_else(|| session::initial_screen(&app_session));
     let initial_save_status = if outcome.status == LoadStatus::Loaded {
         SaveStatus::Saved
     } else {
@@ -55,7 +65,7 @@ pub fn run() {
     .insert_resource(initial_save_status)
     .insert_resource(AvatarState::with_cache(avatar_cache))
     .insert_state(initial_screen)
-    .add_plugins((RaidenUiPlugin, AvatarPlugin))
+    .add_plugins((RaidenUiPlugin, AvatarPlugin, crate::pose::PosePlugin))
     .add_systems(Startup, (setup_camera, font::log_font_availability));
 
     match outcome.status {

@@ -574,7 +574,7 @@ fn tick_demo(
     }
     if timeline.0.tick(time.delta()) {
         *outcome = DemoStatus(DemoOutcome::Completed);
-        next_screen.set(Screen::WorkoutPreview);
+        next_screen.set(Screen::StationCheck);
     }
 }
 

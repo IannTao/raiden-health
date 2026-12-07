@@ -295,7 +295,7 @@ fn skip_button() -> impl Bundle {
                 voice.stop(StopReason::Skipped);
                 voice.stop_playback(&mut commands);
                 status.0 = DemoOutcome::Skipped;
-                next_screen.set(Screen::WorkoutPreview);
+                next_screen.set(Screen::StationCheck);
             },
         ),
     )
@@ -434,7 +434,7 @@ fn skip_with_keyboard(
         voice.stop(StopReason::Skipped);
         voice.stop_playback(&mut commands);
         status.0 = DemoOutcome::Skipped;
-        next_screen.set(Screen::WorkoutPreview);
+        next_screen.set(Screen::StationCheck);
     }
 }
 

@@ -51,6 +51,58 @@ license here before committing a file.
   files and minimum sizes at startup; the test suite also validates the
   checked-in directory.
 
+## `pose/rtmpose-s_body7_256x192.onnx`
+
+- **Used by:** offline COCO-17 pose inference in `raiden-app::pose::engine`
+  (MVP-4 station self-check).
+- **Source:** OpenMMLab MMPose RTMPose-s ONNX SDK export
+  `https://download.openmmlab.com/mmpose/v1/projects/rtmposev1/onnx_sdk/rtmpose-s_simcc-body7_pt-body7_420e-256x192-acd4a1ef_20230504.zip`
+  (the archive's `end2end.onnx`), downloaded 2026-12-07.
+- **Model card / training:** RTMPose-S body7, 256×192 input, COCO-17 keypoints;
+  trained by OpenMMLab on the body7 mixture. The MMpose project and the
+  released weights are **Apache-2.0**; no non-commercial data is added by this
+  repository. No game-extracted or Mixamo assets are involved.
+- **License:** Apache-2.0. Commercial use and redistribution are permitted with
+  attribution; this notice is the attribution.
+- **Size:** 21,890,172 bytes (20.88 MiB), directly committed, below the 30 MiB
+  no-LFS threshold. SHA-256
+  `9AEB635B83F86AEA45CF45D85798F7EBA1A162DE8E0D721C44E54FE5EEBAF47D`.
+- **Output:** `simcc_x [1,17,384]`, `simcc_y [1,17,512]`; decoded by
+  `raiden-pose::simcc` and documented in ADR-0005.
+
+## `runtime/onnxruntime.dll`
+
+- **Used by:** the ONNX Runtime process used by `raiden-app::pose::engine`.
+  Loaded dynamically with `ort::init_from` so it cannot collide with
+  sherpa-onnx's separately linked ONNX Runtime.
+- **Source:** NuGet package `Microsoft.ML.OnnxRuntime` version **1.31.0**,
+  `runtimes/win-x64/native/onnxruntime.dll`, downloaded 2026-12-07.
+- **License:** MIT (Microsoft ONNX Runtime).
+- **Size:** 17,253,176 bytes. SHA-256
+  `0C42DC4E278F0968FDF9EBF1B1E54A74C657A9942E70803E453C91993451CF4C`.
+- **Packaging:** committed directly so a built app runs with no network. The
+  installer must place it next to the executable or in `assets/runtime/`;
+  `runtime_library_path` also honours `RAIDEN_ORT_DYLIB`.
+
+## `benchmarks/videos/person-front-360.jpg`（基准回放夹具）
+
+- **Used by:** `crates/raiden-app/tests/video_replay.rs` and the developer
+  `pose_probe` example; not loaded by the shipping UI.
+- **Source:** Library of Congress, *Full-length portrait of a man, standing,
+  facing front* (digital id `cph.3c32093`,
+  `https://commons.wikimedia.org/wiki/File:Full-length_portrait_of_a_man,_standing,_facing_front_LCCN2005692477.jpg`).
+  The Commons file records "No known restrictions on publication in the U.S."
+  and is in the public domain.
+- **Modification:** cropped to the standing figure and resized to 360 px wide,
+  then re-encoded as JPEG by this repository.
+- **License:** public domain. Size 51,838 bytes, SHA-256
+  `E6DE510D6DD9B989D5174BE908F541534CEAEFAF9F9285511E86B0A12D2597AB`.
+- **Companion:** `benchmarks/videos/person-front.frames.json` (90 frames,
+  30 FPS, deterministic timestamps), SHA-256
+  `4062CBA72660D420966935C9FE18CBA3DF31D5A67FC818475551546BD6BA0CA5`.
+  The fixture is tiny and committed intentionally; longer recordings remain
+  ignored by `.gitignore`.
+
 ## Forbidden material
 
 Do **not** commit, bundle or generate game-extracted models, especially any

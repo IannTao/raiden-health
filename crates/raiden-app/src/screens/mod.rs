@@ -3,6 +3,7 @@ use bevy::prelude::*;
 mod demonstration;
 mod home;
 mod safety_gate;
+mod station_check;
 mod workout_preview;
 
 /// Top-level UI screens. The workout session state machine (sets, rests,
@@ -13,6 +14,7 @@ pub enum Screen {
     SafetyGate,
     Home,
     Demonstration,
+    StationCheck,
     WorkoutPreview,
 }
 
@@ -20,5 +22,6 @@ pub fn plugin(app: &mut App) {
     safety_gate::plugin(app);
     home::plugin(app);
     demonstration::plugin(app);
+    station_check::plugin(app);
     workout_preview::plugin(app);
 }
