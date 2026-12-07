@@ -3,9 +3,10 @@ use bevy::prelude::*;
 use raiden_store::{LoadStatus, SessionStore};
 
 use crate::avatar::{AvatarAssetCache, AvatarPlugin, AvatarState};
+use crate::history::{self, SummaryState, TrainingHistoryResource};
 use crate::screens;
 use crate::session::{self, AppSession, SaveStatus, SessionStoreResource};
-use crate::{font, theme, ui, voice};
+use crate::{font, perf, theme, ui, voice};
 
 /// Assembles the desktop application and runs Bevy's event loop.
 pub fn run() {
@@ -59,20 +60,28 @@ pub fn run() {
                 file_path: asset_root,
                 ..default()
             }),
-    )
-    .insert_resource(ClearColor(theme::BACKGROUND))
-    .insert_resource(SessionStoreResource(store))
-    .insert_resource(app_session)
-    .insert_resource(initial_save_status)
-    .insert_resource(AvatarState::with_cache(avatar_cache))
-    .insert_state(initial_screen)
-    .add_plugins((
-        RaidenUiPlugin,
-        AvatarPlugin,
-        crate::pose::PosePlugin,
-        crate::workout::WorkoutPlugin,
-    ))
-    .add_systems(Startup, (setup_camera, font::log_font_availability));
+    );
+
+    // Load after the default plugins install the tracing subscriber so the
+    // restore/fallback reason is visible in the log.
+    let training_history = history::load_history(&store);
+
+    app.insert_resource(ClearColor(theme::BACKGROUND))
+        .insert_resource(SessionStoreResource(store))
+        .insert_resource(app_session)
+        .insert_resource(TrainingHistoryResource(training_history))
+        .insert_resource(SummaryState::default())
+        .insert_resource(initial_save_status)
+        .insert_resource(AvatarState::with_cache(avatar_cache))
+        .insert_state(initial_screen)
+        .add_plugins((
+            RaidenUiPlugin,
+            AvatarPlugin,
+            crate::pose::PosePlugin,
+            crate::workout::WorkoutPlugin,
+            perf::PerfPlugin,
+        ))
+        .add_systems(Startup, (setup_camera, font::log_font_availability));
 
     match outcome.status {
         LoadStatus::Loaded => info!("已恢复本地会话：{store_path}"),

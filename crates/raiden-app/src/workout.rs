@@ -14,15 +14,17 @@ use raiden_cue::{
     CueDecision, CueDisplay, CueObservation, IssueFlags, LiveCue, LiveCueArbitrator, LiveIssue,
 };
 use raiden_domain::{DEFAULT_SETS, RestTimer};
+use raiden_history::TrainingRecord;
 use raiden_pose::Pose;
 use raiden_squat::{
     AttemptRecord, SetSummary, SquatAnalyzer, SquatConfig, SquatEvent, missing_required,
 };
 use raiden_voice::CuePriority;
 
+use crate::history::{SummaryState, TrainingHistoryResource, now_unix_seconds, save_record};
 use crate::pose::PoseRuntime;
 use crate::screens::Screen;
-use crate::session::AppSession;
+use crate::session::{AppSession, SessionStoreResource};
 use crate::voice::VoiceRuntime;
 
 /// How long required keypoints may be continuously missing before the
@@ -56,8 +58,26 @@ pub struct PendingLiveCue {
 pub enum WorkoutTransition {
     /// Sets 1 and 2 ended; show the rest screen with the finished summary.
     ToRest,
-    /// Set 3 ended; the workout screen shows the completion panel.
+    /// Set 3 ended; the session is complete and the summary page takes over.
     ToComplete,
+}
+
+/// Set when a screen or shortcut wants to leave training and show the summary
+/// (or go home when no set was finished). A single system consumes it so the
+/// record is written exactly once.
+#[derive(Resource, Debug, Default)]
+pub struct SessionEndRequest {
+    pending: bool,
+}
+
+impl SessionEndRequest {
+    pub fn request_end(&mut self) {
+        self.pending = true;
+    }
+
+    pub fn take(&mut self) -> bool {
+        std::mem::take(&mut self.pending)
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -302,6 +322,18 @@ impl WorkoutState {
 
     pub fn total_sets(&self) -> u8 {
         self.total_sets
+    }
+
+    /// Snapshot of the finished session for the local history. Returns `None`
+    /// when no set was completed, which is exactly the no-write contract for a
+    /// first-set abort.
+    pub fn training_record(&self, finished_at_unix_seconds: i64) -> Option<TrainingRecord> {
+        TrainingRecord::from_summaries(
+            finished_at_unix_seconds,
+            self.total_sets,
+            self.target_reps,
+            &self.summaries,
+        )
     }
 
     /// 1-based number shown while a set is active; during rest this is the set
@@ -567,6 +599,7 @@ pub fn interrupt_training(
     state: &mut WorkoutState,
     voice: &mut VoiceRuntime,
     commands: &mut Commands,
+    request: &mut SessionEndRequest,
     interrupt: Interrupt,
 ) {
     match interrupt {
@@ -585,6 +618,7 @@ pub fn interrupt_training(
             state.stop();
             voice.stop(raiden_voice::StopReason::Skipped);
             voice.stop_playback(commands);
+            request.request_end();
             info!("训练已结束：计次、倒计时与语音立即停止");
         }
     }
@@ -595,10 +629,11 @@ pub struct WorkoutPlugin;
 impl Plugin for WorkoutPlugin {
     fn build(&self, app: &mut App) {
         app.init_resource::<WorkoutState>()
+            .init_resource::<SessionEndRequest>()
             .add_systems(OnEnter(Screen::WorkoutPreview), prepare_workout)
             .add_systems(OnEnter(Screen::StationCheck), prepare_station)
             .add_systems(OnEnter(Screen::Home), reset_session)
-            .add_systems(Update, drive_transitions)
+            .add_systems(Update, (drive_transitions, finalize_session).chain())
             .add_systems(
                 Update,
                 (advance_workout, forward_live_cue)
@@ -639,12 +674,52 @@ fn reset_session(mut state: ResMut<WorkoutState>) {
     state.reset_session();
 }
 
-fn drive_transitions(mut state: ResMut<WorkoutState>, mut next_screen: ResMut<NextState<Screen>>) {
+fn drive_transitions(
+    mut state: ResMut<WorkoutState>,
+    mut request: ResMut<SessionEndRequest>,
+    mut next_screen: ResMut<NextState<Screen>>,
+) {
     match state.take_transition() {
         Some(WorkoutTransition::ToRest) => next_screen.set(Screen::Rest),
-        Some(WorkoutTransition::ToComplete) => {}
+        // The summary page replaces the old in-workout completion panel; the
+        // single finalize system writes the record and changes the screen.
+        Some(WorkoutTransition::ToComplete) => request.request_end(),
         None => {}
     }
+}
+
+/// Writes the finished session (if it has at least one completed set) and
+/// routes to the summary page. A zero-set abort goes home without touching the
+/// stored history.
+fn finalize_session(
+    mut request: ResMut<SessionEndRequest>,
+    mut state: ResMut<WorkoutState>,
+    mut history: ResMut<TrainingHistoryResource>,
+    mut summary: ResMut<SummaryState>,
+    store: Res<SessionStoreResource>,
+    mut next_screen: ResMut<NextState<Screen>>,
+) {
+    if !request.take() {
+        return;
+    };
+    let Some(record) = state.training_record(now_unix_seconds()) else {
+        info!("本次训练未完成任何组，不写入本地训练记录");
+        state.reset_session();
+        next_screen.set(Screen::Home);
+        return;
+    };
+    info!(
+        "本次训练结束：完成 {}，共 {} 次有效次数，写入本地训练记录",
+        record.sets_label(),
+        record.total_reps()
+    );
+    let write = save_record(&mut history.0, &store, record.clone());
+    if write.is_failure() {
+        warn!("训练记录未写入磁盘，仅当前运行可见");
+    }
+    summary.record = Some(record);
+    summary.write = Some(write);
+    next_screen.set(Screen::Summary);
 }
 
 fn advance_workout(
@@ -672,15 +747,26 @@ fn handle_shortcuts(
     mut state: ResMut<WorkoutState>,
     mut voice: ResMut<VoiceRuntime>,
     mut commands: Commands,
-    mut next_screen: ResMut<NextState<Screen>>,
+    mut request: ResMut<SessionEndRequest>,
 ) {
     match shortcut_interrupt(&keys) {
         Some(Interrupt::End) => {
-            interrupt_training(&mut state, &mut voice, &mut commands, Interrupt::End);
-            next_screen.set(Screen::Home);
+            interrupt_training(
+                &mut state,
+                &mut voice,
+                &mut commands,
+                &mut request,
+                Interrupt::End,
+            );
         }
         Some(Interrupt::Pause) => {
-            interrupt_training(&mut state, &mut voice, &mut commands, Interrupt::Pause);
+            interrupt_training(
+                &mut state,
+                &mut voice,
+                &mut commands,
+                &mut request,
+                Interrupt::Pause,
+            );
         }
         None => {}
     }
@@ -913,5 +999,43 @@ mod tests {
         assert_eq!(state.completed_sets(), 0);
         assert_eq!(state.target_reps(), 8);
         assert_eq!(state.total_sets(), 3);
+    }
+
+    #[test]
+    fn a_first_set_abort_produces_no_training_record() {
+        let state = active_state();
+        assert!(state.training_record(1_000).is_none());
+    }
+
+    #[test]
+    fn ending_after_one_set_produces_a_one_of_three_record() {
+        let mut state = active_state();
+        state.end_set().expect("set ends");
+        state.stop();
+        let record = state
+            .training_record(1_000)
+            .expect("one completed set must be recorded");
+        assert_eq!(record.sets_label(), "1/3 组");
+        assert_eq!(record.completed_sets(), 1);
+        assert_eq!(record.total_sets(), 3);
+        assert_eq!(record.sets().len(), 1);
+        assert_eq!(record.finished_at_unix_seconds(), 1_000);
+    }
+
+    #[test]
+    fn a_full_three_set_session_records_three_of_three() {
+        let mut state = active_state();
+        for _ in 0..3 {
+            state.end_set().expect("set ends");
+            if state.is_resting() {
+                state.skip_rest();
+                state.start_set();
+            }
+        }
+        let record = state.training_record(2_000).expect("record");
+        assert_eq!(record.sets_label(), "3/3 组");
+        assert_eq!(record.sets().len(), 3);
+        assert_eq!(record.total_reps(), 0);
+        assert_eq!(record.trend().depth, raiden_history::Trend::Stable);
     }
 }

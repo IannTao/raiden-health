@@ -7,6 +7,7 @@ rust-version.workspace = true
 
 [dependencies]
 raiden-domain = { workspace = true }
+raiden-history = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
 

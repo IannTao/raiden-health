@@ -16,7 +16,7 @@ use crate::pose::{CameraState, PoseRuntime, PreviewFrame};
 use crate::screens::Screen;
 use crate::session::AppSession;
 use crate::voice::{self, VoiceRuntime};
-use crate::workout::{Interrupt, WorkoutState, interrupt_training};
+use crate::workout::{Interrupt, SessionEndRequest, WorkoutState, interrupt_training};
 use crate::{theme, ui};
 use raiden_pose::keypoint::KeypointKind;
 
@@ -34,9 +34,6 @@ struct LivePanel;
 
 #[derive(Component)]
 struct PauseOverlay;
-
-#[derive(Component)]
-struct CompleteOverlay;
 
 #[derive(Component)]
 struct WorkoutHeaderTitle;
@@ -144,7 +141,6 @@ fn setup(
                 });
             });
             spawn_pause_overlay(root);
-            spawn_complete_overlay(root);
         });
 }
 
@@ -325,39 +321,41 @@ fn spawn_live_panel(parent: &mut ChildSpawnerCommands<'_>) {
                             |_: On<PointerClick>,
                              mut state: ResMut<WorkoutState>,
                              mut voice: ResMut<VoiceRuntime>,
-                             mut commands: Commands| {
+                             mut commands: Commands,
+                             mut request: ResMut<SessionEndRequest>| {
                                 interrupt_training(
                                     &mut state,
                                     &mut voice,
                                     &mut commands,
+                                    &mut request,
                                     Interrupt::Pause,
                                 );
                             },
                         ),
                     ));
                     controls.spawn((
-                    ui::button(
-                        "结束训练",
-                        17.0,
-                        ui::ButtonPalette::secondary(),
-                        percent(50),
-                    ),
-                    observe(
-                        |_: On<PointerClick>,
-                         mut state: ResMut<WorkoutState>,
-                         mut voice: ResMut<VoiceRuntime>,
-                         mut commands: Commands,
-                         mut next_screen: ResMut<NextState<Screen>>| {
-                            interrupt_training(
-                                &mut state,
-                                &mut voice,
-                                &mut commands,
-                                Interrupt::End,
-                            );
-                            next_screen.set(Screen::Home);
-                        },
-                    ),
-                ));
+                        ui::button(
+                            "结束训练",
+                            17.0,
+                            ui::ButtonPalette::secondary(),
+                            percent(50),
+                        ),
+                        observe(
+                            |_: On<PointerClick>,
+                             mut state: ResMut<WorkoutState>,
+                             mut voice: ResMut<VoiceRuntime>,
+                             mut commands: Commands,
+                             mut request: ResMut<SessionEndRequest>| {
+                                interrupt_training(
+                                    &mut state,
+                                    &mut voice,
+                                    &mut commands,
+                                    &mut request,
+                                    Interrupt::End,
+                                );
+                            },
+                        ),
+                    ));
                 });
             panel.spawn((
                 Node {
@@ -442,11 +440,13 @@ fn spawn_pause_overlay(parent: &mut ChildSpawnerCommands<'_>) {
                             |_: On<PointerClick>,
                              mut state: ResMut<WorkoutState>,
                              mut voice: ResMut<VoiceRuntime>,
-                             mut commands: Commands| {
+                             mut commands: Commands,
+                             mut request: ResMut<SessionEndRequest>| {
                                 interrupt_training(
                                     &mut state,
                                     &mut voice,
                                     &mut commands,
+                                    &mut request,
                                     Interrupt::Pause,
                                 );
                             },
@@ -464,74 +464,14 @@ fn spawn_pause_overlay(parent: &mut ChildSpawnerCommands<'_>) {
                              mut state: ResMut<WorkoutState>,
                              mut voice: ResMut<VoiceRuntime>,
                              mut commands: Commands,
-                             mut next_screen: ResMut<NextState<Screen>>| {
+                             mut request: ResMut<SessionEndRequest>| {
                                 interrupt_training(
                                     &mut state,
                                     &mut voice,
                                     &mut commands,
+                                    &mut request,
                                     Interrupt::End,
                                 );
-                                next_screen.set(Screen::Home);
-                            },
-                        ),
-                    ));
-                });
-        });
-}
-
-fn spawn_complete_overlay(parent: &mut ChildSpawnerCommands<'_>) {
-    parent
-        .spawn((
-            Node {
-                position_type: PositionType::Absolute,
-                left: px(0),
-                top: px(0),
-                width: percent(100),
-                height: percent(100),
-                align_items: AlignItems::Center,
-                justify_content: JustifyContent::Center,
-                display: Display::None,
-                ..default()
-            },
-            BackgroundColor(Color::srgba(0.02, 0.03, 0.04, 0.88)),
-            CompleteOverlay,
-        ))
-        .with_children(|overlay| {
-            overlay
-                .spawn((
-                    Node {
-                        width: px(460),
-                        flex_direction: FlexDirection::Column,
-                        row_gap: px(14),
-                        padding: UiRect::all(px(28)),
-                        border: UiRect::all(px(1)),
-                        border_radius: BorderRadius::all(px(20)),
-                        ..default()
-                    },
-                    BackgroundColor(theme::SURFACE),
-                    BorderColor::all(theme::SURFACE_BORDER),
-                ))
-                .with_children(|card| {
-                    card.spawn(ui::text("3 组训练完成", 32.0, theme::TEXT_PRIMARY));
-                    card.spawn(ui::paragraph(
-                        "本次训练的三组都已完成。每组结束后都进入过组间休息；\
-                         如有疼痛或不适请立即停止。",
-                        15.0,
-                        theme::TEXT_MUTED,
-                    ));
-                    card.spawn((
-                        ui::button(
-                            "返回首页",
-                            17.0,
-                            ui::ButtonPalette::primary(),
-                            percent(100),
-                        ),
-                        observe(
-                            |_: On<PointerClick>,
-                             mut state: ResMut<WorkoutState>,
-                             mut next_screen: ResMut<NextState<Screen>>| {
-                                state.reset_session();
-                                next_screen.set(Screen::Home);
                             },
                         ),
                     ));
@@ -733,20 +673,9 @@ fn sync_live(
     }
 }
 
-fn sync_overlays(
-    state: Res<WorkoutState>,
-    mut pause: Query<&mut Node, (With<PauseOverlay>, Without<CompleteOverlay>)>,
-    mut complete: Query<&mut Node, (With<CompleteOverlay>, Without<PauseOverlay>)>,
-) {
+fn sync_overlays(state: Res<WorkoutState>, mut pause: Query<&mut Node, With<PauseOverlay>>) {
     for mut node in &mut pause {
         node.display = if state.is_paused() {
-            Display::Flex
-        } else {
-            Display::None
-        };
-    }
-    for mut node in &mut complete {
-        node.display = if state.is_complete() {
             Display::Flex
         } else {
             Display::None

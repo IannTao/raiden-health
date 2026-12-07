@@ -1,12 +1,15 @@
 use bevy::ecs::hierarchy::ChildSpawnerCommands;
 use bevy::picking::events::PointerClick;
 use bevy::prelude::*;
+use bevy::ui_widgets::observe;
 
+use crate::history::{TrainingHistoryResource, format_record_line};
 use crate::screens::Screen;
 use crate::session::{AppSession, SaveStatus, SessionStoreResource, persist};
 use crate::voice;
 use crate::{theme, ui};
 use raiden_domain::{DEFAULT_SETS, Exercise, REST_SECONDS_STEP};
+use raiden_history::{HISTORY_CAPACITY, TrainingHistory, history_entry_line};
 
 #[derive(Component)]
 struct HomeSummaryText;
@@ -20,17 +23,37 @@ struct HomeRestValueText;
 #[derive(Component)]
 struct HomeSaveStatusText;
 
+#[derive(Component)]
+struct HomeHistoryDetails;
+
+#[derive(Component)]
+struct HomeHistoryToggleLabel;
+
+/// Whether the recent-record list on the home screen is expanded.
+#[derive(Resource, Debug, Default)]
+struct HomeHistoryExpanded(bool);
+
 pub fn plugin(app: &mut App) {
-    app.add_systems(OnEnter(Screen::Home), setup).add_systems(
-        Update,
-        (sync_summary, sync_reps, sync_rest, sync_save_status),
-    );
+    app.init_resource::<HomeHistoryExpanded>()
+        .add_systems(OnEnter(Screen::Home), setup)
+        .add_systems(
+            Update,
+            (
+                sync_summary,
+                sync_reps,
+                sync_rest,
+                sync_save_status,
+                sync_history_expanded,
+            ),
+        );
 }
 
 fn setup(
     mut commands: Commands,
     session: Res<AppSession>,
     save_status: Res<SaveStatus>,
+    history: Res<TrainingHistoryResource>,
+    mut expanded: ResMut<HomeHistoryExpanded>,
     mut next_screen: ResMut<NextState<Screen>>,
 ) {
     if !session.can_start_workout() {
@@ -38,11 +61,13 @@ fn setup(
         return;
     }
 
+    *expanded = HomeHistoryExpanded(false);
     let preferences = session.preferences();
+    let records = &history.0;
 
     commands
         .spawn((
-            ui::screen_root(),
+            ui::scrollable_screen_root(),
             BackgroundColor(theme::BACKGROUND),
             DespawnOnExit(Screen::Home),
         ))
@@ -73,6 +98,8 @@ fn setup(
                         *save_status,
                     );
                 });
+
+                spawn_history_card(page, records, expanded.0);
 
                 page.spawn((
                     ui::text(
@@ -338,6 +365,160 @@ fn spawn_settings_card(
         });
 }
 
+fn spawn_history_card(
+    parent: &mut ChildSpawnerCommands<'_>,
+    history: &TrainingHistory,
+    expanded: bool,
+) {
+    let summary = history.summary();
+    parent
+        .spawn((
+            Node {
+                width: percent(100),
+                flex_direction: FlexDirection::Column,
+                row_gap: px(12),
+                padding: UiRect::all(px(22)),
+                border: UiRect::all(px(1)),
+                border_radius: BorderRadius::all(px(18)),
+                ..default()
+            },
+            BackgroundColor(theme::SURFACE),
+            BorderColor::all(theme::SURFACE_BORDER),
+        ))
+        .with_children(|card| {
+            card.spawn(Node {
+                width: percent(100),
+                justify_content: JustifyContent::SpaceBetween,
+                align_items: AlignItems::Center,
+                ..default()
+            })
+            .with_children(|header| {
+                header.spawn((
+                    Node {
+                        flex_direction: FlexDirection::Column,
+                        row_gap: px(3),
+                        ..default()
+                    },
+                    children![
+                        ui::text("最近训练趋势", 22.0, theme::TEXT_PRIMARY),
+                        ui::text(
+                            format!(
+                                "本地滚动保存最近 {HISTORY_CAPACITY} 次 · 本次启动已恢复 {} 次",
+                                history.len()
+                            ),
+                            13.0,
+                            theme::TEXT_FAINT,
+                        ),
+                    ],
+                ));
+                header.spawn((
+                    Node {
+                        padding: UiRect::axes(px(10), px(4)),
+                        border_radius: BorderRadius::all(px(999)),
+                        ..default()
+                    },
+                    BackgroundColor(theme::SURFACE_ALT),
+                    children![ui::text(
+                        format!("{} / {HISTORY_CAPACITY} 次", history.len()),
+                        12.0,
+                        theme::ACCENT
+                    )],
+                ));
+            });
+
+            card.spawn(ui::paragraph(
+                history_entry_line(&summary),
+                15.0,
+                if history.is_empty() {
+                    theme::TEXT_MUTED
+                } else {
+                    theme::TEXT_PRIMARY
+                },
+            ));
+
+            if history.is_empty() {
+                card.spawn(ui::text(
+                    "完成至少 1 组后会自动写入；第 1 组未完成即退出不会留下记录。",
+                    13.0,
+                    theme::TEXT_FAINT,
+                ));
+                return;
+            }
+
+            card.spawn(Node {
+                width: percent(100),
+                flex_direction: FlexDirection::Row,
+                column_gap: px(14),
+                ..default()
+            })
+            .with_children(|row| {
+                for line in [
+                    summary.trends.depth_text(),
+                    summary.trends.knee_text(),
+                    summary.trends.tempo_text(),
+                ] {
+                    row.spawn(ui::flex_paragraph(line, 14.0, theme::TEXT_MUTED));
+                }
+            });
+
+            card.spawn((
+                ui::button_marked(
+                    if expanded {
+                        "收起明细"
+                    } else {
+                        "展开最近记录"
+                    },
+                    14.0,
+                    ui::ButtonPalette::secondary(),
+                    px(180),
+                    HomeHistoryToggleLabel,
+                ),
+                observe(
+                    |_: On<PointerClick>, mut expanded: ResMut<HomeHistoryExpanded>| {
+                        expanded.0 = !expanded.0;
+                    },
+                ),
+            ));
+
+            card.spawn((
+                Node {
+                    width: percent(100),
+                    flex_direction: FlexDirection::Row,
+                    flex_wrap: FlexWrap::Wrap,
+                    column_gap: px(14),
+                    row_gap: px(6),
+                    display: if expanded {
+                        Display::Flex
+                    } else {
+                        Display::None
+                    },
+                    ..default()
+                },
+                HomeHistoryDetails,
+            ))
+            .with_children(|details| {
+                for record in history.newest_first().take(10) {
+                    details.spawn((
+                        ui::text(format_record_line(record), 12.5, theme::TEXT_MUTED),
+                        Node {
+                            width: percent(49),
+                            ..default()
+                        },
+                    ));
+                }
+            });
+            card.spawn(ui::text(
+                format!(
+                    "明细展示最近 {} 次；全部 {} 次记录都参与上面的趋势计算。",
+                    history.len().min(10),
+                    history.len()
+                ),
+                12.0,
+                theme::TEXT_FAINT,
+            ));
+        });
+}
+
 fn setting_header(label: &'static str, value: String, marker: impl Component) -> impl Bundle {
     (
         Node {
@@ -423,5 +604,29 @@ fn sync_save_status(
     for (mut text, mut color) in &mut texts {
         **text = save_status.message().to_string();
         color.0 = save_status_color(*save_status);
+    }
+}
+
+fn sync_history_expanded(
+    expanded: Res<HomeHistoryExpanded>,
+    mut details: Query<&mut Node, With<HomeHistoryDetails>>,
+    mut labels: Query<&mut Text, With<HomeHistoryToggleLabel>>,
+) {
+    if !expanded.is_changed() {
+        return;
+    }
+    for mut node in &mut details {
+        node.display = if expanded.0 {
+            Display::Flex
+        } else {
+            Display::None
+        };
+    }
+    for mut text in &mut labels {
+        **text = if expanded.0 {
+            "收起明细".to_string()
+        } else {
+            "展开最近记录".to_string()
+        };
     }
 }

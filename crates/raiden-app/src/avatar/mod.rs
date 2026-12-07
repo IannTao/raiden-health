@@ -179,7 +179,7 @@ impl FpsMeter {
         self.average.max(0.0).round() as u32
     }
 
-    fn sample(&mut self, delta_seconds: f32) {
+    pub(crate) fn sample(&mut self, delta_seconds: f32) {
         if delta_seconds <= f32::EPSILON {
             return;
         }
@@ -229,11 +229,11 @@ impl Plugin for AvatarPlugin {
                     bind_rig,
                     animate_rig,
                     tick_demo,
-                    sample_fps,
                 )
                     .chain()
                     .run_if(in_state(Screen::Demonstration)),
-            );
+            )
+            .add_systems(Update, sample_fps);
     }
 }
 

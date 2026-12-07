@@ -8,6 +8,7 @@ members = [
     "crates/raiden-pose",
     "crates/raiden-squat",
     "crates/raiden-cue",
+    "crates/raiden-history",
     "crates/raiden-app",
 ]
 
@@ -36,6 +37,8 @@ raiden-voice = { path = "crates/raiden-voice" }
 raiden-pose = { path = "crates/raiden-pose" }
 raiden-squat = { path = "crates/raiden-squat" }
 raiden-cue = { path = "crates/raiden-cue" }
+raiden-history = { path = "crates/raiden-history" }
+chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
 sherpa-onnx = "2.0.3"
 ort = { version = "2.0.0-rc.15", default-features = false, features = [
     "std",

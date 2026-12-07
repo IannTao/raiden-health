@@ -121,6 +121,11 @@ impl SessionStore {
         &self.path
     }
 
+    /// Companion file that stores the rolling training history.
+    pub fn history_path(&self) -> PathBuf {
+        self.path.with_file_name("history.json")
+    }
+
     /// Loads the session, falling back to defaults on every recoverable
     /// failure. This function never panics because of file contents.
     pub fn load(&self) -> LoadOutcome {
@@ -253,7 +258,7 @@ const fn default_rest_seconds() -> u16 {
     raiden_domain::REST_SECONDS_DEFAULT
 }
 
-fn temporary_path_for(path: &Path) -> PathBuf {
+pub(crate) fn temporary_path_for(path: &Path) -> PathBuf {
     path.with_extension(format!("json.{}.tmp", std::process::id()))
 }
 
