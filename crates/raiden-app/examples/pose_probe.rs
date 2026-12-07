@@ -101,10 +101,14 @@ fn main() {
     let elapsed = started.elapsed().as_secs_f32();
     let mean = mean(&inference_times);
     let p95 = percentile(&inference_times, 0.95);
+    let mean_fps = if mean.is_zero() {
+        0.0
+    } else {
+        1.0 / mean.as_secs_f32()
+    };
     println!(
-        "SUMMARY frames={} elapsed={elapsed:.2}s mean_inference_fps={:.1} mean_latency_ms={:.1} p95_latency_ms={:.1} unlocked={} unlocked_at={}",
+        "SUMMARY frames={} elapsed={elapsed:.2}s mean_inference_fps={mean_fps:.1} mean_latency_ms={:.1} p95_latency_ms={:.1} unlocked={} unlocked_at={}",
         inference_times.len(),
-        1.0 / mean.as_secs_f32().max(f64::EPSILON as f32),
         mean.as_secs_f32() * 1000.0,
         p95.as_secs_f32() * 1000.0,
         unlocked_at.is_some(),

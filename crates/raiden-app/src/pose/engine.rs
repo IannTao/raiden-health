@@ -41,6 +41,10 @@ pub fn default_model_path() -> Option<PathBuf> {
     {
         candidates.push(directory.join(MODEL_RELATIVE_PATH));
         candidates.push(directory.join("pose").join("rtmpose-s_body7_256x192.onnx"));
+        if let Some(parent) = directory.parent() {
+            candidates.push(parent.join(MODEL_RELATIVE_PATH));
+            candidates.push(parent.join("pose").join("rtmpose-s_body7_256x192.onnx"));
+        }
     }
     candidates.push(
         Path::new(env!("CARGO_MANIFEST_DIR"))

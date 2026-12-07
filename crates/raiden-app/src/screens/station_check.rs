@@ -327,6 +327,9 @@ fn sync_preview(
     mut dots: Query<(&PoseDot, &mut Node, &mut BackgroundColor), Without<PreviewPlaceholder>>,
     mut last: Local<Option<usize>>,
 ) {
+    if runtime.preview().is_none() {
+        *last = None;
+    }
     if let Some(preview) = runtime.preview() {
         let pointer = Arc::as_ptr(preview) as usize;
         if *last != Some(pointer) {
