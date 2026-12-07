@@ -17,10 +17,6 @@ use std::time::Duration;
 
 use raiden_pose::keypoint::{KeypointKind, Pose};
 
-/// Fraction of a rep's deepest point above which the knee/ankle ratio is
-/// sampled for the knee-inward tendency. Public so the summary and docs agree.
-pub const BOTTOM_RATIO_WINDOW: f32 = 0.65;
-
 /// Smallest allowed target rep count.
 pub const MIN_TARGET_REPS: u8 = 8;
 /// Largest allowed target rep count.
@@ -64,6 +60,9 @@ pub struct SquatConfig {
     pub depth_good: f32,
     /// A rep below this depth is reported as "略浅".
     pub depth_shallow: f32,
+    /// Fraction of the rep's deepest point above which the knee/ankle ratio is
+    /// sampled for the knee-inward tendency. `0.65` means the bottom 35%.
+    pub valgus_window: f32,
     /// Per-rep knee-width / ankle-width ratio below
     /// `standing_ratio * valgus_ratio` counts as a knee-inward tendency.
     pub valgus_ratio: f32,
@@ -88,6 +87,7 @@ impl Default for SquatConfig {
             target_reps: DEFAULT_TARGET_REPS,
             depth_good: 0.55,
             depth_shallow: 0.40,
+            valgus_window: 0.65,
             valgus_ratio: 0.88,
             fast_descent: Duration::from_millis(1_200),
             smoothing: 0.45,
@@ -115,6 +115,7 @@ impl SquatConfig {
         config.smoothing = config.smoothing.clamp(0.0, 1.0);
         config.depth_good = config.depth_good.clamp(0.0, 2.0);
         config.depth_shallow = config.depth_shallow.clamp(0.0, config.depth_good);
+        config.valgus_window = config.valgus_window.clamp(0.1, 1.0);
         config.valgus_ratio = config.valgus_ratio.clamp(0.05, 1.0);
         config
     }
@@ -140,9 +141,10 @@ pub struct RepRecord {
     /// the height of the knee measured while standing.
     pub depth: f32,
     /// Narrowest knee-width / ankle-width ratio in the bottom part of the rep
-    /// (depth at or above 65% of that rep's lowest point). This is where a
-    /// knee-inward tendency is most meaningful; the ratio near standing is
-    /// ignored because the ankles and perspective move independently.
+    /// (depth at or above [`SquatConfig::valgus_window`] of that rep's lowest
+    /// point). This is where a knee-inward tendency is most meaningful; the
+    /// ratio near standing is ignored because the ankles and perspective move
+    /// independently.
     pub knee_ankle_ratio: f32,
     /// Time from the last standing frame to the lowest point.
     pub descent: Duration,
@@ -508,7 +510,7 @@ impl SquatAnalyzer {
                 } else if depth <= active.max_depth - self.config.bottom_rise {
                     active.rise_frames = active.rise_frames.saturating_add(1);
                 }
-                if depth >= active.max_depth * BOTTOM_RATIO_WINDOW {
+                if depth >= active.max_depth * self.config.valgus_window {
                     active.bottom_knee_ankle_ratio = active.bottom_knee_ankle_ratio.min(ratio);
                 }
 
@@ -524,7 +526,7 @@ impl SquatAnalyzer {
                     self.phase = SquatPhase::Standing;
                     return events;
                 };
-                if depth >= active.max_depth * BOTTOM_RATIO_WINDOW {
+                if depth >= active.max_depth * self.config.valgus_window {
                     active.bottom_knee_ankle_ratio = active.bottom_knee_ankle_ratio.min(ratio);
                 }
                 if depth > active.max_depth {

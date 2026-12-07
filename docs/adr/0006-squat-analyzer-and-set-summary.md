@@ -72,7 +72,7 @@ depth = (平滑后的髋中点 y - 站立髋 y) / (站立膝 y - 站立髋 y)
 ratio = |左膝 x - 右膝 x| / |左踝 x - 右踝 x|
 ```
 
-站立时记录基线 `standing_ratio`。一个 rep 的判定取**最深点 65% 以上区间内的最窄 ratio**（`BOTTOM_RATIO_WINDOW = 0.65`），因为最低点附近最能反映膝盖方向，而站立/过渡帧的踝距会受透视影响。若 `ratio < standing_ratio * valgus_ratio (0.88)` 记为一次「向内靠拢倾向」。总结只描述倾向次数，不给诊断或绝对判断。
+站立时记录基线 `standing_ratio`。一个 rep 的判定取**最深点 65% 以上区间内的最窄 ratio**（`valgus_window = 0.65`），因为最低点附近最能反映膝盖方向，而站立/过渡帧的踝距会受透视影响。若 `ratio < standing_ratio * valgus_ratio (0.88)` 记为一次「向内靠拢倾向」。总结只描述倾向次数，不给诊断或绝对判断。
 
 ### 下 / 上节奏
 
@@ -98,6 +98,7 @@ ratio = |左膝 x - 右膝 x| / |左踝 x - 右踝 x|
 | `min_standing_gap` | 150 ms | 两次 rep 之间必须短暂站稳 |
 | `depth_good` | 0.55 | 公开数据基准中正常 rep 约 0.87–0.97，浅蹲样本约 0.47 |
 | `depth_shallow` | 0.40 | 低于此值在总结中明确提示「略浅」 |
+| `valgus_window` | 0.65 | 只在最深点 65% 以上区间取最窄膝/踝比；避开站立与过渡帧的透视噪声 |
 | `valgus_ratio` | 0.88 | 公开数据基准标准 rep 最窄 0.87（基线 0.84），合成内扣样本 0.65 |
 | `fast_descent` | 1.2 s | issue #10 明确要求「下放 < 1.2 秒提示偏快」 |
 | `smoothing` | 0.45 | 对髋部 y 做指数平滑，降低关键点抖动 |
