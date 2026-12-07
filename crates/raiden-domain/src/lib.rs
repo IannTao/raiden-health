@@ -6,6 +6,7 @@
 
 mod exercise;
 mod preferences;
+mod rest;
 mod safety;
 
 pub use exercise::Exercise;
@@ -13,6 +14,7 @@ pub use preferences::{
     REST_SECONDS_DEFAULT, REST_SECONDS_MAX, REST_SECONDS_MIN, REST_SECONDS_STEP,
     TARGET_REPS_DEFAULT, TARGET_REPS_MAX, TARGET_REPS_MIN, WorkoutPreferences,
 };
+pub use rest::{REST_EXTEND_SECONDS, RestTimer};
 pub use safety::{GateError, SafetyGate};
 
 /// The MVP only contains a single exercise, but the default number of sets is

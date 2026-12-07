@@ -1,0 +1,116 @@
+//! The four live issues the workout screen is allowed to surface.
+//!
+//! The variant order is the arbitration order. [`LiveIssue::ALL`] is sorted
+//! from the most important issue to the least important one, and every
+//! arbitration path uses that single list instead of repeating a priority
+//! table.
+
+use std::fmt;
+
+/// A problem detected from the current pose / rep.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum LiveIssue {
+    /// The body left the frame; nothing else can be judged reliably.
+    FullBodyLost,
+    /// The lowering phase was shorter than the configured tempo.
+    DescentTooFast,
+    /// The knees drifted towards the midline during the bottom part.
+    KneeInward,
+    /// The rep did not reach the configured depth.
+    ShallowDepth,
+}
+
+impl LiveIssue {
+    /// All issues, most important first.
+    pub const ALL: [Self; 4] = [
+        Self::FullBodyLost,
+        Self::DescentTooFast,
+        Self::KneeInward,
+        Self::ShallowDepth,
+    ];
+
+    /// 0 is the highest priority.
+    pub const fn priority(self) -> u8 {
+        match self {
+            Self::FullBodyLost => 0,
+            Self::DescentTooFast => 1,
+            Self::KneeInward => 2,
+            Self::ShallowDepth => 3,
+        }
+    }
+
+    /// A short, non-judgemental label for the UI and the speech path.
+    pub const fn text_zh(self) -> &'static str {
+        match self {
+            Self::FullBodyLost => "看不到完整身体了：请让肩膀、髋部、膝盖和脚踝重新回到画面。",
+            Self::DescentTooFast => "这次下放有点快，下一次试着数两秒慢慢下。",
+            Self::KneeInward => "膝盖有点向内靠，留意让膝盖朝向脚尖。",
+            Self::ShallowDepth => "这次还可以再坐低一点，在稳定前提下慢慢加深。",
+        }
+    }
+}
+
+impl fmt::Display for LiveIssue {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str(match self {
+            Self::FullBodyLost => "全身失框",
+            Self::DescentTooFast => "下放过快",
+            Self::KneeInward => "膝盖内扣",
+            Self::ShallowDepth => "深度不足",
+        })
+    }
+}
+
+/// A compact set of issues detected in one frame or one finished rep.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct IssueFlags(u8);
+
+impl IssueFlags {
+    pub const fn empty() -> Self {
+        Self(0)
+    }
+
+    pub fn insert(&mut self, issue: LiveIssue) {
+        self.0 |= 1 << issue.priority();
+    }
+
+    pub fn contains(self, issue: LiveIssue) -> bool {
+        self.0 & (1 << issue.priority()) != 0
+    }
+
+    pub fn is_empty(self) -> bool {
+        self.0 == 0
+    }
+
+    /// Highest-priority issue in the set.
+    pub fn highest(self) -> Option<LiveIssue> {
+        LiveIssue::ALL
+            .into_iter()
+            .find(|issue| self.contains(*issue))
+    }
+
+    /// Iterates from highest to lowest priority.
+    pub fn iter(self) -> impl Iterator<Item = LiveIssue> {
+        LiveIssue::ALL
+            .into_iter()
+            .filter(move |issue| self.contains(*issue))
+    }
+}
+
+impl FromIterator<LiveIssue> for IssueFlags {
+    fn from_iter<T: IntoIterator<Item = LiveIssue>>(iter: T) -> Self {
+        let mut flags = Self::empty();
+        for issue in iter {
+            flags.insert(issue);
+        }
+        flags
+    }
+}
+
+impl Extend<LiveIssue> for IssueFlags {
+    fn extend<T: IntoIterator<Item = LiveIssue>>(&mut self, iter: T) {
+        for issue in iter {
+            self.insert(issue);
+        }
+    }
+}

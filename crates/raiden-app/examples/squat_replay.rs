@@ -69,6 +69,16 @@ fn main() {
                     println!("paused at t={:.2}s", analyzer.snapshot().depth);
                 }
                 SquatEvent::Resumed => println!("resumed"),
+                SquatEvent::Attempt(attempt) => println!(
+                    "attempt {} t={:.2}s counted={} depth={:.2} fast={} knee_in={} depth_low={}",
+                    attempt.index,
+                    attempt.completed_at.as_secs_f32(),
+                    attempt.counted,
+                    attempt.depth,
+                    attempt.fast_descent,
+                    attempt.knee_inward,
+                    attempt.depth_insufficient
+                ),
                 SquatEvent::SetEnded(summary) => {
                     println!(
                         "set ended: {:?} reps={} target={}",

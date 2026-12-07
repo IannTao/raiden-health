@@ -117,7 +117,7 @@ fn benchmark_videos_match_the_human_annotations() {
                         );
                     }
                     SquatEvent::Resumed => resumed += 1,
-                    SquatEvent::Rep(_) | SquatEvent::SetEnded(_) => {}
+                    SquatEvent::Attempt(_) | SquatEvent::Rep(_) | SquatEvent::SetEnded(_) => {}
                 }
             }
         }

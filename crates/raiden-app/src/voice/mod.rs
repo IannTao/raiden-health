@@ -24,7 +24,10 @@ use bevy::picking::events::PointerClick;
 use bevy::prelude::*;
 use bevy::ui_widgets::observe;
 use crossbeam_channel::{Receiver, TryRecvError};
+use raiden_cue::LiveIssue;
 use raiden_voice::{CueArbiter, CueId, CuePriority, NarrationCursor, StopReason, SubmitOutcome};
+use std::collections::HashMap;
+use std::time::Instant;
 
 use crate::avatar::{DemoClock, DemoStatus, demo::DemoOutcome};
 use crate::screens::Screen;
@@ -64,6 +67,8 @@ pub struct VoiceRuntime {
     events: Option<Receiver<WorkerEvent>>,
     playback: Option<ActivePlayback>,
     notice: Option<String>,
+    live_detections: HashMap<CueId, (Instant, LiveIssue)>,
+    last_live_latency_ms: Option<f32>,
 }
 
 impl VoiceRuntime {
@@ -75,6 +80,8 @@ impl VoiceRuntime {
             events,
             playback: None,
             notice: None,
+            live_detections: HashMap::new(),
+            last_live_latency_ms: None,
         }
     }
 
@@ -119,6 +126,7 @@ impl VoiceRuntime {
         if let Some(id) = self.arbiter.stop(reason) {
             info!("语音立即中止：{id:?}（{reason:?}）");
         }
+        self.live_detections.clear();
     }
 
     pub fn stop_playback(&mut self, commands: &mut Commands) {
@@ -127,6 +135,61 @@ impl VoiceRuntime {
         {
             entity.despawn();
         }
+    }
+
+    /// Offers a live workout cue through the same [`CueArbiter`] as the demo
+    /// narration. Returns `None` when the cue was dropped (busy, muted, empty)
+    /// or when no voice backend is ready yet; the visual cue is unaffected.
+    pub fn submit_live_cue(
+        &mut self,
+        text: &str,
+        priority: CuePriority,
+        detected_at: Instant,
+        issue: LiveIssue,
+    ) -> Option<CueId> {
+        if !self.is_ready() {
+            info!("实时提示暂无可播报语音：{issue}（界面提示仍然显示）");
+            return None;
+        }
+        let outcome = self.arbiter.submit(text, priority);
+        match outcome {
+            SubmitOutcome::Started(id) => {
+                self.track_live_latency(id, detected_at, issue);
+                info!("实时提示播报开始：{issue} {id:?}");
+                Some(id)
+            }
+            SubmitOutcome::Preempted { started, stopped } => {
+                self.track_live_latency(started, detected_at, issue);
+                info!("实时提示抢占播报：{issue} {started:?}（停止 {stopped:?}）");
+                Some(started)
+            }
+            SubmitOutcome::Dropped(reason) => {
+                info!("实时提示未播报：{issue}（{reason:?}）");
+                None
+            }
+        }
+    }
+
+    fn track_live_latency(&mut self, id: CueId, detected_at: Instant, issue: LiveIssue) {
+        if matches!(self.engine_kind(), VoiceEngineKind::System) {
+            // The system backend starts synchronously inside `speak`.
+            self.record_live_latency(detected_at, issue);
+        } else {
+            self.live_detections.insert(id, (detected_at, issue));
+        }
+    }
+
+    fn record_live_latency(&mut self, detected_at: Instant, issue: LiveIssue) {
+        let elapsed = detected_at.elapsed();
+        self.last_live_latency_ms = Some(elapsed.as_secs_f32() * 1_000.0);
+        info!(
+            "实时提示端到端延迟：{issue} 检测到播报开始 {:.1} ms",
+            elapsed.as_secs_f32() * 1_000.0
+        );
+    }
+
+    pub fn last_live_latency_ms(&self) -> Option<f32> {
+        self.last_live_latency_ms
     }
 
     fn tick_playback(&mut self, delta_seconds: f32, commands: &mut Commands) {
@@ -158,7 +221,11 @@ impl VoiceRuntime {
         duration_seconds: f32,
     ) {
         if self.is_muted() || self.arbiter.current_id() != Some(id) {
+            self.live_detections.remove(&id);
             return;
+        }
+        if let Some((detected_at, issue)) = self.live_detections.remove(&id) {
+            self.record_live_latency(detected_at, issue);
         }
         self.stop_playback(commands);
         self.notice = None;
@@ -451,6 +518,57 @@ mod tests {
     /// audio device. Run on a Windows dev machine with:
     ///
     /// `cargo test -p raiden-app real_neural_voice -- --ignored --nocapture`
+    /// Measures the latency budget for a live cue without opening an audio
+    /// device: bundled neural model -> synthesised WAV. The app spawns the
+    /// Bevy audio entity on the next engine-event poll, so playback starts
+    /// within one render frame of this number.
+    #[test]
+    #[ignore = "loads and synthesises with the bundled neural model; no audio device"]
+    fn live_cue_audio_ready_latency_is_below_500ms() {
+        let (engine, events) = VoiceEngine::bootstrap();
+        let events = events.expect("the bundled neural model should be present");
+
+        let ready_deadline = Instant::now() + Duration::from_secs(20);
+        loop {
+            let remaining = ready_deadline.saturating_duration_since(Instant::now());
+            match events.recv_timeout(remaining) {
+                Ok(WorkerEvent::Ready { .. }) => break,
+                Ok(_) => continue,
+                Err(error) => panic!("neural model did not become ready: {error}"),
+            }
+        }
+
+        let mut arbiter = CueArbiter::new(engine);
+        let detected_at = Instant::now();
+        assert!(matches!(
+            arbiter.submit(
+                "这次下放有点快，下一次试着数两秒慢慢下。",
+                CuePriority::Normal
+            ),
+            SubmitOutcome::Started(_)
+        ));
+
+        let clip_deadline = Instant::now() + Duration::from_secs(3);
+        let mut latency = None;
+        while Instant::now() < clip_deadline {
+            match events.recv_timeout(Duration::from_millis(50)) {
+                Ok(WorkerEvent::Clip { .. }) => {
+                    latency = Some(detected_at.elapsed());
+                    break;
+                }
+                Ok(_) => continue,
+                Err(crossbeam_channel::RecvTimeoutError::Timeout) => continue,
+                Err(error) => panic!("neural worker stopped before producing a clip: {error}"),
+            }
+        }
+        let latency = latency.expect("the live cue never produced a WAV clip");
+        println!("live cue detected -> clip ready: {latency:?}");
+        assert!(
+            latency < Duration::from_millis(500),
+            "live cue latency budget is 500 ms, got {latency:?}"
+        );
+    }
+
     #[test]
     #[ignore = "plays real audio through the default output device"]
     fn real_neural_voice_plays_then_mutes_and_resumes() {

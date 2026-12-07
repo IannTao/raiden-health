@@ -1,6 +1,7 @@
-//! Live workout screen: rep counter, target, pause guidance and the post-set
-//! summary. The deterministic rules live in `raiden-squat`; this screen only
-//! renders `WorkoutState` and forwards the two user actions.
+//! Live workout screen: set progress, rep counter, the single live cue, the
+//! pause state and the two emergency controls. The deterministic rules live in
+//! `raiden-squat`, `raiden-cue` and `raiden-domain`; this screen only renders
+//! `WorkoutState` and forwards user actions to the one interrupt entry point.
 
 use std::sync::Arc;
 
@@ -14,11 +15,10 @@ use bevy::ui_widgets::observe;
 use crate::pose::{CameraState, PoseRuntime, PreviewFrame};
 use crate::screens::Screen;
 use crate::session::AppSession;
-use crate::voice;
-use crate::workout::WorkoutState;
+use crate::voice::{self, VoiceRuntime};
+use crate::workout::{Interrupt, WorkoutState, interrupt_training};
 use crate::{theme, ui};
 use raiden_pose::keypoint::KeypointKind;
-use raiden_squat::SetEndReason;
 
 #[derive(Component)]
 struct WorkoutPreviewImage;
@@ -33,10 +33,16 @@ struct WorkoutPoseDot(KeypointKind);
 struct LivePanel;
 
 #[derive(Component)]
-struct SummaryPanel;
+struct PauseOverlay;
+
+#[derive(Component)]
+struct CompleteOverlay;
 
 #[derive(Component)]
 struct WorkoutHeaderTitle;
+
+#[derive(Component)]
+struct HeaderSetText;
 
 #[derive(Component)]
 struct RepText;
@@ -51,16 +57,13 @@ struct StatusText;
 struct GuidanceText;
 
 #[derive(Component)]
+struct LiveCueText;
+
+#[derive(Component)]
 struct MetricText;
 
 #[derive(Component)]
-struct SummaryTitle;
-
-#[derive(Component)]
-struct SummaryReps;
-
-#[derive(Component)]
-struct AdviceText(usize);
+struct PauseButtonLabel;
 
 #[derive(Component)]
 struct EndSetButton;
@@ -69,7 +72,13 @@ pub fn plugin(app: &mut App) {
     app.add_systems(OnEnter(Screen::WorkoutPreview), setup)
         .add_systems(
             Update,
-            (sync_preview, sync_live, sync_summary, sync_header)
+            (
+                sync_preview,
+                sync_live,
+                sync_overlays,
+                sync_header,
+                sync_pause_label,
+            )
                 .chain()
                 .run_if(in_state(Screen::WorkoutPreview)),
         );
@@ -131,10 +140,11 @@ fn setup(
                     })
                     .with_children(|column| {
                         spawn_live_panel(column);
-                        spawn_summary_panel(column);
                     });
                 });
             });
+            spawn_pause_overlay(root);
+            spawn_complete_overlay(root);
         });
 }
 
@@ -154,7 +164,10 @@ fn header() -> impl Bundle {
                     ..default()
                 },
                 children![
-                    ui::text("RAIDEN HEALTH · 跟练", 13.0, theme::ACCENT),
+                    (
+                        ui::text("RAIDEN HEALTH · 跟练", 13.0, theme::ACCENT),
+                        HeaderSetText
+                    ),
                     (
                         ui::text("哑铃高脚杯深蹲 · 本组进行中", 30.0, theme::TEXT_PRIMARY),
                         WorkoutHeaderTitle,
@@ -271,13 +284,100 @@ fn spawn_live_panel(parent: &mut ChildSpawnerCommands<'_>) {
                 ui::text("正在等待画面…", 20.0, theme::TEXT_PRIMARY),
                 StatusText,
             ));
+
+            // Exactly one live cue can occupy this line.
+            panel.spawn((
+                Node {
+                    width: percent(100),
+                    padding: UiRect::axes(px(14), px(12)),
+                    border: UiRect::all(px(1)),
+                    border_radius: BorderRadius::all(px(12)),
+                    ..default()
+                },
+                BackgroundColor(theme::SURFACE_ALT),
+                BorderColor::all(theme::SURFACE_BORDER),
+                children![(
+                    ui::paragraph("暂无提示，保持稳定节奏。", 17.0, theme::TEXT_MUTED),
+                    LiveCueText,
+                )],
+            ));
+
             panel.spawn((ui::paragraph("", 14.0, theme::WARNING), GuidanceText));
             panel.spawn((ui::text("", 12.0, theme::TEXT_FAINT), MetricText));
             panel.spawn(ui::divider());
+            panel
+                .spawn(Node {
+                    width: percent(100),
+                    flex_direction: FlexDirection::Row,
+                    column_gap: px(10),
+                    ..default()
+                })
+                .with_children(|controls| {
+                    controls.spawn((
+                        ui::button_marked(
+                            "暂停",
+                            17.0,
+                            ui::ButtonPalette::secondary(),
+                            percent(50),
+                            PauseButtonLabel,
+                        ),
+                        observe(
+                            |_: On<PointerClick>,
+                             mut state: ResMut<WorkoutState>,
+                             mut voice: ResMut<VoiceRuntime>,
+                             mut commands: Commands| {
+                                interrupt_training(
+                                    &mut state,
+                                    &mut voice,
+                                    &mut commands,
+                                    Interrupt::Pause,
+                                );
+                            },
+                        ),
+                    ));
+                    controls.spawn((
+                    ui::button(
+                        "结束训练",
+                        17.0,
+                        ui::ButtonPalette::secondary(),
+                        percent(50),
+                    ),
+                    observe(
+                        |_: On<PointerClick>,
+                         mut state: ResMut<WorkoutState>,
+                         mut voice: ResMut<VoiceRuntime>,
+                         mut commands: Commands,
+                         mut next_screen: ResMut<NextState<Screen>>| {
+                            interrupt_training(
+                                &mut state,
+                                &mut voice,
+                                &mut commands,
+                                Interrupt::End,
+                            );
+                            next_screen.set(Screen::Home);
+                        },
+                    ),
+                ));
+                });
+            panel.spawn((
+                Node {
+                    width: percent(100),
+                    padding: UiRect::axes(px(14), px(10)),
+                    border: UiRect::all(px(1)),
+                    border_radius: BorderRadius::all(px(12)),
+                    ..default()
+                },
+                BackgroundColor(theme::SURFACE_ALT),
+                BorderColor::all(theme::SURFACE_BORDER),
+                children![(
+                    ui::text("Space 暂停 / 继续 · Esc 结束训练", 13.0, theme::TEXT_MUTED),
+                    TextLayout::justify(Justify::Center),
+                )],
+            ));
             panel.spawn((
                 ui::button(
                     "结束本组",
-                    17.0,
+                    16.0,
                     ui::ButtonPalette::secondary(),
                     percent(100),
                 ),
@@ -288,69 +388,154 @@ fn spawn_live_panel(parent: &mut ChildSpawnerCommands<'_>) {
             ));
             panel.spawn(ui::paragraph(
                 "下蹲过最低点后站回直立算 1 次。肩、髋、膝、踝任意一处离开画面超过 \
-                 2 秒，计数会暂停并给出一次站位引导；回到画面后自动继续。",
+                 2 秒，计数会暂停并给出一次站位引导；回到画面后自动继续。每组结束后\
+                 自动进入组间休息。",
                 13.0,
                 theme::TEXT_MUTED,
             ));
         });
 }
 
-fn spawn_summary_panel(parent: &mut ChildSpawnerCommands<'_>) {
+fn spawn_pause_overlay(parent: &mut ChildSpawnerCommands<'_>) {
     parent
         .spawn((
             Node {
-                flex_grow: 1.0,
-                flex_direction: FlexDirection::Column,
-                row_gap: px(12),
-                padding: UiRect::all(px(24)),
-                border: UiRect::all(px(1)),
-                border_radius: BorderRadius::all(px(18)),
+                position_type: PositionType::Absolute,
+                left: px(0),
+                top: px(0),
+                width: percent(100),
+                height: percent(100),
+                align_items: AlignItems::Center,
+                justify_content: JustifyContent::Center,
                 display: Display::None,
                 ..default()
             },
-            BackgroundColor(theme::SURFACE),
-            BorderColor::all(theme::SURFACE_BORDER),
-            SummaryPanel,
+            BackgroundColor(Color::srgba(0.02, 0.03, 0.04, 0.88)),
+            PauseOverlay,
         ))
-        .with_children(|panel| {
-            panel.spawn(ui::text("本组总结", 15.0, theme::ACCENT));
-            panel.spawn((
-                ui::text("本组已结束", 28.0, theme::TEXT_PRIMARY),
-                SummaryTitle,
-            ));
-            panel.spawn((ui::text("", 16.0, theme::TEXT_MUTED), SummaryReps));
-            panel.spawn(ui::divider());
-            panel.spawn(ui::text("下蹲深度", 14.0, theme::ACCENT));
-            panel.spawn((ui::paragraph("", 15.0, theme::TEXT_PRIMARY), AdviceText(0)));
-            panel.spawn(ui::text("膝盖方向", 14.0, theme::ACCENT));
-            panel.spawn((ui::paragraph("", 15.0, theme::TEXT_PRIMARY), AdviceText(1)));
-            panel.spawn(ui::text("下 / 上节奏", 14.0, theme::ACCENT));
-            panel.spawn((ui::paragraph("", 15.0, theme::TEXT_PRIMARY), AdviceText(2)));
-            panel.spawn(ui::divider());
-            panel.spawn((
-                ui::button("再练一组", 17.0, ui::ButtonPalette::primary(), percent(100)),
-                observe(|_: On<PointerClick>, mut state: ResMut<WorkoutState>| {
-                    state.restart();
-                }),
-            ));
-            panel.spawn((
-                ui::button(
-                    "返回首页",
-                    17.0,
-                    ui::ButtonPalette::secondary(),
-                    percent(100),
-                ),
-                observe(
-                    |_: On<PointerClick>, mut next_screen: ResMut<NextState<Screen>>| {
-                        next_screen.set(Screen::Home);
+        .with_children(|overlay| {
+            overlay
+                .spawn((
+                    Node {
+                        width: px(420),
+                        flex_direction: FlexDirection::Column,
+                        row_gap: px(14),
+                        padding: UiRect::all(px(28)),
+                        border: UiRect::all(px(1)),
+                        border_radius: BorderRadius::all(px(20)),
+                        ..default()
                     },
-                ),
-            ));
-            panel.spawn(ui::paragraph(
-                "以上只是本组动作的温和提醒，不替代专业指导；如有疼痛或不适请立即停止。",
-                13.0,
-                theme::TEXT_MUTED,
-            ));
+                    BackgroundColor(theme::SURFACE),
+                    BorderColor::all(theme::SURFACE_BORDER),
+                ))
+                .with_children(|card| {
+                    card.spawn(ui::text("训练已暂停", 32.0, theme::TEXT_PRIMARY));
+                    card.spawn(ui::paragraph(
+                        "计次、组间倒计时和语音都已停下。继续后从当前站姿重新开始，\
+                         暂停期间的动作不会补算。",
+                        15.0,
+                        theme::TEXT_MUTED,
+                    ));
+                    card.spawn((
+                        ui::button("继续训练", 17.0, ui::ButtonPalette::primary(), percent(100)),
+                        observe(
+                            |_: On<PointerClick>,
+                             mut state: ResMut<WorkoutState>,
+                             mut voice: ResMut<VoiceRuntime>,
+                             mut commands: Commands| {
+                                interrupt_training(
+                                    &mut state,
+                                    &mut voice,
+                                    &mut commands,
+                                    Interrupt::Pause,
+                                );
+                            },
+                        ),
+                    ));
+                    card.spawn((
+                        ui::button(
+                            "结束训练",
+                            17.0,
+                            ui::ButtonPalette::secondary(),
+                            percent(100),
+                        ),
+                        observe(
+                            |_: On<PointerClick>,
+                             mut state: ResMut<WorkoutState>,
+                             mut voice: ResMut<VoiceRuntime>,
+                             mut commands: Commands,
+                             mut next_screen: ResMut<NextState<Screen>>| {
+                                interrupt_training(
+                                    &mut state,
+                                    &mut voice,
+                                    &mut commands,
+                                    Interrupt::End,
+                                );
+                                next_screen.set(Screen::Home);
+                            },
+                        ),
+                    ));
+                });
+        });
+}
+
+fn spawn_complete_overlay(parent: &mut ChildSpawnerCommands<'_>) {
+    parent
+        .spawn((
+            Node {
+                position_type: PositionType::Absolute,
+                left: px(0),
+                top: px(0),
+                width: percent(100),
+                height: percent(100),
+                align_items: AlignItems::Center,
+                justify_content: JustifyContent::Center,
+                display: Display::None,
+                ..default()
+            },
+            BackgroundColor(Color::srgba(0.02, 0.03, 0.04, 0.88)),
+            CompleteOverlay,
+        ))
+        .with_children(|overlay| {
+            overlay
+                .spawn((
+                    Node {
+                        width: px(460),
+                        flex_direction: FlexDirection::Column,
+                        row_gap: px(14),
+                        padding: UiRect::all(px(28)),
+                        border: UiRect::all(px(1)),
+                        border_radius: BorderRadius::all(px(20)),
+                        ..default()
+                    },
+                    BackgroundColor(theme::SURFACE),
+                    BorderColor::all(theme::SURFACE_BORDER),
+                ))
+                .with_children(|card| {
+                    card.spawn(ui::text("3 组训练完成", 32.0, theme::TEXT_PRIMARY));
+                    card.spawn(ui::paragraph(
+                        "本次训练的三组都已完成。每组结束后都进入过组间休息；\
+                         如有疼痛或不适请立即停止。",
+                        15.0,
+                        theme::TEXT_MUTED,
+                    ));
+                    card.spawn((
+                        ui::button(
+                            "返回首页",
+                            17.0,
+                            ui::ButtonPalette::primary(),
+                            percent(100),
+                        ),
+                        observe(
+                            |_: On<PointerClick>,
+                             mut state: ResMut<WorkoutState>,
+                             mut next_screen: ResMut<NextState<Screen>>| {
+                                state.reset_session();
+                                next_screen.set(Screen::Home);
+                            },
+                        ),
+                    ));
+                });
         });
 }
 
@@ -422,48 +607,29 @@ fn sync_preview(
     }
 }
 
-#[allow(clippy::type_complexity, clippy::too_many_arguments)]
+#[allow(clippy::type_complexity)]
 fn sync_live(
     runtime: Res<PoseRuntime>,
     state: Res<WorkoutState>,
-    mut nodes: ParamSet<(
-        Query<&mut Node, With<LivePanel>>,
-        Query<&mut Node, With<SummaryPanel>>,
-        Query<&mut Node, With<ProgressFill>>,
-    )>,
+    voice: Res<VoiceRuntime>,
+    mut nodes: Query<&mut Node, With<ProgressFill>>,
     mut texts: ParamSet<(
         Query<&mut Text, With<RepText>>,
         Query<(&mut Text, &mut TextColor), With<StatusText>>,
         Query<&mut Text, With<GuidanceText>>,
         Query<&mut Text, With<MetricText>>,
+        Query<(&mut Text, &mut TextColor), With<LiveCueText>>,
     )>,
     buttons: Query<(Entity, Has<InteractionDisabled>), With<EndSetButton>>,
     mut commands: Commands,
 ) {
-    let summary = state.summary().is_some();
+    let can_end_set = state.stage_is_active() && !state.is_paused();
     for (entity, disabled) in &buttons {
-        if summary && !disabled {
+        if !can_end_set && !disabled {
             commands.entity(entity).insert(InteractionDisabled);
-        } else if !summary && disabled {
+        } else if can_end_set && disabled {
             commands.entity(entity).remove::<InteractionDisabled>();
         }
-    }
-    for mut node in &mut nodes.p0() {
-        node.display = if summary {
-            Display::None
-        } else {
-            Display::Flex
-        };
-    }
-    for mut node in &mut nodes.p1() {
-        node.display = if summary {
-            Display::Flex
-        } else {
-            Display::None
-        };
-    }
-    if summary {
-        return;
     }
 
     let reps = state.reps();
@@ -479,15 +645,20 @@ fn sync_live(
     } else {
         reps as f32 / target as f32
     };
-    for mut node in &mut nodes.p2() {
+    for mut node in &mut nodes {
         node.width = percent((progress * 100.0).clamp(0.0, 100.0));
     }
 
     let camera_failed = matches!(runtime.status().camera, CameraState::Failed(_));
-    let (status, color) = if camera_failed {
-        ("摄像头不可用 · 计数已停止".to_string(), theme::DANGER)
+    let (status, color) = if state.is_complete() {
+        ("3 组已完成 · 训练结束".to_string(), theme::ACCENT)
     } else if state.is_paused() {
-        ("计数已暂停 · 请调整站位".to_string(), theme::WARNING)
+        (
+            "训练已暂停 · 计次与倒计时已停止".to_string(),
+            theme::WARNING,
+        )
+    } else if camera_failed {
+        ("摄像头不可用 · 计数已停止".to_string(), theme::DANGER)
     } else if runtime.observation().is_none() {
         ("正在读取画面…".to_string(), theme::TEXT_MUTED)
     } else {
@@ -501,19 +672,29 @@ fn sync_live(
     }
 
     let guidance_text = if let CameraState::Failed(error) = &runtime.status().camera {
-        error.guidance_zh()
+        error.guidance_zh().to_string()
     } else if state.is_paused() {
-        state
-            .guidance()
-            .unwrap_or("请让肩膀、髋部、膝盖和脚踝重新完整进入画面。")
-            .to_string()
+        "按 Space 或「继续训练」恢复；暂停期间的动作不会补算。".to_string()
     } else {
-        "肩、髋、膝、踝保持入镜；下蹲过最低点后站直算 1 次。".to_string()
+        state.guidance().unwrap_or("").to_string()
     };
     for mut text in &mut texts.p2() {
         if text.as_str() != guidance_text {
             **text = guidance_text.clone();
         }
+    }
+
+    let cue = state.live_cue();
+    let (cue_text, cue_color) = match cue {
+        Some(cue) => (cue.text.to_string(), theme::ACCENT),
+        None if state.is_paused() => ("训练已暂停，提示已收起。".to_string(), theme::TEXT_MUTED),
+        None => ("暂无提示，保持稳定节奏。".to_string(), theme::TEXT_MUTED),
+    };
+    for (mut text, mut text_color) in &mut texts.p4() {
+        if text.as_str() != cue_text {
+            **text = cue_text.clone();
+        }
+        text_color.0 = cue_color;
     }
 
     let empty_pose = raiden_pose::Pose::default();
@@ -538,8 +719,12 @@ fn sync_live(
             0,
         ));
     let metric = format!(
-        "采集 {capture_fps:.1} FPS · 推理 {inference_fps:.1} FPS（单帧 {latency_ms:.0} ms）· 可见关键点 {visible}/8 · 下蹲幅度 {:.0}%",
-        (state.depth() * 100.0).clamp(0.0, 150.0)
+        "采集 {capture_fps:.1} FPS · 推理 {inference_fps:.1} FPS（单帧 {latency_ms:.0} ms）· 可见关键点 {visible}/8 · 下蹲幅度 {:.0}%{}",
+        (state.depth() * 100.0).clamp(0.0, 150.0),
+        voice
+            .last_live_latency_ms()
+            .map(|milliseconds| format!(" · 提示延迟 {milliseconds:.0} ms"))
+            .unwrap_or_default()
     );
     for mut text in &mut texts.p3() {
         if text.as_str() != metric {
@@ -548,55 +733,66 @@ fn sync_live(
     }
 }
 
-#[allow(clippy::type_complexity)]
-fn sync_summary(
+fn sync_overlays(
     state: Res<WorkoutState>,
-    mut texts: ParamSet<(
-        Query<&mut Text, With<SummaryTitle>>,
-        Query<&mut Text, With<SummaryReps>>,
-        Query<(&AdviceText, &mut Text)>,
-    )>,
+    mut pause: Query<&mut Node, (With<PauseOverlay>, Without<CompleteOverlay>)>,
+    mut complete: Query<&mut Node, (With<CompleteOverlay>, Without<PauseOverlay>)>,
 ) {
-    let Some(summary) = state.summary() else {
-        return;
-    };
-    let title = match summary.reason {
-        SetEndReason::TargetReached => "本组完成 · 已达到目标次数",
-        SetEndReason::Manual => "本组已提前结束",
-    };
-    for mut text in &mut texts.p0() {
-        if text.as_str() != title {
-            **text = title.to_string();
-        }
+    for mut node in &mut pause {
+        node.display = if state.is_paused() {
+            Display::Flex
+        } else {
+            Display::None
+        };
     }
-    let rep_line = format!(
-        "有效次数 {} 次，目标 {} 次。下蹲深度较充分 {} 次，膝盖向内靠拢倾向 {} 次，下放偏快 {} 次。",
-        summary.reps,
-        summary.target_reps,
-        summary.depth.sufficient,
-        summary.valgus.tendency_reps,
-        summary.tempo.fast_descent_reps
-    );
-    for mut text in &mut texts.p1() {
-        if text.as_str() != rep_line {
-            **text = rep_line.clone();
-        }
-    }
-    for (slot, mut text) in &mut texts.p2() {
-        let line = summary.advice[slot.0].clone();
-        if text.as_str() != line {
-            **text = line;
-        }
+    for mut node in &mut complete {
+        node.display = if state.is_complete() {
+            Display::Flex
+        } else {
+            Display::None
+        };
     }
 }
 
-fn sync_header(state: Res<WorkoutState>, mut titles: Query<&mut Text, With<WorkoutHeaderTitle>>) {
-    let label = if state.summary().is_some() {
-        "哑铃高脚杯深蹲 · 本组总结"
+fn sync_header(
+    state: Res<WorkoutState>,
+    mut titles: Query<&mut Text, (With<WorkoutHeaderTitle>, Without<HeaderSetText>)>,
+    mut sets: Query<&mut Text, (With<HeaderSetText>, Without<WorkoutHeaderTitle>)>,
+) {
+    let label = if state.is_complete() {
+        "哑铃高脚杯深蹲 · 训练完成"
+    } else if state.is_paused() {
+        "哑铃高脚杯深蹲 · 已暂停"
     } else {
         "哑铃高脚杯深蹲 · 本组进行中"
     };
     for mut text in &mut titles {
+        if text.as_str() != label {
+            **text = label.to_string();
+        }
+    }
+    let set_label = format!(
+        "RAIDEN HEALTH · 第 {} / {} 组",
+        state.current_set(),
+        state.total_sets()
+    );
+    for mut text in &mut sets {
+        if text.as_str() != set_label {
+            **text = set_label.clone();
+        }
+    }
+}
+
+fn sync_pause_label(
+    state: Res<WorkoutState>,
+    mut labels: Query<&mut Text, With<PauseButtonLabel>>,
+) {
+    let label = if state.is_paused() {
+        "继续训练"
+    } else {
+        "暂停"
+    };
+    for mut text in &mut labels {
         if text.as_str() != label {
             **text = label.to_string();
         }
