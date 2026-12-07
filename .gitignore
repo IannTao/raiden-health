@@ -36,7 +36,12 @@ Desktop.ini
 # work files must not enter git history.
 # ---------------------------------------------------------------------------
 /local-assets/
-/benchmarks/videos/
+/benchmarks/videos/*
+# The replay acceptance fixture is tiny (one 52 KB JPEG plus a JSON manifest),
+# so it is committed explicitly; recordings and converted clips stay ignored.
+!/benchmarks/videos/person-front-360.jpg
+!/benchmarks/videos/person-front.frames.json
+!/benchmarks/videos/README.md
 
 # If a packaged asset must be committed, list that exact path explicitly rather
 # than un-ignoring a whole directory, e.g.:

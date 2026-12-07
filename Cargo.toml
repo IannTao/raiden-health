@@ -5,6 +5,7 @@ members = [
     "crates/raiden-store",
     "crates/raiden-avatar",
     "crates/raiden-voice",
+    "crates/raiden-pose",
     "crates/raiden-app",
 ]
 
@@ -30,7 +31,13 @@ raiden-domain = { path = "crates/raiden-domain" }
 raiden-store = { path = "crates/raiden-store" }
 raiden-avatar = { path = "crates/raiden-avatar" }
 raiden-voice = { path = "crates/raiden-voice" }
+raiden-pose = { path = "crates/raiden-pose" }
 sherpa-onnx = "2.0.3"
+ort = { version = "2.0.0-rc.15", default-features = false, features = [
+    "std",
+    "load-dynamic",
+] }
+nokhwa = { version = "0.10.11", features = ["input-msmf"] }
 crossbeam-channel = "0.5"
 rfd = { version = "0.15", default-features = false }
 serde = { version = "1", features = ["derive"] }

@@ -7,6 +7,7 @@
 mod app;
 mod avatar;
 mod font;
+pub mod pose;
 mod screens;
 mod session;
 mod theme;

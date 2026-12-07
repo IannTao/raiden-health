@@ -1,0 +1,485 @@
+//! Background capture + inference pipeline.
+//!
+//! Two worker threads keep the Bevy main thread free:
+//!
+//! 1. **capture** pulls frames from `CameraSource` and publishes the newest
+//!    frame to a one-element [`LatestSlot`]. If inference falls behind, the old
+//!    frame is dropped instead of queueing.
+//! 2. **inference** takes the newest frame, runs the ONNX model, updates the
+//!    station self-check with the frame's timestamp and publishes the newest
+//!    observation.
+//!
+//! The main thread only reads the latest preview/observation; it never waits on
+//! a camera or the model.
+
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+use std::thread::{self, JoinHandle};
+use std::time::{Duration, Instant};
+
+use bevy::prelude::*;
+use raiden_pose::camera::{CameraError, CameraSource, VideoFrame};
+use raiden_pose::station::{StationCheck, StationSnapshot};
+use raiden_pose::{LatestSlot, Pose};
+
+use crate::pose::camera_windows;
+use crate::pose::engine::{PoseEngine, default_model_path, has_required_body};
+
+/// A downscaled RGBA preview ready for a Bevy `Image`.
+#[derive(Debug, Clone)]
+pub struct PreviewFrame {
+    pub width: u32,
+    pub height: u32,
+    pub rgba: Vec<u8>,
+}
+
+/// One processed frame.
+#[derive(Debug, Clone)]
+pub struct Observation {
+    pub timestamp: Duration,
+    pub pose: Option<Pose>,
+    pub station: StationSnapshot,
+    pub inference_fps: f32,
+    pub latency_ms: f32,
+}
+
+/// Camera lifecycle, independent from model loading.
+#[derive(Debug, Clone, PartialEq)]
+pub enum CameraState {
+    Starting,
+    Running { label: String },
+    Failed(CameraError),
+    Stopped,
+}
+
+/// Offline model lifecycle.
+#[derive(Debug, Clone, PartialEq)]
+pub enum ModelState {
+    Loading,
+    Ready,
+    Failed(String),
+    Stopped,
+}
+
+/// Shared status snapshot for the UI.
+#[derive(Debug, Clone, PartialEq)]
+pub struct PipelineStatus {
+    pub camera: CameraState,
+    pub model: ModelState,
+    pub capture_fps: f32,
+    pub inference_fps: f32,
+    pub last_error: Option<String>,
+}
+
+impl Default for PipelineStatus {
+    fn default() -> Self {
+        Self {
+            camera: CameraState::Starting,
+            model: ModelState::Loading,
+            capture_fps: 0.0,
+            inference_fps: 0.0,
+            last_error: None,
+        }
+    }
+}
+
+impl PipelineStatus {
+    pub fn can_analyse(&self) -> bool {
+        matches!(self.camera, CameraState::Running { .. })
+            && matches!(self.model, ModelState::Ready)
+    }
+}
+
+struct Shared {
+    stop: AtomicBool,
+    preview: LatestSlot<Arc<PreviewFrame>>,
+    frame: LatestSlot<VideoFrame>,
+    observation: LatestSlot<Observation>,
+    status: Mutex<PipelineStatus>,
+}
+
+impl Shared {
+    fn new() -> Self {
+        Self {
+            stop: AtomicBool::new(false),
+            preview: LatestSlot::new(),
+            frame: LatestSlot::new(),
+            observation: LatestSlot::new(),
+            status: Mutex::new(PipelineStatus::default()),
+        }
+    }
+
+    fn status(&self) -> PipelineStatus {
+        self.status
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner())
+            .clone()
+    }
+
+    fn update_status(&self, change: impl FnOnce(&mut PipelineStatus)) {
+        let mut status = self
+            .status
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner());
+        change(&mut status);
+    }
+
+    fn stopping(&self) -> bool {
+        self.stop.load(Ordering::Relaxed)
+    }
+}
+
+/// Owns the worker threads for one visit to the station self-check.
+#[derive(Resource)]
+pub struct PoseRuntime {
+    shared: Option<Arc<Shared>>,
+    threads: Vec<JoinHandle<()>>,
+    preview: Option<Arc<PreviewFrame>>,
+    observation: Option<Observation>,
+    status: PipelineStatus,
+}
+
+impl Default for PoseRuntime {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl PoseRuntime {
+    pub fn new() -> Self {
+        Self {
+            shared: None,
+            threads: Vec::new(),
+            preview: None,
+            observation: None,
+            status: PipelineStatus::default(),
+        }
+    }
+
+    /// Starts capture + inference. Safe to call again after [`Self::stop`].
+    pub fn start(&mut self) {
+        self.stop();
+        let shared = Arc::new(Shared::new());
+        let capture_shared = Arc::clone(&shared);
+        let inference_shared = Arc::clone(&shared);
+        let capture = thread::Builder::new()
+            .name("raiden-camera".to_string())
+            .spawn(move || capture_loop(capture_shared))
+            .ok();
+        let inference = thread::Builder::new()
+            .name("raiden-pose".to_string())
+            .spawn(move || inference_loop(inference_shared))
+            .ok();
+        if capture.is_none() || inference.is_none() {
+            shared.stop.store(true, Ordering::Relaxed);
+            warn!("无法启动摄像头或姿态线程");
+        }
+        self.threads = capture.into_iter().chain(inference).collect();
+        self.preview = None;
+        self.observation = None;
+        self.status = shared.status();
+        self.shared = Some(shared);
+    }
+
+    /// Stops the workers and joins them. Called when leaving the screen so the
+    /// camera is released promptly for the next visit.
+    pub fn stop(&mut self) {
+        if let Some(shared) = self.shared.take() {
+            shared.stop.store(true, Ordering::Relaxed);
+        }
+        for handle in self.threads.drain(..) {
+            let _ = handle.join();
+        }
+        self.preview = None;
+        self.observation = None;
+        self.status = PipelineStatus {
+            camera: CameraState::Stopped,
+            model: ModelState::Stopped,
+            capture_fps: 0.0,
+            inference_fps: 0.0,
+            last_error: None,
+        };
+    }
+
+    /// Pulls the newest preview, observation and status. Called once per frame
+    /// from the render thread.
+    pub fn poll(&mut self) {
+        let Some(shared) = &self.shared else {
+            return;
+        };
+        if let Some(preview) = shared.preview.take() {
+            self.preview = Some(preview);
+        }
+        if let Some(observation) = shared.observation.take() {
+            self.observation = Some(observation);
+        }
+        self.status = shared.status();
+    }
+
+    pub fn preview(&self) -> Option<&Arc<PreviewFrame>> {
+        self.preview.as_ref()
+    }
+
+    pub fn observation(&self) -> Option<&Observation> {
+        self.observation.as_ref()
+    }
+
+    pub fn status(&self) -> &PipelineStatus {
+        &self.status
+    }
+
+    /// The unlock contract consumed by the UI button.
+    pub fn is_unlocked(&self) -> bool {
+        self.status.can_analyse()
+            && self
+                .observation
+                .as_ref()
+                .is_some_and(|observation| observation.station.is_ready())
+    }
+
+    pub fn station(&self) -> Option<&StationSnapshot> {
+        self.observation
+            .as_ref()
+            .map(|observation| &observation.station)
+    }
+}
+
+impl Drop for PoseRuntime {
+    fn drop(&mut self) {
+        self.stop();
+    }
+}
+
+fn capture_loop(shared: Arc<Shared>) {
+    let mut source: Box<dyn CameraSource> = match camera_windows::from_environment() {
+        Ok(source) => source,
+        Err(error) => {
+            warn!(
+                "摄像头不可用：{}（{}）",
+                error.message_zh(),
+                error.guidance_zh()
+            );
+            shared.update_status(|status| status.camera = CameraState::Failed(error));
+            return;
+        }
+    };
+
+    let label = source.label();
+    info!("采集线程已启动：{label}");
+    shared.update_status(|status| {
+        status.camera = CameraState::Running {
+            label: label.clone(),
+        }
+    });
+
+    let mut meter = RateMeter::default();
+    loop {
+        if shared.stopping() {
+            break;
+        }
+        match source.next_frame() {
+            Ok(frame) => {
+                shared
+                    .preview
+                    .publish(Arc::new(make_preview(&frame, 640, 480)));
+                shared.frame.publish(frame);
+                if let Some(fps) = meter.tick() {
+                    shared.update_status(|status| status.capture_fps = fps);
+                }
+            }
+            Err(CameraError::EndOfStream) => {
+                shared.update_status(|status| {
+                    status.camera = CameraState::Failed(CameraError::EndOfStream);
+                });
+                break;
+            }
+            Err(error) => {
+                warn!(
+                    "摄像头采集中断：{}（{}）",
+                    error.message_zh(),
+                    error.guidance_zh()
+                );
+                shared.update_status(|status| status.camera = CameraState::Failed(error));
+                break;
+            }
+        }
+    }
+
+    shared.update_status(|status| {
+        if !matches!(status.camera, CameraState::Failed(_)) {
+            status.camera = CameraState::Stopped;
+        }
+    });
+    info!("采集线程已退出");
+}
+
+fn inference_loop(shared: Arc<Shared>) {
+    let Some(path) = default_model_path() else {
+        let reason = "未找到内置姿态模型 assets/pose/rtmpose-s_body7_256x192.onnx".to_string();
+        warn!("{reason}");
+        shared.update_status(|status| status.model = ModelState::Failed(reason));
+        return;
+    };
+    let mut engine = match PoseEngine::load(&path) {
+        Ok(engine) => engine,
+        Err(reason) => {
+            warn!("姿态模型不可用：{reason}");
+            shared.update_status(|status| status.model = ModelState::Failed(reason));
+            return;
+        }
+    };
+    let info = format!("离线姿态模型已就绪：{}", path.display());
+    info!("{info}");
+    shared.update_status(|status| status.model = ModelState::Ready);
+
+    let mut check = StationCheck::default();
+    check.reset();
+    let mut meter = RateMeter::default();
+    let mut last_error_log = Instant::now() - Duration::from_secs(10);
+
+    loop {
+        if shared.stopping() {
+            break;
+        }
+        let Some(frame) = shared.frame.take() else {
+            thread::sleep(Duration::from_millis(2));
+            continue;
+        };
+        let started = Instant::now();
+        let pose = match engine.estimate(&frame.rgb, frame.width, frame.height) {
+            Ok(pose) => {
+                // A model always returns 17 keypoints. Treat a frame with no
+                // required body point as "no person" so the UI can show the
+                // framing guidance instead of listing eight missing joints.
+                if has_required_body(&pose, 0.10) {
+                    Some(pose)
+                } else {
+                    None
+                }
+            }
+            Err(reason) => {
+                if last_error_log.elapsed() >= Duration::from_secs(2) {
+                    warn!("姿态推理失败（本帧丢弃）：{reason}");
+                    last_error_log = Instant::now();
+                }
+                shared.update_status(|status| status.last_error = Some(reason));
+                None
+            }
+        };
+        let station = check.update(frame.timestamp, pose.as_ref());
+        let latency_ms = started.elapsed().as_secs_f32() * 1_000.0;
+        let inference_fps = meter.tick().unwrap_or_else(|| {
+            shared
+                .status
+                .lock()
+                .unwrap_or_else(|poison| poison.into_inner())
+                .inference_fps
+        });
+        shared.update_status(|status| status.inference_fps = inference_fps);
+
+        shared.observation.publish(Observation {
+            timestamp: frame.timestamp,
+            pose,
+            station,
+            inference_fps,
+            latency_ms,
+        });
+    }
+
+    shared.update_status(|status| status.model = ModelState::Stopped);
+    info!("姿态推理线程已退出");
+}
+
+/// Converts RGB to RGBA and scales down to fit `max_width × max_height` with a
+/// nearest-neighbour sample. Preview quality is cosmetic; inference always uses
+/// the full-resolution frame.
+fn make_preview(frame: &VideoFrame, max_width: u32, max_height: u32) -> PreviewFrame {
+    let (width, height) = fit(frame.width, frame.height, max_width, max_height);
+    let mut rgba = Vec::with_capacity((width * height * 4) as usize);
+    for y in 0..height {
+        let source_y = (y as u64 * frame.height as u64 / height.max(1) as u64) as usize;
+        for x in 0..width {
+            let source_x = (x as u64 * frame.width as u64 / width.max(1) as u64) as usize;
+            let index = (source_y * frame.width as usize + source_x) * 3;
+            if index + 2 < frame.rgb.len() {
+                rgba.extend_from_slice(&[
+                    frame.rgb[index],
+                    frame.rgb[index + 1],
+                    frame.rgb[index + 2],
+                    255,
+                ]);
+            } else {
+                rgba.extend_from_slice(&[0, 0, 0, 255]);
+            }
+        }
+    }
+    PreviewFrame {
+        width,
+        height,
+        rgba,
+    }
+}
+
+fn fit(width: u32, height: u32, max_width: u32, max_height: u32) -> (u32, u32) {
+    if width == 0 || height == 0 {
+        return (1, 1);
+    }
+    let scale = (max_width as f32 / width as f32).min(max_height as f32 / height as f32);
+    if scale >= 1.0 {
+        return (width, height);
+    }
+    (
+        ((width as f32 * scale).round() as u32).max(1),
+        ((height as f32 * scale).round() as u32).max(1),
+    )
+}
+
+/// Smoothed per-second rate. Returns a new estimate twice a second.
+#[derive(Default)]
+struct RateMeter {
+    frames: u32,
+    window_started: Option<Instant>,
+    average: f32,
+}
+
+impl RateMeter {
+    fn tick(&mut self) -> Option<f32> {
+        let now = Instant::now();
+        let started = *self.window_started.get_or_insert(now);
+        self.frames += 1;
+        let elapsed = now.duration_since(started).as_secs_f32();
+        if elapsed < 0.5 {
+            return None;
+        }
+        let instantaneous = self.frames as f32 / elapsed;
+        self.average = if self.average <= f32::EPSILON {
+            instantaneous
+        } else {
+            self.average + (instantaneous - self.average) * 0.4
+        };
+        self.frames = 0;
+        self.window_started = Some(now);
+        Some(self.average)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn preview_scales_and_keeps_aspect_ratio() {
+        let frame = VideoFrame::new(Duration::ZERO, 1920, 1080, vec![7; 1920 * 1080 * 3]);
+        let preview = make_preview(&frame, 640, 480);
+        assert_eq!(preview.width, 640);
+        assert_eq!(preview.height, 360);
+        assert_eq!(preview.rgba.len(), 640 * 360 * 4);
+        assert_eq!(&preview.rgba[0..4], &[7, 7, 7, 255]);
+    }
+
+    #[test]
+    fn fit_never_upscales() {
+        assert_eq!(fit(320, 240, 640, 480), (320, 240));
+        assert_eq!(fit(1280, 720, 640, 480), (640, 360));
+    }
+}
