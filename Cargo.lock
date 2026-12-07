@@ -5145,9 +5145,12 @@ dependencies = [
  "raiden-avatar",
  "raiden-domain",
  "raiden-pose",
+ "raiden-squat",
  "raiden-store",
  "raiden-voice",
  "rfd",
+ "serde",
+ "serde_json",
  "sherpa-onnx",
  "tempfile",
  "tts",
@@ -5173,6 +5176,13 @@ dependencies = [
  "serde",
  "serde_json",
  "tempfile",
+]
+
+[[package]]
+name = "raiden-squat"
+version = "0.1.0"
+dependencies = [
+ "raiden-pose",
 ]
 
 [[package]]

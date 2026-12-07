@@ -13,5 +13,6 @@ mod session;
 mod theme;
 mod ui;
 mod voice;
+mod workout;
 
 pub use app::run;

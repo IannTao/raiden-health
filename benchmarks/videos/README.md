@@ -29,4 +29,6 @@
 
 它被 `crates/raiden-app/tests/video_replay.rs` 使用：无需摄像头即可跑通「本地视频 → 内置 RTMPose-s → 带时间戳 COCO-17 关键点 → 1.5 秒解锁」。来源与 SHA-256 见 `assets/LICENSE.md`。
 
+MVP-5 的跟练计数基准在 `benchmarks/squat/`：5 段 15 FPS 基准（标准、浅蹲、内扣、下放过快、遮挡），来源、合成方式、人工标注规则与运行命令见该目录的 `README.md`。
+
 真实训练视频（可能包含人脸/个人空间）只放在这里并由 `.gitignore` 忽略，不要提交；`.gitignore` 只显式放行上述两个小夹具和本文件。

@@ -1,0 +1,14 @@
+{
+  "name": "occlusion",
+  "description": "The standard public-domain rep looped with a 2.53 second fully occluded frame inserted after rep 5. Counting must pause once with a single station guidance line, then resume without a false rep.",
+  "source": "CDC Growing Stronger - Muscle Strengthening at Home - Half squat (public domain), plus a black occlusion frame",
+  "synthetic": true,
+  "target_reps": 10,
+  "expected": {
+    "reps": 10,
+    "pauses": 1,
+    "depth": "sufficient",
+    "valgus": "stable",
+    "tempo": "steady"
+  }
+}

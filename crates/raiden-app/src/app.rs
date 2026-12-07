@@ -20,6 +20,7 @@ pub fn run() {
             // it never bypasses the safety gate.
             "station" if app_session.can_start_workout() => Some(screens::Screen::StationCheck),
             "demo" if app_session.can_start_workout() => Some(screens::Screen::Demonstration),
+            "workout" if app_session.can_start_workout() => Some(screens::Screen::WorkoutPreview),
             "home" if app_session.can_start_workout() => Some(screens::Screen::Home),
             _ => None,
         })
@@ -65,7 +66,12 @@ pub fn run() {
     .insert_resource(initial_save_status)
     .insert_resource(AvatarState::with_cache(avatar_cache))
     .insert_state(initial_screen)
-    .add_plugins((RaidenUiPlugin, AvatarPlugin, crate::pose::PosePlugin))
+    .add_plugins((
+        RaidenUiPlugin,
+        AvatarPlugin,
+        crate::pose::PosePlugin,
+        crate::workout::WorkoutPlugin,
+    ))
     .add_systems(Startup, (setup_camera, font::log_font_availability));
 
     match outcome.status {

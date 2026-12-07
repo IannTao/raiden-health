@@ -3,11 +3,12 @@
 面向居家零基础用户的 **哑铃高脚杯深蹲** 3D 示范与离线摄像头跟练 Windows 桌面应用。
 MVP 采用 Rust + Bevy，全程离线、免登录、不向云端上传任何数据。
 
-当前分支完成的是 **MVP-4**：在 MVP-3 的离线中文语音闭环上，加入跨平台解耦的
-`CameraSource`、Windows 摄像头采集、后台 `ort` 离线姿态推理，以及「肩、髋、膝、踝
-连续稳定入镜满 1.5 秒才解锁开始跟练」的站位自检。摄像头缺失或被拒权时给出中文原因与
-Windows 隐私开关指引，禁用跟练入口，但 3D 开场示范与中文配音照常可用。姿态计数与完整
-训练会话仍留待后续里程碑。
+当前分支完成的是 **MVP-5**：在 MVP-4 的离线姿态管线与站位自检上，加入纯确定性的
+`SquatAnalyzer`（站立 → 下蹲过最低点 → 站回直立计 1 次有效次数；达到 8–12 的目标
+次数自动结组，也支持手动提前结束）、跟练页的实时计数 / 暂停站位引导，以及每组的
+下蹲深度、膝盖内扣、下 / 上节奏三项温和总结。4–5 段基准视频的自动化回归门禁覆盖
+标准、浅蹲、内扣、下放过快和局部遮挡。计数只依赖帧时间戳，不使用系统时钟或渲染
+帧率，因此同一输入必然产生同一输出。
 
 ## 运行
 
@@ -50,8 +51,11 @@ cargo run --release -p raiden-app
 8. **站位自检**：摄像头预览实时显示带关键点；站到 2–3 米外，正面或前斜 30°–45°，
    让肩、髋、膝、踝全部入框并保持 1.5 秒。状态从「保持不动」变为「站位已确认」后
    「开始跟练」才解锁；少于 1.5 秒、中途丢帧或只露出上半身都会重新计时。
-9. 解锁后进入准备阶段，可再次确认训练配置、重新观看开场示范或返回首页；
-   静音状态跨页面保持。
+9. 解锁后进入 **跟练页**：实时显示「有效次数 / 目标次数」、进度条与暂停状态；
+   肩、髋、膝、踝任一必需点丢失超过 2 秒时计数暂停，只给一条站位引导，恢复后
+   自动继续。点击「结束本组」可提前结束；达到目标次数（8–12，默认 10）也会自动
+   结组。结组后显示下蹲深度、膝盖内扣、下 / 上节奏三项温和建议。
+10. 跟练页可选择「再练一组」重新开始同一目标，或「返回首页」；静音状态跨页面保持。
 
 ## 离线姿态与站位自检（MVP-4）
 
@@ -95,8 +99,11 @@ $env:RAIDEN_CAMERA_SOURCE = "fault:no-camera"
 $env:RAIDEN_CAMERA_SOURCE = "fault:permission-denied"
 # 用本地基准视频代替真实摄像头（同样走完整推理与自检）：
 $env:RAIDEN_CAMERA_SOURCE = "video:benchmarks/videos/person-front.frames.json"
-# 直接进入站位自检，便于手动验收（仍需已通过安全门禁）：
+# 直接进入站位自检 / 跟练页，便于手动验收（仍需已通过安全门禁）：
 $env:RAIDEN_START_SCREEN = "station"
+# 或直接进入跟练页，回放标准 / 遮挡基准：
+$env:RAIDEN_CAMERA_SOURCE = "video:benchmarks/squat/standard.frames.json"
+$env:RAIDEN_START_SCREEN = "workout"
 cargo run -p raiden-app
 ```
 
@@ -113,6 +120,52 @@ cargo run -p raiden-app --example pose_probe -- --source fault:no-camera
 
 `pose_probe` 会打印每帧延迟、可见关键点数、自检状态、解锁时间与平均/ P95 推理延迟；
 `--save-dir` 写出带骨架的 JPEG。格式转换与夹具说明见 `benchmarks/videos/README.md`。
+
+## 跟练计数、暂停与组后总结（MVP-5）
+
+### 确定性计数引擎
+
+`raiden-squat::SquatAnalyzer` 只接收「帧时间戳 + 可选 COCO-17 姿态」，不读取系统
+时钟、随机数或渲染帧率；视频回放与实时摄像头走完全相同的输入契约。一次有效次数
+是「站立 → 下蹲经过最低点 → 站回直立」：
+
+- 用髋相对站立基线的下沉量判断相位；最大下沉低于 `min_rep_depth` 的浅蹲尝试不计数；
+- 达到目标次数（8–12，默认 10）自动结组，也可随时点击「结束本组」手动提前结束；
+- 肩、髋、膝、踝任一必需点丢失超过 **2.0 秒**时暂停计数，只输出一条站位引导；
+  暂停前未完成的 rep 丢弃，恢复后重新站稳再继续；
+- 所有阈值集中在 `SquatConfig`（可见性、2 秒丢帧、深度、内扣、1.2 秒下放、冷却等），
+  默认值与依据见 `docs/adr/0006-squat-analyzer-and-set-summary.md`。
+
+### 组后三项温和建议
+
+1. **下蹲深度**：每个 rep 的最大髋部下沉 / 站立髋膝跨度；给出比较充分、略浅或
+   可以再坐低一点的提示。
+2. **膝盖内扣**：正面 / 前斜视角下最深点 65% 以上区间的最窄膝距 / 踝距，与站立
+   基线比较；只描述「向内靠拢倾向」次数。
+3. **下 / 上节奏**：下放与起身耗时；下放 < 1.2 秒提示偏快，并给出平均耗时。
+
+措辞不使用「标准」「错误」「不达标」等绝对判定，也不做医疗建议或诊断。
+
+### 基准视频自动化回归
+
+`benchmarks/squat/` 提交 5 段 15 FPS 基准：标准、浅蹲、膝盖内扣、下放过快、
+局部遮挡。真实素材来自 CDC 的公共领域 Half squat 视频；浅蹲 / 过快 / 内扣 / 遮挡
+是对同一批真实帧的合成变体，详细来源、合成方式与人工标注规则见
+`benchmarks/squat/README.md` 和 `assets/LICENSE.md`。
+
+```powershell
+# 确定性验收：VideoFileCameraSource 逐帧回放 + 标注关键点 → 计数/暂停/三项方向
+cargo test -p raiden-app --test squat_benchmarks -- --nocapture
+
+# 可选：完整视频帧 → bundled RTMPose → 分析器（较慢，默认 #[ignore]）
+cargo test -p raiden-app --test squat_benchmarks -- --ignored --nocapture
+
+# 打印某段基准的 rep、耗时与总结
+cargo run -p raiden-app --example squat_replay -- benchmarks/squat/valgus.keypoints.json
+```
+
+当前实测：5 段均为 10 次有效次数（误差 0），遮挡恰好 1 次暂停 + 1 次恢复，
+15/15 个方向项与人工标注一致（100%）。
 
 ## 离线中文语音教练（VoiceCoach）
 
@@ -147,6 +200,7 @@ crates/
   raiden-avatar/   无窗口的 .glb 校验、骨骼映射、加载失败回退决策与测试夹具
   raiden-voice/    无 Bevy/音频设备的语音仲裁、讲解文案、PCM→WAV 与模型校验
   raiden-pose/     无 Bevy/设备的姿态类型、SimCC 解码、CameraSource、站位自检纯逻辑
+  raiden-squat/    无 Bevy/设备/时钟的确定性深蹲计数、2 秒暂停与组后三项总结规则
   raiden-app/      Bevy Windows 桌面外壳：窗口、中文字体、3D 示范、语音/摄像头接线、UI 屏幕
 ```
 
@@ -161,11 +215,15 @@ crates/
 - `raiden-pose` 不依赖 Bevy、摄像头、ONNX Runtime 或系统时间：关键点/姿态类型、
   SimCC 解码、30°–45° 偏航启发式、1.5 秒连续计时、CameraSource 契约、故障注入与
   视频回放都可用合成数据单测；`LatestSlot` 证明背压只保留最新值。
+- `raiden-squat` 只依赖关键点数据结构：输入是带时间戳的姿态序列，输出是
+  Rep / Paused / Resumed / SetEnded 事件与组统计；同一输入必然同一输出，可直接
+  用合成关键点覆盖计数、暂停、结组和三项建议。
 - `raiden-app` 是唯一接触窗口、资产服务器、GPU、真实音频、Windows 摄像头与 ONNX
   Runtime 的层；3D 场景加载、骨骼绑定、程序化动画、语音播放、采集/推理线程只做接线。
 - 详见 `docs/adr/0001-tech-stack.md`、`0002-workspace-and-session-store.md`、
   `0003-avatar-placeholder-and-procedural-animation.md`、
-  `0004-offline-chinese-voice-coach.md`、`0005-offline-pose-and-station-check.md`。
+  `0004-offline-chinese-voice-coach.md`、`0005-offline-pose-and-station-check.md`、
+  `0006-squat-analyzer-and-set-summary.md`。
 
 ## 外部 `.glb` 热替换与回退
 
@@ -268,9 +326,18 @@ crates/
   - VideoFileCameraSource：目录/JSON/Y4M 的时间戳、循环单调性、结束状态；
   - 无摄像头/拒权故障源的中文原因与 Windows 隐私开关指引；
   - `LatestSlot` 只保留最新值（背压为 1，不排队）。
+- `raiden-squat`：
+  - 正常 10 次自动结组、达到目标后多喂不再计数；
+  - 最大深度不足的浅蹲尝试不计、较浅但有效的 rep 归入「略浅」建议；
+  - 内扣次数、下放过快次数与平均节奏；
+  - 丢帧 2.1 秒暂停一次 + 单条引导、1.9 秒不暂停、6 秒仍只一条引导、单帧丢失不破 rep；
+  - 手动提前结组、重复 `end_set` 幂等、目标 8–12 钳制、同一序列重复运行完全一致。
 - `raiden-app` 视频回放验收（无需摄像头）：
-  `cargo test -p raiden-app --test video_replay` 使用内置 RTMPose-s 与 90 帧基准
-  清单，断言文件时间戳、8/8 关键点连续稳定、至少 1.5 秒后才解锁。
+  - `cargo test -p raiden-app --test video_replay` 使用内置 RTMPose-s 与 90 帧基准
+    清单，断言文件时间戳、8/8 关键点连续稳定、至少 1.5 秒后才解锁；
+  - `cargo test -p raiden-app --test squat_benchmarks` 逐帧回放 5 段基准清单，断言
+    有效次数误差 ≤ ±1、遮挡 1 次暂停 + 1 次恢复、15 个建议方向 ≥ 80% 一致、
+    三条建议不含绝对 / 医疗措辞（当前 15/15 = 100%）。
 - `cargo test` 默认不打开声卡。开发机可显式播放真实音频：
   `cargo test -p raiden-app real_neural_voice -- --ignored --nocapture`
   （断言 `AudioSink` 位置前进、静音后 sink 消失、取消静音后可再次播完）。
@@ -334,6 +401,21 @@ FPS 与单帧延迟，可直接复核。实际摄像头帧率受设备曝光与 
     应在无摄像头环境通过；`cargo run -p raiden-app --example pose_probe --
     --source video:benchmarks/videos/person-front.frames.json --frames 60
     --save-dir target/pose-probe` 应打印约 1.5 秒解锁并写出带骨架的 JPEG。
+16. **跟练计数与自动结组**：无需真摄像头，直接回放标准基准：
+
+    ```powershell
+    $env:RAIDEN_CAMERA_SOURCE = "video:benchmarks/squat/standard.frames.json"
+    $env:RAIDEN_START_SCREEN = "workout"
+    cargo run -p raiden-app
+    ```
+
+    跟练页应从 0 开始递增，约 10 次后自动结组并显示「本组完成」与三条温和建议；
+    不应出现「标准 / 错误 / 不达标」或医疗措辞。
+17. **遮挡暂停**：把上面的路径改为 `benchmarks/squat/occlusion.frames.json`。
+    第 5 次后画面全黑约 2.5 秒，状态应变为「计数已暂停」并只出现一条站位引导；
+    恢复后从第 6 次继续，最终仍为 10 次、无多计。
+18. **手动提前结束**：在计数中途点击「结束本组」，应立即显示「本组已提前结束」，
+    有效次数保留为当前值；「再练一组」应清零并重新开始同一目标。
 
 ## 仓库与素材约定
 
@@ -348,7 +430,9 @@ FPS 与单帧延迟，可直接复核。实际摄像头帧率受设备曝光与 
 
 ## 本期不包含
 
-- 有效次数计数、下蹲深度/膝内扣/节奏分析与跟练中的实时轻提示（MVP-5/6）
-- 语音 cue 仲裁界面与组后总结（MVP-6）
-- 训练会话状态机、组间休息倒计时、本地训练记录
+- 跟练中的实时轻提示与语音 cue 仲裁界面（MVP-6）
+- 多组训练会话状态机、组间休息倒计时、本地训练记录
 - 多动作库、账号、云同步、订阅
+
+MVP-5 已包含单组的有效次数计数、2 秒暂停 / 单条站位引导、手动提前结束与
+组后三项总结；组间休息与多组编排留待 MVP-6。
