@@ -13,6 +13,7 @@ use bevy::ui_widgets::observe;
 use crate::pose::{CameraState, ModelState, PoseRuntime, PreviewFrame};
 use crate::screens::Screen;
 use crate::voice;
+use crate::workout::WorkoutState;
 use crate::{theme, ui};
 use raiden_pose::keypoint::KeypointKind;
 use raiden_pose::station::{StationConfig, StationState};
@@ -31,6 +32,9 @@ struct PoseDot(KeypointKind);
 
 #[derive(Component)]
 struct StationStatusText;
+
+#[derive(Component)]
+struct StationSetText;
 
 #[derive(Component)]
 struct StationHintText;
@@ -54,7 +58,13 @@ pub fn plugin(app: &mut App) {
     app.add_systems(OnEnter(Screen::StationCheck), setup)
         .add_systems(
             Update,
-            (poll_runtime, sync_preview, sync_status, sync_start_button)
+            (
+                poll_runtime,
+                sync_preview,
+                sync_status,
+                sync_set_label,
+                sync_start_button,
+            )
                 .chain()
                 .run_if(in_state(Screen::StationCheck)),
         );
@@ -121,7 +131,10 @@ fn header() -> impl Bundle {
                 },
                 children![
                     ui::text("RAIDEN HEALTH · 站位自检", 13.0, theme::ACCENT),
-                    ui::text("确认站位后开始跟练", 30.0, theme::TEXT_PRIMARY),
+                    (
+                        ui::text("确认站位后开始跟练", 30.0, theme::TEXT_PRIMARY),
+                        StationSetText,
+                    ),
                 ],
             ),
             voice::mute_button(),
@@ -311,6 +324,19 @@ fn spawn_panel(parent: &mut ChildSpawnerCommands<'_>) {
                 ),
             ));
         });
+}
+
+fn sync_set_label(state: Res<WorkoutState>, mut labels: Query<&mut Text, With<StationSetText>>) {
+    let label = format!(
+        "第 {} / {} 组 · 确认站位后开始跟练",
+        state.current_set(),
+        state.total_sets()
+    );
+    for mut text in &mut labels {
+        if text.as_str() != label {
+            **text = label.clone();
+        }
+    }
 }
 
 fn poll_runtime(mut runtime: ResMut<PoseRuntime>) {

@@ -5143,6 +5143,7 @@ dependencies = [
  "nokhwa",
  "ort",
  "raiden-avatar",
+ "raiden-cue",
  "raiden-domain",
  "raiden-pose",
  "raiden-squat",
@@ -5163,6 +5164,10 @@ dependencies = [
  "serde_json",
  "tempfile",
 ]
+
+[[package]]
+name = "raiden-cue"
+version = "0.1.0"
 
 [[package]]
 name = "raiden-domain"

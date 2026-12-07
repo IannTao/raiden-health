@@ -21,6 +21,7 @@ raiden-avatar = { workspace = true }
 raiden-voice = { workspace = true }
 raiden-pose = { workspace = true }
 raiden-squat = { workspace = true }
+raiden-cue = { workspace = true }
 sherpa-onnx = { workspace = true }
 ort = { workspace = true }
 crossbeam-channel = { workspace = true }

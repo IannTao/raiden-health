@@ -481,3 +481,132 @@ fn the_same_sequence_produces_the_same_events() {
     let second = run();
     assert_eq!(first, second);
 }
+
+#[test]
+fn every_finished_cycle_emits_an_attempt_before_the_rep() {
+    let mut analyzer = SquatAnalyzer::new(SquatConfig::default().with_target_reps(8));
+    let mut clock = Clock::new();
+    let mut events = Vec::new();
+    feed_rep(
+        &mut analyzer,
+        &mut clock,
+        &mut events,
+        0.85,
+        0.0,
+        800,
+        1_500,
+    );
+
+    let attempt = events
+        .iter()
+        .find_map(|event| match event {
+            SquatEvent::Attempt(attempt) => Some(attempt.clone()),
+            _ => None,
+        })
+        .expect("a finished cycle must emit an attempt");
+    assert_eq!(attempt.index, 1);
+    assert!(attempt.counted);
+    assert!(attempt.fast_descent);
+    assert!(!attempt.knee_inward);
+    assert!(!attempt.depth_insufficient);
+    assert_eq!(analyzer.attempts(), 1);
+
+    let attempt_position = events
+        .iter()
+        .position(|event| matches!(event, SquatEvent::Attempt(_)))
+        .unwrap();
+    let rep_position = events
+        .iter()
+        .position(|event| matches!(event, SquatEvent::Rep(_)))
+        .unwrap();
+    assert!(attempt_position < rep_position);
+}
+
+#[test]
+fn a_shallow_cycle_emits_an_uncounted_attempt_with_flags() {
+    let mut analyzer = SquatAnalyzer::new(SquatConfig::default().with_target_reps(8));
+    let mut clock = Clock::new();
+    let mut events = Vec::new();
+    feed_rep(&mut analyzer, &mut clock, &mut events, 0.20, 0.0, 900, 900);
+
+    assert_eq!(count_reps(&events), 0);
+    let attempt = events
+        .iter()
+        .find_map(|event| match event {
+            SquatEvent::Attempt(attempt) => Some(attempt.clone()),
+            _ => None,
+        })
+        .expect("a shallow cycle still emits an attempt");
+    assert!(!attempt.counted);
+    assert!(attempt.depth_insufficient);
+    assert_eq!(analyzer.shallow_attempts(), 1);
+    assert_eq!(analyzer.attempts(), 1);
+}
+
+#[test]
+fn knee_inward_is_flagged_per_attempt() {
+    let mut analyzer = SquatAnalyzer::new(SquatConfig::default().with_target_reps(8));
+    let mut clock = Clock::new();
+    let mut events = Vec::new();
+    feed_rep(
+        &mut analyzer,
+        &mut clock,
+        &mut events,
+        0.85,
+        0.30,
+        1_500,
+        1_500,
+    );
+
+    let attempt = events
+        .iter()
+        .find_map(|event| match event {
+            SquatEvent::Attempt(attempt) => Some(attempt),
+            _ => None,
+        })
+        .expect("attempt");
+    assert!(attempt.knee_inward, "ratio={}", attempt.knee_ankle_ratio);
+}
+
+#[test]
+fn interrupt_keeps_counted_reps_and_discards_the_partial_cycle() {
+    let mut analyzer = SquatAnalyzer::new(SquatConfig::default().with_target_reps(8));
+    let mut clock = Clock::new();
+    let mut events = Vec::new();
+    feed_rep(
+        &mut analyzer,
+        &mut clock,
+        &mut events,
+        0.85,
+        0.0,
+        1_500,
+        1_500,
+    );
+    assert_eq!(analyzer.reps().len(), 1);
+
+    // Descend halfway, then pause for a long wall-clock gap.
+    for step in 1..=10 {
+        let fraction = step as f32 / 10.0;
+        clock.frame(
+            Some(&base_pose(0.85 * fraction, 0.0)),
+            &mut events,
+            &mut analyzer,
+        );
+    }
+    analyzer.interrupt();
+    clock.hold(Some(&standing()), 5_000, &mut events, &mut analyzer);
+
+    assert_eq!(analyzer.reps().len(), 1, "counted reps must survive");
+    assert_eq!(analyzer.attempts(), 1, "the partial cycle was discarded");
+
+    feed_rep(
+        &mut analyzer,
+        &mut clock,
+        &mut events,
+        0.85,
+        0.0,
+        1_500,
+        1_500,
+    );
+    assert_eq!(analyzer.reps().len(), 2);
+}

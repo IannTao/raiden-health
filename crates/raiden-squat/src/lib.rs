@@ -220,11 +220,44 @@ pub struct SetSummary {
     pub advice: [String; 3],
 }
 
+/// One completed squat cycle, counted or not.
+///
+/// This event exists for live feedback: the set summary only sees counted
+/// reps, while the UI still wants to react to a shallow attempt or a fast
+/// descent. It is emitted before a matching [`SquatEvent::Rep`] and follows the
+/// same deterministic timestamp rules.
+#[derive(Debug, Clone, PartialEq)]
+pub struct AttemptRecord {
+    /// 1-based completed cycle number inside the set (counted and discarded).
+    pub index: u32,
+    /// Whether the cycle became an effective rep.
+    pub counted: bool,
+    /// Maximum normalised hip descent.
+    pub depth: f32,
+    /// `depth` stayed below [`SquatConfig::depth_good`] (or the attempt was not
+    /// counted at all).
+    pub depth_insufficient: bool,
+    /// Descent was shorter than [`SquatConfig::fast_descent`].
+    pub fast_descent: bool,
+    /// Bottom knee/ankle ratio fell below the standing baseline by more than
+    /// [`SquatConfig::valgus_ratio`].
+    pub knee_inward: bool,
+    /// Narrowest bottom knee-width / ankle-width ratio.
+    pub knee_ankle_ratio: f32,
+    /// Time from the descent origin to the lowest point.
+    pub descent: Duration,
+    /// Timestamp of the completed cycle.
+    pub completed_at: Duration,
+}
+
 /// Events emitted by [`SquatAnalyzer::update`] or [`SquatAnalyzer::end_set`].
 #[derive(Debug, Clone, PartialEq)]
 pub enum SquatEvent {
     /// One effective rep was counted.
     Rep(RepRecord),
+    /// One squat cycle finished. Emitted for effective reps and for shallow
+    /// attempts; used for live cue detection.
+    Attempt(AttemptRecord),
     /// Required keypoints were missing for longer than
     /// [`SquatConfig::loss_timeout`]. Counting is paused and this is the only
     /// guidance emitted for the loss episode.
@@ -280,6 +313,7 @@ pub struct SquatAnalyzer {
     paused: bool,
     active: Option<ActiveRep>,
     reps: Vec<RepRecord>,
+    attempts: u32,
     shallow_attempts: u32,
     ended: Option<SetSummary>,
 }
@@ -305,6 +339,7 @@ impl SquatAnalyzer {
             paused: false,
             active: None,
             reps: Vec::new(),
+            attempts: 0,
             shallow_attempts: 0,
             ended: None,
         }
@@ -326,6 +361,11 @@ impl SquatAnalyzer {
         self.shallow_attempts
     }
 
+    /// Number of completed squat cycles (counted and discarded).
+    pub fn attempts(&self) -> u32 {
+        self.attempts
+    }
+
     pub fn is_paused(&self) -> bool {
         self.paused
     }
@@ -342,8 +382,30 @@ impl SquatAnalyzer {
     /// 一组" button and for tests.
     pub fn reset(&mut self) {
         self.reps.clear();
+        self.attempts = 0;
         self.shallow_attempts = 0;
         self.ended = None;
+        self.phase = SquatPhase::Standing;
+        self.baseline = None;
+        self.smoothed_hip_y = None;
+        self.last_timestamp = None;
+        self.last_standing_at = None;
+        self.descent_origin_at = None;
+        self.standing_since = None;
+        self.lost_since = None;
+        self.paused = false;
+        self.active = None;
+    }
+
+    /// Discards the in-progress cycle without touching counted reps.
+    ///
+    /// The app calls this when the user resumes after a manual pause: the
+    /// paused interval must not be counted as descent/ascent time, so the
+    /// baseline and active rep are re-established from the next visible frame.
+    pub fn interrupt(&mut self) {
+        if self.ended.is_some() {
+            return;
+        }
         self.phase = SquatPhase::Standing;
         self.baseline = None;
         self.smoothed_hip_y = None;
@@ -578,21 +640,43 @@ impl SquatAnalyzer {
         self.descent_origin_at = None;
 
         let duration = timestamp.saturating_sub(active.started_at);
-        if active.max_depth < self.config.min_rep_depth || duration < self.config.min_rep_duration {
+        let counted = active.max_depth >= self.config.min_rep_depth
+            && duration >= self.config.min_rep_duration;
+        let baseline_ratio = self
+            .baseline
+            .map(|baseline| baseline.knee_ankle_ratio)
+            .unwrap_or(1.0);
+        self.attempts = self.attempts.saturating_add(1);
+        let attempt = AttemptRecord {
+            index: self.attempts,
+            counted,
+            depth: active.max_depth.clamp(0.0, 1.5),
+            depth_insufficient: active.max_depth < self.config.depth_good,
+            fast_descent: active.max_depth_at.saturating_sub(active.started_at)
+                < self.config.fast_descent,
+            knee_inward: active.bottom_knee_ankle_ratio < baseline_ratio * self.config.valgus_ratio,
+            knee_ankle_ratio: active.bottom_knee_ankle_ratio,
+            descent: active.max_depth_at.saturating_sub(active.started_at),
+            completed_at: timestamp,
+        };
+
+        if !counted {
             self.shallow_attempts = self.shallow_attempts.saturating_add(1);
+            events.push(SquatEvent::Attempt(attempt));
             return;
         }
 
         let rep = RepRecord {
             index: (self.reps.len() + 1) as u8,
-            depth: active.max_depth.clamp(0.0, 1.5),
-            knee_ankle_ratio: active.bottom_knee_ankle_ratio,
-            descent: active.max_depth_at.saturating_sub(active.started_at),
+            depth: attempt.depth,
+            knee_ankle_ratio: attempt.knee_ankle_ratio,
+            descent: attempt.descent,
             ascent: timestamp.saturating_sub(active.max_depth_at),
             started_at: active.started_at,
             bottom_at: active.max_depth_at,
             completed_at: timestamp,
         };
+        events.push(SquatEvent::Attempt(attempt));
         self.reps.push(rep.clone());
         events.push(SquatEvent::Rep(rep));
 
