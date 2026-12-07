@@ -8,9 +8,9 @@
 //!
 //! ```powershell
 //! cargo run -p raiden-app --example squat_warp -- `
-//!   --keypoints benchmarks/squat/standard.keypoints.json `
+//!   --keypoints benchmarks/squat/standard-source.keypoints.json `
 //!   --frames benchmarks/squat/frames `
-//!   --out benchmarks/squat/frames-valgus --amount 0.22
+//!   --out benchmarks/squat/frames-valgus --amount 0.6
 //! ```
 
 use std::path::PathBuf;
@@ -174,10 +174,10 @@ struct Options {
 impl Options {
     fn from_args() -> Self {
         let mut options = Self {
-            keypoints: PathBuf::from("benchmarks/squat/standard.keypoints.json"),
+            keypoints: PathBuf::from("benchmarks/squat/standard-source.keypoints.json"),
             frames: PathBuf::from("benchmarks/squat/frames"),
             out: PathBuf::from("benchmarks/squat/frames-valgus"),
-            amount: 0.22,
+            amount: 0.6,
         };
         let mut args = std::env::args().skip(1);
         while let Some(argument) = args.next() {
@@ -191,11 +191,11 @@ impl Options {
                     options.amount = args
                         .next()
                         .and_then(|value| value.parse().ok())
-                        .unwrap_or(0.22)
+                        .unwrap_or(0.6)
                 }
                 "--help" | "-h" => {
                     println!(
-                        "squat_warp [--keypoints FILE] [--frames DIR] [--out DIR] [--amount 0..0.5]"
+                        "squat_warp [--keypoints FILE] [--frames DIR] [--out DIR] [--amount 0..0.8]"
                     );
                     std::process::exit(0);
                 }

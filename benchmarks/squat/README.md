@@ -8,6 +8,7 @@
 | `frames/`、`frames-valgus/` | 15 FPS、320×240 的 JPEG 帧 |
 | `<name>.keypoints.json` | 每帧的 COCO-17 关键点（由内置 RTMPose 生成） |
 | `<name>.annotation.json` | 人工标注：有效次数、暂停次数、三项建议方向 |
+| `standard-source.keypoints.json` | 106 帧源素材的关键点，仅供 `squat_warp` 复现 valgus 帧 |
 
 ## 基准
 
@@ -32,7 +33,9 @@
 `shallow`、`fast`、`valgus`、`occlusion` 是**合成变体**，不是另一段真人录像：
 
 - `shallow` 和 `fast` 复用同一批真实帧，只改变帧顺序或时间戳；
-- `valgus` 用 `squat_warp` 在膝高附近按深度做水平内收，站立时无形变；
+- `valgus` 用 `squat_warp` 在膝高附近按深度做水平内收，站立时无形变；复现时用
+  `standard-source.keypoints.json`（106 帧源关键点）而不是已经重复 10 次的
+  `standard.keypoints.json`；
 - `occlusion` 插入一张全黑 320×240 JPEG。
 
 `standard.keypoints.json` 与 `valgus.keypoints.json` 都由 bundled RTMPose-s 从对应
@@ -86,7 +89,9 @@ cargo run -p raiden-app --example squat_replay -- benchmarks/squat/standard.keyp
    ```
 
 3. 人工复核关键点与动作；如发现模型误判，直接修正 `<name>.keypoints.json`
-   （它同时是模型输出和人工标注），并在 PR 里说明。
+   （它同时是模型输出和人工标注），并在 PR 里说明。若需生成合成变体，可把
+   未重复的单 rep 关键点另存为 `*-source.keypoints.json` 再运行
+   `squat_warp`；`standard-source.keypoints.json` 就是这样的源文件。
 4. 写 `<name>.annotation.json`，格式参考现有文件。
 5. 把名称加入 `crates/raiden-app/tests/squat_benchmarks.rs` 的 `BENCHMARKS`。
 6. 运行上面的两条测试命令，确认次数误差、方向和措辞门禁。
