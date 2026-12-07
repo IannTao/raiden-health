@@ -343,7 +343,10 @@ fn poll_runtime(mut runtime: ResMut<PoseRuntime>) {
     runtime.poll();
 }
 
-#[allow(clippy::type_complexity)]
+#[allow(
+    clippy::type_complexity,
+    reason = "Bevy 系统的 Query/ParamSet 参数天生复杂，拆类型别名反而更难读"
+)]
 fn sync_preview(
     runtime: Res<PoseRuntime>,
     mut images: ResMut<Assets<Image>>,
@@ -436,7 +439,10 @@ fn install_preview(images: &mut Assets<Image>, preview: &PreviewFrame) -> Handle
     ))
 }
 
-#[allow(clippy::type_complexity)]
+#[allow(
+    clippy::type_complexity,
+    reason = "Bevy 系统的 Query/ParamSet 参数天生复杂，拆类型别名反而更难读"
+)]
 fn sync_status(
     runtime: Res<PoseRuntime>,
     mut texts: ParamSet<(

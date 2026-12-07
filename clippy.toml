@@ -1,0 +1,12 @@
+# clippy.toml for raiden-health.
+#
+# Intentionally minimal: only relaxes the panic/print lints inside test code, so
+# `unwrap()`, `expect()`, `println!()` and `panic!()` stay available in unit and
+# integration tests while production code keeps the default clippy behaviour.
+#
+# Deliberately omitted: `max-fn-params-bools`. This codebase passes raw bools in
+# 8 Bevy system signatures on purpose.
+allow-unwrap-in-tests = true
+allow-expect-in-tests = true
+allow-print-in-tests = true
+allow-panic-in-tests = true

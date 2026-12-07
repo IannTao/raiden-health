@@ -1,0 +1,58 @@
+# cargo-deny configuration for raiden-health.
+#
+# Scope: a Windows-only desktop app (Bevy + ort + nokhwa + sherpa-onnx + tts).
+# Run locally with: cargo deny --all-features check
+#
+# Deliberately stricter than "allow everything", but never stricter than this
+# tree can satisfy on the first pass: see the comments on each check.
+
+[advisories]
+# Schema version 2 is the only one cargo-deny still accepts.
+version = 2
+# A yanked crate is worth a look, but it is not a vulnerability; warn only.
+yanked = "warn"
+
+[licenses]
+version = 2
+# Workspace crates are unpublished and have no license field yet.
+private = { ignore = true }
+confidence-threshold = 0.8
+# Upstream starter list (8) plus the licenses this dependency tree actually uses.
+# Keep sorted-ish: MIT/Apache/BSD/Zlib family first, then the outliers.
+allow = [
+    "MIT",
+    "Apache-2.0",
+    "Apache-2.0 WITH LLVM-exception",
+    "BSD-2-Clause",
+    "BSD-3-Clause",
+    "ISC",
+    "Unicode-3.0",
+    "Zlib",
+    # encase* (Bevy UI text)
+    "MIT-0",
+    # clipboard-win / error-code (rfd -> clipboard)
+    "BSL-1.0",
+    # ppmd-rust (7z/zip decoding) and dunce (Windows path canonicalisation)
+    "CC0-1.0",
+    # aho-corasick / memchr / walkdir family
+    "Unlicense",
+    # webpki-roots (rustls trust anchors)
+    "CDLA-Permissive-2.0",
+    # libbz2-rs-sys (bzip2 decoder used by image/zip)
+    "bzip2-1.0.6",
+    # mozjpeg / mozjpeg-sys (jpeg encoder used by image)
+    "IJG",
+]
+
+[bans]
+# Bevy pulls several versions of the same crate by design; this is a warning,
+# not a merge blocker.
+multiple-versions = "warn"
+wildcards = "allow"
+
+[sources]
+# Only crates.io. No git dependencies are used, and none should be introduced
+# without updating this file deliberately.
+unknown-registry = "deny"
+unknown-git = "deny"
+allow-registry = ["https://github.com/rust-lang/crates.io-index"]

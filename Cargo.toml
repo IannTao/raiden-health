@@ -15,6 +15,21 @@ members = [
 version = "0.1.0"
 edition = "2024"
 rust-version = "1.97.1"
+# raiden-health is a private desktop application, never published to a registry.
+# This also lets cargo-deny's `licenses.private.ignore` skip the workspace crates,
+# which have no license field yet (owner decision still pending).
+publish = false
+
+# Workspace-wide clippy lints. Only regression guards with zero current hits:
+# each crate opts in with `[lints] workspace = true`.
+# Deliberately not enabled: fn_params_excessive_bools (8 bool params by design),
+# missing_debug_implementations (22 public types lack Debug), unwrap_used /
+# expect_used / panic (Bevy startup fail-fast is intentional).
+[workspace.lints.clippy]
+allow_attributes_without_reason = "warn"
+undocumented_unsafe_blocks = "warn"
+dbg_macro = "warn"
+todo = "warn"
 
 [workspace.dependencies]
 bevy = { version = "0.20.1", default-features = false, features = [

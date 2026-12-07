@@ -20,6 +20,45 @@ jobs:
 
       - uses: Swatinem/rust-cache@v2
 
+      # Dependency policy runs before the build: it is seconds, not minutes, and
+      # a license/advisory problem should fail in the first minute, not after a
+      # full Bevy compile.
+      - name: Install cargo-deny
+        uses: taiki-e/install-action@cargo-deny
+
+      - name: Dependency licenses, advisories and sources
+        run: cargo deny --all-features check
+
+      - name: Install cargo-machete
+        uses: taiki-e/install-action@cargo-machete
+
+      - name: Unused dependencies
+        run: cargo machete
+
+      # Advisory only: the heuristic audit reports known false positives on this
+      # codebase, so it must never turn the required job red. Findings are
+      # uploaded as an artifact and waived in .ohmyrust/project.json.
+      - name: ohmyrust audit (advisory)
+        continue-on-error: true
+        shell: bash
+        run: |
+          node tools/ci/ohmyrust-audit.mjs --cwd . --json \
+            --exclude crates/raiden-app/examples,crates/raiden-avatar/examples \
+            > ohmyrust-audit.json || true
+          node -e '
+            const d = require("./ohmyrust-audit.json");
+            console.log(`ohmyrust audit: score ${d.score}/100, ${d.errors} error(s), ${d.warnings} warning(s), ${d.waived_count} waived, ${d.files_scanned} files`);
+            for (const f of d.findings) console.log(`${f.severity} ${f.rule} ${f.file}:${f.line}`);
+          '
+
+      - name: Upload ohmyrust audit report
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: ohmyrust-audit
+          path: ohmyrust-audit.json
+          if-no-files-found: warn
+
       - name: Format
         run: cargo fmt --check
 

@@ -359,7 +359,10 @@ fn tick_rest(
     }
 }
 
-#[allow(clippy::type_complexity)]
+#[allow(
+    clippy::type_complexity,
+    reason = "Bevy 系统的 Query/ParamSet 参数天生复杂，拆类型别名反而更难读"
+)]
 fn sync_rest(
     state: Res<WorkoutState>,
     mut progress: Query<&mut Node, With<RestProgressFill>>,

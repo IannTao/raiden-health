@@ -438,7 +438,10 @@ fn skip_with_keyboard(
     }
 }
 
-#[allow(dead_code)]
+#[allow(
+    dead_code,
+    reason = "跟练 HUD 的时间轴格式化函数，当前屏幕尚未接入，下一次改版会用上"
+)]
 fn clock(seconds: f32) -> String {
     let total = seconds.max(0.0).floor() as u32;
     format!("{:02}:{:02}", total / 60, total % 60)
