@@ -1,0 +1,12 @@
+[package]
+name = "raiden-history"
+description = "Pure rolling training history and three-metric trend rules for raiden-health"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+raiden-squat = { workspace = true }
+
+[dev-dependencies]
+serde_json = { workspace = true }

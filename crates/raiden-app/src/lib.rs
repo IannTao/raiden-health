@@ -7,10 +7,13 @@
 mod app;
 mod avatar;
 mod font;
+mod history;
+mod perf;
 pub mod pose;
 mod screens;
 mod session;
 mod theme;
+pub mod timing;
 mod ui;
 mod voice;
 mod workout;

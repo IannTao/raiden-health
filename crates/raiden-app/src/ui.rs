@@ -1,7 +1,8 @@
+use bevy::input::mouse::{AccumulatedMouseScroll, MouseScrollUnit};
 use bevy::picking::Pickable;
 use bevy::picking::hover::Hovered;
 use bevy::prelude::*;
-use bevy::ui::{InteractionDisabled, Pressed};
+use bevy::ui::{InteractionDisabled, Pressed, ScrollPosition};
 use bevy::ui_widgets::Button;
 
 use crate::{font, theme};
@@ -190,8 +191,47 @@ pub fn screen_root() -> Node {
     }
 }
 
+/// Marks a root whose content may be taller than the window.
+#[derive(Component)]
+pub struct ScrollableRoot;
+
+/// A full-screen root that starts at the top and scrolls with the mouse wheel
+/// when its content is taller than the window.
+pub fn scrollable_screen_root() -> impl Bundle {
+    (
+        Node {
+            width: percent(100),
+            height: percent(100),
+            flex_direction: FlexDirection::Column,
+            align_items: AlignItems::Center,
+            justify_content: JustifyContent::FlexStart,
+            padding: UiRect::all(px(24)),
+            overflow: Overflow::scroll_y(),
+            ..default()
+        },
+        ScrollPosition::default(),
+        ScrollableRoot,
+    )
+}
+
 pub fn plugin(app: &mut App) {
-    app.add_systems(Update, update_button_appearance);
+    app.add_systems(Update, (update_button_appearance, scroll_pages));
+}
+
+fn scroll_pages(
+    scroll: Res<AccumulatedMouseScroll>,
+    mut nodes: Query<&mut ScrollPosition, With<ScrollableRoot>>,
+) {
+    if scroll.delta.y.abs() < f32::EPSILON {
+        return;
+    }
+    let pixels = match scroll.unit {
+        MouseScrollUnit::Line => scroll.delta.y * 42.0,
+        MouseScrollUnit::Pixel => scroll.delta.y,
+    };
+    for mut position in &mut nodes {
+        position.0.y = (position.0.y - pixels).max(0.0);
+    }
 }
 
 type ButtonAppearanceQuery<'w, 's> = Query<
