@@ -1,0 +1,46 @@
+{
+  "$comment": "ohmyrust audit waivers for raiden-health. Format: {rule, file, reason}; file is repo-relative with forward slashes, and a waiver covers every line of that rule in that file. Reasons must stay specific: they are the audit trail that replaces a code change. Regenerate findings with `node tools/ci/ohmyrust-audit.mjs --cwd . --exclude crates/raiden-app/examples,crates/raiden-avatar/examples`.",
+  "version": 1,
+  "waivers": [
+    {
+      "rule": "PROD_UNWRAP",
+      "file": "crates/raiden-app/src/voice/mod.rs",
+      "reason": "播放状态在同一函数内刚刚检查过非 None，这里用 expect 表达不可达分支；Bevy 启动期一旦不成立应当立刻崩溃而不是继续跑半初始化状态。"
+    },
+    {
+      "rule": "PROD_UNWRAP",
+      "file": "crates/raiden-avatar/src/loader.rs",
+      "reason": "内置占位 glb 是打包进二进制的固定资产，校验失败属于构建/打包错误，启动期 fail-fast 比运行期降级更容易定位。"
+    },
+    {
+      "rule": "PROD_UNWRAP",
+      "file": "crates/raiden-avatar/src/synthetic.rs",
+      "reason": "serde_json 序列化纯 Value 结构实际不会失败；这里的 expect 失败只可能来自代码写错，属于不可恢复的编程错误。"
+    },
+    {
+      "rule": "PROD_UNWRAP",
+      "file": "crates/raiden-squat/src/lib.rs",
+      "reason": "三处 expect 都紧跟同一函数内的前置检查：baseline 在上一分支刚写入，active rep 在对应相位下必然为 Some；保留 expect 让不变量被破坏时立刻暴露。"
+    },
+    {
+      "rule": "SILENT_ERROR_DROP",
+      "file": "crates/raiden-app/src/voice/sherpa.rs",
+      "reason": "跨线程 `let _ = events.send(..)` 的失败只意味着接收方已经退出，此时音频线程无论记录还是重试都没有意义，属设计内丢弃。"
+    },
+    {
+      "rule": "SILENT_ERROR_DROP",
+      "file": "crates/raiden-app/src/avatar/assets.rs",
+      "reason": "删除临时头像文件属于 best-effort 清理：失败时文件留在临时目录，由系统回收，不影响正在展示的头像，也没必要打断用户流程。"
+    },
+    {
+      "rule": "SILENT_ERROR_DROP",
+      "file": "crates/raiden-app/src/avatar/picker.rs",
+      "reason": "rfd 选择结果通过 channel 回传，send 失败即 Bevy 侧接收方已关闭，选择结果已无消费者，记录错误也没有恢复路径。"
+    },
+    {
+      "rule": "SILENT_ERROR_DROP",
+      "file": "crates/raiden-store/src/session_store.rs",
+      "reason": "rename 失败后的 tmp 文件清理是补偿动作，清理失败不改变主错误（已经返回给调用方），此时再覆盖错误只会丢失真正原因。"
+    }
+  ]
+}

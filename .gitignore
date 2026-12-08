@@ -43,6 +43,14 @@ Desktop.ini
 !/benchmarks/videos/person-front.frames.json
 !/benchmarks/videos/README.md
 
+# ---------------------------------------------------------------------------
+# ohmyrust audit
+# .ohmyrust/project.json (waivers) is committed; the audit cache and the JSON
+# report generated for CI artifacts stay local only.
+# ---------------------------------------------------------------------------
+.ohmyrust/cache/
+/ohmyrust-audit.json
+
 # If a packaged asset must be committed, list that exact path explicitly rather
 # than un-ignoring a whole directory, e.g.:
 # !/assets/models/placeholder.glb

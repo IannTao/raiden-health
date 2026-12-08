@@ -30,9 +30,9 @@ const BENCHMARKS: [&str; 5] = ["standard", "shallow", "fast", "valgus", "occlusi
 #[derive(Debug, Deserialize)]
 struct Annotation {
     name: String,
-    #[allow(dead_code)]
+    #[allow(dead_code, reason = "基准视频清单里的说明字段只供人工核对，测试不读取")]
     description: String,
-    #[allow(dead_code)]
+    #[allow(dead_code, reason = "基准视频清单里的标识字段只供人工核对，测试不读取")]
     synthetic: bool,
     target_reps: u8,
     expected: Expected,
