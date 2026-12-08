@@ -1,6 +1,7 @@
 ---
 status: accepted
 date: 2026-12-06
+amended: 2026-12-09
 ---
 
 # Cargo workspace 分层与版本化 SessionStore
@@ -11,12 +12,54 @@ date: 2026-12-06
 - **`raiden-store`**：版本化本地 JSON 持久化。`SessionStore` 通过构造参数接收文件路径，UI 不感知路径；测试用临时目录重建 store 模拟关闭重启。
 - **`raiden-app`**：唯一的 Bevy/窗口/渲染层，负责中文字体回退、屏幕状态与点击事件，将领域与存储组合起来。
 
-`session.json` 的 schema 当前为 `version: 1`，显式保存 `safety_acknowledged` 与 `preferences`。写入使用同目录临时文件后原子改名；读取遇到缺失、损坏、非 UTF-8、未知版本或越界字段时回退默认值，不崩溃。越界值在加载时钳制到 8–12 次、60–90 秒。
+> **V1 修订（2026-12-09）**：`session.json` 升为 `version: 2`，承载全部偏好分区与安全条款版本；角色选择开始持久化；运动计划与本地训练记录分别落在 `plans.json`（v1）与 `history.json`（v2）。本 ADR 的 crate 分层原则不变，V1 在其上新增三个纯 crate。详见 ADR-0009（动作抽象）、ADR-0010（计划模型）、ADR-0011（设置与备份）。
+
+## crate 分层（V1.0）
+
+| crate | 职责 | 是否依赖 Bevy / I/O |
+| --- | --- | --- |
+| `raiden-domain` | 安全门禁、组数/次数/休息钳制、`RestTimer` | 否 |
+| `raiden-pose` | 采集源接口、关键点、站位自检 | 否 |
+| `raiden-exercise` | `ExerciseId`、`ExerciseSpec`、`ExerciseAnalyzer` 与五个实现 | 否 |
+| `raiden-cue` | 实时轻提示仲裁 | 否 |
+| `raiden-plan` | 运动计划模型、按序调度、完成判定 | 否 |
+| `raiden-flow` | 运动页面序列状态机（示范/站位/倒数/跟练/休息/过渡/总结） | 否 |
+| `raiden-history` | 训练记录、趋势、按动作分组 | 否 |
+| `raiden-avatar` | `.glb` 校验与骨骼契约 | 否 |
+| `raiden-voice` | 语音仲裁与引擎接口 | 否 |
+| `raiden-store` | `session.json` / `plans.json` / `history.json` 的原子读写、v1→v2 兼容、备份导入导出 | 仅文件 I/O |
+| `raiden-app` | 窗口、渲染、摄像头、音频、取系统时间 | 是 |
+
+只有 `raiden-app` 依赖 Bevy；所有确定性规则可在 `cargo test` 中无窗口跑完。
+
+## `session.json` v2
+
+`safety_acknowledged` 与 `preferences` 不再平铺，改为分区：
+
+```text
+{
+  "version": 2,
+  "safety": { "acknowledged", "policy_version", "acknowledged_version" },
+  "training": { "sets", "target_reps", "rest_seconds", "inter_exercise_rest_seconds",
+                "demo_mode", "auto_countdown", "companion_window" },
+  "camera": { "device_id", "mirror", "show_keypoints", "show_reference_frame", "show_debug_metrics" },
+  "voice": { "muted", "volume", "rate", "demo_voice", "live_cue_voice", "rep_count_voice",
+             "rest_voice", "vits_dir" },
+  "avatar": { "selected_path", "cached_file" },
+  "ui": { "fullscreen", "fullscreen_on_workout", "large_text" }
+}
+```
+
+- **v1 读取兼容**：`safety_acknowledged → safety.acknowledged`、`acknowledged_version = 0`（旧用户下次启动复签一次）、`preferences.target_reps / rest_seconds → training`，其余取默认值；读时兼容，下一次正常保存时写成 v2。
+- **钳制**：组数 1–5、目标次数按动作安全范围、组间休息 60–90 秒、音量 0–1、枚举字段非法值回退默认。
+- **失败回退**：文件缺失、损坏、非 UTF-8、未知版本一律回退默认值并保留 `.corrupt.bak`，不崩溃。
+- **写入**：同目录临时文件 + `sync_all` + 原子改名；同步小文件（< 4 KB）在主线程完成，写入失败只影响持久化，不阻断当前操作。
 
 ## Consequences
 
-- 后续 `CameraSource`、`PoseEstimator`、`SquatAnalyzer`、`LiveCueArbitrator`、`VoiceCoach`、`AvatarLoader` 应继续以 Trait 或独立 crate 收口在硬件/OS 边界，核心状态机只消费结构化输入。
-- 只有 `raiden-app` 依赖 Bevy；`cargo test` 无需打开窗口即可验证安全门禁、范围钳制与重启持久化。
-- 按钮文本使用 `Pickable::IGNORE`，点击落在文字上时会穿透到按钮本体；交互由按钮实体上的 `PointerClick` 观察者处理，不依赖文本子节点。
-- 本期不实现任何网络客户端、遥测、云同步或远端资源加载，断网运行与联网运行完全等价。
-- 训练参数写入为同步小文件操作（< 1 KB）；后续本地训练记录增长或引入更多 I/O 时，再迁移到工作线程/异步写入。
+- 后续 `CameraSource`、`PoseEstimator`、`ExerciseAnalyzer`、`LiveCueArbitrator`、`VoiceCoach`、`AvatarLoader` 继续以 Trait 或独立 crate 收口在硬件/OS 边界，核心状态机只消费结构化输入。
+- 版本化 schema 与原子写规则对三个 JSON 文件一致；删除或降级任何一个文件都不会让另外两个失效。
+- `session.json` 从「安全确认 + 两个偏好」扩展为完整设置中心，仍保持单文件原子性：不会出现半新半旧的偏好组合。
+- 角色持久化改变了 MVP-7「角色选择不写入 `session.json`」的约束；缓存丢失时按 ADR-0011 自动回退内置角色。
+- 本期仍不实现任何网络客户端、遥测、云同步或远端资源加载，断网运行与联网运行完全等价。
+- 训练参数写入仍是同步小文件操作；历史记录无上限增长后，加载与保存移到工作线程是后续优化项，不影响本 ADR 的 schema 决策。

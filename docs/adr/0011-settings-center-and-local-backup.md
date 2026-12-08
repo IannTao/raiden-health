@@ -1,0 +1,126 @@
+---
+status: accepted
+date: 2026-12-09
+---
+
+# V1.0 设置中心：单文件偏好分区、角色持久化与本机备份
+
+MVP-7 的配置只有 `target_reps` 与 `rest_seconds` 两项，角色选择刻意不落盘，摄像头与模型路径靠环境变量。V1.0 要把训练偏好、示范策略、自动倒数、伴练小窗、摄像头设备、语音音量与开关、角色路径、界面模式、安全条款版本全部收进「应用设置」，并新增本机备份与清理。
+
+本 ADR 决定**配置文件布局、角色持久化与备份导入语义**；计划文件见 ADR-0010，历史结构见 ADR-0008 的 V1 修订。
+
+## 文件布局
+
+```text
+%APPDATA%\raiden-health\
+  session.json     version: 2   偏好与安全状态
+  plans.json       version: 1   运动计划与进度
+  history.json     version: 2   本地训练记录
+  avatar-cache\                 已缓存的用户 .glb
+```
+
+三个 JSON 各自独立原子写，互不阻塞；任一文件损坏只影响自身。
+
+**为什么仍是单个 `session.json` 而不是拆成多个偏好文件**：配置必须是一个原子写单元。拆开会出现「摄像头切换写成功、语音写失败」的半新半旧状态，也会让每个设置项都要考虑跨文件一致性。V1 的全部偏好预计仍小于 4 KB，单文件足够。
+
+## `session.json` v2
+
+```text
+{
+  "version": 2,
+  "safety": {
+    "acknowledged": true,
+    "policy_version": 1,
+    "acknowledged_version": 1
+  },
+  "training": {
+    "sets": 3,
+    "target_reps": 10,
+    "rest_seconds": 60,
+    "inter_exercise_rest_seconds": 90,
+    "demo_mode": "full" | "short" | "skip",
+    "auto_countdown": true,
+    "companion_window": true
+  },
+  "camera": {
+    "device_id": null,
+    "mirror": true,
+    "show_keypoints": false,
+    "show_reference_frame": true,
+    "show_debug_metrics": false
+  },
+  "voice": {
+    "muted": false,
+    "volume": 0.8,
+    "rate": "slow" | "normal" | "fast",
+    "demo_voice": true,
+    "live_cue_voice": true,
+    "rep_count_voice": true,
+    "rest_voice": true,
+    "vits_dir": null
+  },
+  "avatar": {
+    "selected_path": null,
+    "cached_file": null
+  },
+  "ui": {
+    "fullscreen": false,
+    "fullscreen_on_workout": true,
+    "large_text": false
+  }
+}
+```
+
+- v1 → v2 迁移：读时把 `safety_acknowledged` 映射到 `safety.acknowledged`、`acknowledged_version = 0`（旧用户下次启动需复签一次），`preferences.target_reps / rest_seconds` 映射到 `training`；其余字段取默认值。**不在启动时回写**，下一次正常保存时写成 v2。
+- 越界钳制：组数 1–5、次数按动作范围、休息 60–90 秒、动作间休息固定 90 秒起可延长、音量 0–1、语速枚举。
+- 未知版本回退默认值并保留 `.corrupt.bak`。
+
+## 安全条款版本与复签
+
+- `safety.policy_version` 是随安装包发布的条款版本；`acknowledged_version` 是用户已确认的版本。
+- 启动时若 `acknowledged_version < policy_version`，重新展示完整安全门禁并要求再次勾选；确认后更新 `acknowledged_version`。
+- 设置页的「安全与关于」可只读回看完整条款，不改变确认状态。
+- 新增动作若涉及额外风险提醒，随版本自增触发复签；不改文案的普通迭代不升版本。
+
+## 角色持久化与缓存
+
+- 用户选择 `.glb` 时的校验规则不变（存在、≤ 64 MB、GLB 2.0 头、scene/mesh、必需骨骼），失败给出具体中文原因（ADR-0003）。
+- 校验通过后复制到 `avatar-cache\`，把缓存文件名写入 `avatar.selected_path`，**重启后自动恢复**；这取代 README 中「角色选择不写入 `session.json`」的 MVP-7 约束。
+- 启动或切换时若缓存文件缺失、损坏或骨骼不符：显示原因、清空 `selected_path`、回退内置 CC0 角色，训练流保持可用。
+- 设置页列出缓存目录中的角色，支持切换、删除单个缓存与「恢复默认角色」；删除当前选中项时同步回退默认。
+
+## 本机备份
+
+导出为单个 JSON，**不含** `.glb`、角色缓存、验证记录与基准资产：
+
+```text
+{
+  "app": "raiden-health",
+  "schema_version": 1,
+  "exported_at": "2026-12-09T10:00:00+08:00",
+  "session": { ... },
+  "plans": { ... },
+  "history": { ... }
+}
+```
+
+**导入是替换式，不合并**：
+
+1. 先校验整体结构与每个分区的 `version`；任一部分无效则整体拒绝，现有数据不动；
+2. 通过后，把现有三个文件按 `session.json.2026-12-09T100000.bak` 形式各备份一份；
+3. 同目录临时文件 + 原子改名替换三个文件；
+4. 导入后若角色路径失效，按上一节规则回退默认角色。
+
+**为什么不做合并**：现有记录没有稳定 ID，合并必须先引入记录 ID 并定义去重规则（同一次训练、同一条记录、时间戳相同但指标不同怎么办）。替换式语义单一、可验证，也符合「本机单人使用」的场景：用户导入的通常就是自己上一台机器的完整数据。
+
+- `.corrupt.bak` 与导入前备份各保留最近 **3** 份，超出按时间删除最旧，避免无上限历史带来备份堆积。
+- 「清空历史记录」只删 `history.json` 内容；「恢复出厂设置」把三个文件重置为默认值并清除角色选择；两者均二次确认。
+- 数据目录路径与「打开本地文件夹」按钮常驻在设置页，不隐藏真实路径。
+
+## Consequences
+
+- 三个配置文件都有显式 `version`、原子写与损坏回退；备份是跨文件一致性的唯一入口，其他路径不会同时写多个文件。
+- 旧用户升级后会被要求复签一次安全条款：这是有意的合规成本，`acknowledged_version = 0` 让复签必然发生。
+- 角色持久化使「换角色」成为一次写入 + 一次缓存复制；缓存被外部清理时自动回退默认，不阻断训练。
+- 备份不含模型文件，所以「换机器还原」后需要用户重新选择 `.glb`；这是为了避免把可能受版权限制的第三方模型打进备份包。
+- 设置项全部可枚举、可钳制；新增设置必须同时更新 schema、默认值、钳制规则与损坏回退测试，否则视为未完成。
