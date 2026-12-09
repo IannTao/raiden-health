@@ -1,9 +1,9 @@
-//! Wall-clock metadata and the Bevy resource that mirrors the rolling training
+//! Wall-clock metadata and the Bevy resource that mirrors the local training
 //! history.
 //!
 //! Gameplay never reads the system clock; it is used only to stamp a finished
-//! session and to render dates on the summary and home screens. The 30-record
-//! ring and trend rules live in `raiden-history`.
+//! session and to render dates on the summary and home screens. The
+//! unbounded record store and trend rules live in `raiden-history`.
 
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -14,7 +14,7 @@ use raiden_store::SessionStore;
 
 use crate::session::SessionStoreResource;
 
-/// In-memory copy of the rolling history, loaded once at startup and updated
+/// In-memory copy of the local history, loaded once at startup and updated
 /// after every finished session.
 #[derive(Resource, Debug, Default)]
 pub struct TrainingHistoryResource(pub TrainingHistory);
@@ -29,7 +29,7 @@ pub enum HistoryWrite {
 impl HistoryWrite {
     pub const fn message(self) -> &'static str {
         match self {
-            Self::Saved => "已保存到本机 · 最近 30 次滚动保留",
+            Self::Saved => "已保存到本机",
             Self::Failed => "本次记录未能写入磁盘，仅当前运行可见",
         }
     }
@@ -81,7 +81,7 @@ pub fn format_record_line(record: &TrainingRecord) -> String {
     )
 }
 
-/// Appends a record and writes the whole window atomically.
+/// Appends a record and writes the whole history atomically.
 pub fn save_record(
     history: &mut TrainingHistory,
     store: &SessionStoreResource,
@@ -127,20 +127,25 @@ pub fn load_history(store: &SessionStore) -> TrainingHistory {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use raiden_history::SetMetrics;
+    use raiden_exercise::ExerciseId;
+    use raiden_history::{RecordMode, SetMetrics};
     use tempfile::tempdir;
 
     fn record(timestamp: i64, completed_sets: u8) -> TrainingRecord {
         let metrics = SetMetrics {
+            target_reps: 10,
             reps: 10,
             values: [0.8, 0.1, 0.0],
             average_phase_seconds: [1.9, 1.1],
         };
         TrainingRecord::new(
+            1,
             timestamp,
-            completed_sets,
+            timestamp,
+            ExerciseId::GobletSquat,
+            None,
+            RecordMode::Assessed,
             3,
-            10,
             std::iter::repeat_n(metrics, usize::from(completed_sets)).collect(),
         )
         .unwrap()
@@ -182,6 +187,18 @@ mod tests {
 
     #[test]
     fn a_first_set_abort_never_creates_a_record() {
-        assert!(TrainingRecord::new(10, 0, 3, 10, Vec::new()).is_none());
+        assert!(
+            TrainingRecord::new(
+                1,
+                10,
+                10,
+                ExerciseId::GobletSquat,
+                None,
+                RecordMode::Assessed,
+                3,
+                Vec::new(),
+            )
+            .is_none()
+        );
     }
 }

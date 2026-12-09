@@ -8,12 +8,12 @@ publish.workspace = true
 
 [dependencies]
 raiden-domain = { workspace = true }
+raiden-exercise = { workspace = true }
 raiden-history = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
 
 [dev-dependencies]
-raiden-exercise = { workspace = true }
 tempfile = { workspace = true }
 
 [lints]

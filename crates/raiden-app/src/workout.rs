@@ -15,7 +15,7 @@ use raiden_cue::{
 };
 use raiden_domain::{DEFAULT_SETS, RestTimer};
 use raiden_exercise::{AttemptRecord, ExerciseAnalyzer, ExerciseEvent, ExerciseId, SetSummary};
-use raiden_history::TrainingRecord;
+use raiden_history::{RecordMode, TrainingRecord};
 use raiden_pose::Pose;
 use raiden_squat::SquatConfig;
 use raiden_voice::CuePriority;
@@ -188,6 +188,9 @@ pub struct WorkoutState {
     live: LiveCueRuntime,
     pending_cue: Option<PendingLiveCue>,
     transition: Option<WorkoutTransition>,
+    /// Wall-clock start of the current session, stamped by the app layer
+    /// (gameplay never reads it); `None` until the first workout screen.
+    started_at_unix_seconds: Option<i64>,
 }
 
 // Manual Debug: the trait-object analyzer has no Debug impl, and the full
@@ -224,6 +227,7 @@ impl Default for WorkoutState {
             live: LiveCueRuntime::default(),
             pending_cue: None,
             transition: None,
+            started_at_unix_seconds: None,
         }
     }
 }
@@ -248,7 +252,21 @@ impl WorkoutState {
         self.rest = None;
         self.analyzer = None;
         self.transition = None;
+        self.started_at_unix_seconds = None;
         self.reset_set_view();
+    }
+
+    /// Stamps the wall-clock session start once (app layer only; the pure
+    /// session rules never read it).
+    pub fn mark_session_started(&mut self, started_at_unix_seconds: i64) {
+        if self.started_at_unix_seconds.is_none() {
+            self.started_at_unix_seconds = Some(started_at_unix_seconds);
+        }
+    }
+
+    /// Wall-clock session start stamped by the app layer, if any.
+    pub fn started_at_unix_seconds(&self) -> Option<i64> {
+        self.started_at_unix_seconds
     }
 
     /// Clears everything when returning home.
@@ -340,12 +358,22 @@ impl WorkoutState {
 
     /// Snapshot of the finished session for the local history. Returns `None`
     /// when no set was completed, which is exactly the no-write contract for a
-    /// first-set abort.
-    pub fn training_record(&self, finished_at_unix_seconds: i64) -> Option<TrainingRecord> {
+    /// first-set abort. `session_group` is allocated by the caller (the app
+    /// takes `history.next_session_group()` once per training session/day);
+    /// `started_at`/`finished_at` are wall-clock stamps supplied by the app.
+    pub fn training_record(
+        &self,
+        session_group: u64,
+        started_at_unix_seconds: i64,
+        finished_at_unix_seconds: i64,
+    ) -> Option<TrainingRecord> {
         TrainingRecord::from_summaries(
+            session_group,
+            started_at_unix_seconds,
             finished_at_unix_seconds,
+            None,
+            RecordMode::Assessed,
             self.total_sets,
-            self.target_reps,
             &self.summaries,
         )
     }
@@ -675,6 +703,7 @@ fn prepare_workout(session: Res<AppSession>, mut state: ResMut<WorkoutState>) {
             session.preferences().rest_seconds(),
         );
     }
+    state.mark_session_started(now_unix_seconds());
     if state.stage == Stage::Active && state.analyzer.is_none() {
         state.start_set();
     }
@@ -685,6 +714,7 @@ fn prepare_station(session: Res<AppSession>, mut state: ResMut<WorkoutState>) {
         session.preferences().target_reps(),
         session.preferences().rest_seconds(),
     );
+    state.mark_session_started(now_unix_seconds());
 }
 
 fn reset_session(mut state: ResMut<WorkoutState>) {
@@ -719,7 +749,12 @@ fn finalize_session(
     if !request.take() {
         return;
     };
-    let Some(record) = state.training_record(now_unix_seconds()) else {
+    let finished_at = now_unix_seconds();
+    let started_at = state.started_at_unix_seconds().unwrap_or(finished_at);
+    // One group per training session today; a multi-exercise training day
+    // (#45) takes this once at day start and reuses it for every exercise.
+    let session_group = history.0.next_session_group();
+    let Some(record) = state.training_record(session_group, started_at, finished_at) else {
         info!("本次训练未完成任何组，不写入本地训练记录");
         state.reset_session();
         next_screen.set(Screen::Home);
@@ -1017,7 +1052,7 @@ mod tests {
     #[test]
     fn a_first_set_abort_produces_no_training_record() {
         let state = active_state();
-        assert!(state.training_record(1_000).is_none());
+        assert!(state.training_record(1, 900, 1_000).is_none());
     }
 
     #[test]
@@ -1026,8 +1061,10 @@ mod tests {
         state.end_set().expect("set ends");
         state.stop();
         let record = state
-            .training_record(1_000)
+            .training_record(4, 900, 1_000)
             .expect("one completed set must be recorded");
+        assert_eq!(record.session_group(), 4);
+        assert_eq!(record.started_at_unix_seconds(), 900);
         assert_eq!(record.sets_label(), "1/3 组");
         assert_eq!(record.completed_sets(), 1);
         assert_eq!(record.total_sets(), 3);
@@ -1045,7 +1082,7 @@ mod tests {
                 state.start_set();
             }
         }
-        let record = state.training_record(2_000).expect("record");
+        let record = state.training_record(2, 1_900, 2_000).expect("record");
         assert_eq!(record.sets_label(), "3/3 组");
         assert_eq!(record.sets().len(), 3);
         assert_eq!(record.total_reps(), 0);

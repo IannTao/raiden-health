@@ -6,7 +6,10 @@
 mod history_store;
 mod session_store;
 
-pub use history_store::{HISTORY_SCHEMA_VERSION, HistoryLoadOutcome};
+pub use history_store::HISTORY_SCHEMA_VERSION;
+pub use history_store::HistoryLoadOutcome;
 pub use session_store::{
-    LoadOutcome, LoadStatus, SCHEMA_VERSION, SessionSnapshot, SessionStore, StoreError,
+    AvatarSettings, CORRUPT_BACKUP_COUNT, CameraSettings, LoadOutcome, LoadStatus,
+    SAFETY_POLICY_VERSION, SCHEMA_VERSION, SafetySettings, SessionSnapshot, SessionStore,
+    StoreError, TrainingSettings, UiSettings, VoiceRate, VoiceSettings,
 };

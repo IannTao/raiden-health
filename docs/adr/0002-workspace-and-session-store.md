@@ -55,6 +55,14 @@ amended: 2026-12-09
 - **失败回退**：文件缺失、损坏、非 UTF-8、未知版本一律回退默认值并保留 `.corrupt.bak`，不崩溃。
 - **写入**：同目录临时文件 + `sync_all` + 原子改名；同步小文件（< 4 KB）在主线程完成，写入失败只影响持久化，不阻断当前操作。
 
+## #23 实施备注（2026-12-10）
+
+- `session.json` v2 已按上方分区落地（`safety` 落盘键为 `acknowledged`，v1 的平铺键 `safety_acknowledged` 只在读取迁移时出现）；`training.demo_mode` 取值 `full | brief | skip`，与 `raiden-exercise::DemoMode` 对齐。ADR-0011 的分区字段表以其实施备注为准。
+- 安全版本字段本 issue 只落盘：`policy_version = 1`（本构建发布版本），v1 迁移与新建用户 `acknowledged_version = 0`。按版本拦截复签（`acknowledged_version < policy_version` 时重新门禁）由 #25 实现，#23 不改变当前放行行为。
+- 损坏策略统一为：整体不可解析 / 未知版本 → 移为 `<file>.corrupt.bak` 并保留最近 3 份轮转（`.bak`、`.bak.1`、`.bak.2`），回退安全默认值，下次加载为 `Missing`、下次保存写新 v2；`history.json` 单条损坏只丢该条。测试用临时目录注入路径模拟重启，并以残缺临时文件验证原子写不产生半写正式文件。
+- 本 issue 不实现 `plans.json`（#39）、备份导入导出（#46）与设置中心 UI（#34）；`raiden-app` 只接线安全确认与训练的 target/rest，并透传其余分区。
+- 回滚点为 #23 之前的 `ff84c14`；旧二进制对 v2 文件按未知版本回退默认并留 `.corrupt.bak`，不按字段猜测。
+
 ## Consequences
 
 - 后续 `CameraSource`、`PoseEstimator`、`ExerciseAnalyzer`、`LiveCueArbitrator`、`VoiceCoach`、`AvatarLoader` 继续以 Trait 或独立 crate 收口在硬件/OS 边界，核心状态机只消费结构化输入。
