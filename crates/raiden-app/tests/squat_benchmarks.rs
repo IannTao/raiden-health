@@ -20,9 +20,10 @@
 use std::path::Path;
 use std::time::Duration;
 
+use raiden_exercise::{ExerciseEvent, ExerciseId, SetSummary};
 use raiden_pose::camera::{CameraError, CameraSource, VideoFileCameraSource};
 use raiden_pose::{Keypoint, Pose};
-use raiden_squat::{SetSummary, SquatAnalyzer, SquatConfig, SquatEvent};
+use raiden_squat::SquatConfig;
 use serde::Deserialize;
 
 const BENCHMARKS: [&str; 5] = ["standard", "shallow", "fast", "valgus", "occlusion"];
@@ -83,8 +84,11 @@ fn benchmark_videos_match_the_human_annotations() {
             VideoFileCameraSource::open(root.join(format!("benchmarks/squat/{name}.frames.json")))
                 .unwrap_or_else(|error| panic!("{name}: cannot open manifest: {error}"));
 
-        let mut analyzer =
-            SquatAnalyzer::new(SquatConfig::default().with_target_reps(annotation.target_reps));
+        let mut analyzer = raiden_squat::create_analyzer(
+            ExerciseId::GobletSquat,
+            SquatConfig::default().with_target_reps(annotation.target_reps),
+        )
+        .expect("goblet squat analyzer");
         let mut pauses = 0u32;
         let mut resumed = 0u32;
         let mut last_timestamp = None;
@@ -107,17 +111,19 @@ fn benchmark_videos_match_the_human_annotations() {
             last_timestamp = Some(video.timestamp);
 
             let pose = pose_from(&frame.keypoints);
-            for event in analyzer.update(video.timestamp, pose.as_ref()) {
+            for event in analyzer.push_frame(video.timestamp, pose.as_ref()) {
                 match event {
-                    SquatEvent::Paused { guidance, .. } => {
+                    ExerciseEvent::Paused { guidance } => {
                         pauses += 1;
                         assert!(
                             guidance.contains("计数已暂停"),
                             "{name}: pause must carry one station guidance line"
                         );
                     }
-                    SquatEvent::Resumed => resumed += 1,
-                    SquatEvent::Attempt(_) | SquatEvent::Rep(_) | SquatEvent::SetEnded(_) => {}
+                    ExerciseEvent::Resumed => resumed += 1,
+                    ExerciseEvent::Attempt(_)
+                    | ExerciseEvent::Rep(_)
+                    | ExerciseEvent::SetEnded(_) => {}
                 }
             }
         }
@@ -127,7 +133,7 @@ fn benchmark_videos_match_the_human_annotations() {
             "{name}: every benchmark frame must be consumed exactly once"
         );
 
-        let summary = analyzer.end_set();
+        let summary = analyzer.finish_set();
         let rep_error = summary.reps.abs_diff(annotation.expected.reps);
         assert!(
             rep_error <= 1,
@@ -220,8 +226,11 @@ fn live_model_pipeline_matches_the_annotations() {
         let mut source =
             VideoFileCameraSource::open(root.join(format!("benchmarks/squat/{name}.frames.json")))
                 .expect("open manifest");
-        let mut analyzer =
-            SquatAnalyzer::new(SquatConfig::default().with_target_reps(annotation.target_reps));
+        let mut analyzer = raiden_squat::create_analyzer(
+            ExerciseId::GobletSquat,
+            SquatConfig::default().with_target_reps(annotation.target_reps),
+        )
+        .expect("goblet squat analyzer");
         let mut pauses = 0u32;
         let mut frames = 0u32;
 
@@ -236,14 +245,14 @@ fn live_model_pipeline_matches_the_annotations() {
                 .estimate(&frame.rgb, frame.width, frame.height)
                 .expect("inference");
             let pose = raiden_app::pose::engine::has_required_body(&pose, 0.10).then_some(pose);
-            for event in analyzer.update(frame.timestamp, pose.as_ref()) {
-                if matches!(event, SquatEvent::Paused { .. }) {
+            for event in analyzer.push_frame(frame.timestamp, pose.as_ref()) {
+                if matches!(event, ExerciseEvent::Paused { .. }) {
                     pauses += 1;
                 }
             }
         }
 
-        let summary = analyzer.end_set();
+        let summary = analyzer.finish_set();
         assert!(
             summary.reps.abs_diff(annotation.expected.reps) <= 1,
             "{name}: live model expected {} reps ±1, got {}",
@@ -303,7 +312,7 @@ fn pose_from(keypoints: &[DumpKeypoint]) -> Option<Pose> {
 }
 
 fn depth_direction(summary: &SetSummary) -> &'static str {
-    if summary.depth.sufficient_ratio >= 0.8 {
+    if summary.metrics[0].value >= 0.8 {
         "sufficient"
     } else {
         "shallow"
@@ -311,7 +320,7 @@ fn depth_direction(summary: &SetSummary) -> &'static str {
 }
 
 fn valgus_direction(summary: &SetSummary) -> &'static str {
-    if summary.valgus.tendency_reps == 0 {
+    if summary.metrics[1].value == 0.0 {
         "stable"
     } else {
         "tendency"
@@ -319,7 +328,7 @@ fn valgus_direction(summary: &SetSummary) -> &'static str {
 }
 
 fn tempo_direction(summary: &SetSummary) -> &'static str {
-    if summary.tempo.fast_descent_reps == 0 {
+    if summary.metrics[2].value == 0.0 {
         "steady"
     } else {
         "fast"

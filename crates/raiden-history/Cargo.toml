@@ -6,7 +6,10 @@ edition.workspace = true
 rust-version.workspace = true
 
 [dependencies]
-raiden-squat = { workspace = true }
+raiden-exercise = { workspace = true }
 
 [dev-dependencies]
 serde_json = { workspace = true }
+
+[lints]
+workspace = true

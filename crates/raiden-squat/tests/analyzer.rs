@@ -130,7 +130,7 @@ fn count_pauses(events: &[SquatEvent]) -> usize {
         .count()
 }
 
-fn summary(events: &[SquatEvent]) -> Option<&raiden_squat::SetSummary> {
+fn summary(events: &[SquatEvent]) -> Option<&raiden_squat::SquatSetSummary> {
     events.iter().find_map(|event| match event {
         SquatEvent::SetEnded(summary) => Some(summary),
         _ => None,
@@ -457,7 +457,7 @@ fn target_is_clamped_to_the_product_range() {
 
 #[test]
 fn the_same_sequence_produces_the_same_events() {
-    fn run() -> (Vec<SquatEvent>, raiden_squat::SetSummary) {
+    fn run() -> (Vec<SquatEvent>, raiden_squat::SquatSetSummary) {
         let mut analyzer = SquatAnalyzer::new(SquatConfig::default().with_target_reps(8));
         let mut clock = Clock::new();
         let mut events = Vec::new();
@@ -609,4 +609,85 @@ fn interrupt_keeps_counted_reps_and_discards_the_partial_cycle() {
         1_500,
     );
     assert_eq!(analyzer.reps().len(), 2);
+}
+
+#[test]
+fn generic_interface_counts_and_summarises_like_the_detailed_form() {
+    use raiden_exercise::{ExerciseEvent, ExerciseId};
+
+    fn run_generic() -> (Vec<ExerciseEvent>, raiden_exercise::SetSummary) {
+        let mut analyzer = raiden_squat::create_analyzer(
+            ExerciseId::GobletSquat,
+            SquatConfig::default().with_target_reps(8),
+        )
+        .expect("goblet squat has an analyzer");
+        assert_eq!(analyzer.exercise_id(), ExerciseId::GobletSquat);
+        let mut events = Vec::new();
+        let mut now_ms = 0u64;
+        let mut frame = |pose: &Pose, events: &mut Vec<ExerciseEvent>| {
+            events.extend(analyzer.push_frame(Duration::from_millis(now_ms), Some(pose)));
+            now_ms += FRAME_MS;
+        };
+        for _ in 0..8 {
+            for _ in 0..12 {
+                frame(&standing(), &mut events);
+            }
+            for step in 1..=45 {
+                frame(&base_pose(0.85 * step as f32 / 45.0, 0.0), &mut events);
+            }
+            for _ in 0..3 {
+                frame(&base_pose(0.85, 0.0), &mut events);
+            }
+            for step in (0..=45).rev() {
+                frame(&base_pose(0.85 * step as f32 / 45.0, 0.0), &mut events);
+            }
+            for _ in 0..12 {
+                frame(&standing(), &mut events);
+            }
+        }
+        let summary = analyzer.finish_set();
+        (events, summary)
+    }
+
+    let (events, generic) = run_generic();
+    let reps = events
+        .iter()
+        .filter(|event| matches!(event, ExerciseEvent::Rep(_)))
+        .count();
+    assert_eq!(reps, 8);
+    assert_eq!(generic.exercise_id, ExerciseId::GobletSquat);
+    assert_eq!(generic.reps, 8);
+    assert_eq!(generic.target_reps, 8);
+    assert_eq!(generic.attempts, 8);
+    assert_eq!(generic.metrics.len(), 3);
+    assert!((generic.metrics[0].value - 1.0).abs() < 1e-6);
+    assert_eq!(generic.metrics[1].value, 0.0);
+    assert_eq!(generic.metrics[2].value, 0.0);
+    assert_gentle(&generic.advice);
+
+    // The same deterministic input through the generic interface is stable.
+    let (second_events, second) = run_generic();
+    assert_eq!(events, second_events);
+    assert_eq!(generic, second);
+}
+
+#[test]
+fn metadata_only_exercises_return_no_analyzer_instead_of_panicking() {
+    use raiden_exercise::ExerciseId;
+
+    for id in [
+        ExerciseId::ReverseLunge,
+        ExerciseId::StandingPress,
+        ExerciseId::BicepsCurl,
+        ExerciseId::LateralRaise,
+    ] {
+        assert!(
+            raiden_squat::create_analyzer(id, SquatConfig::default()).is_none(),
+            "{} is metadata-only in #22",
+            id.as_str()
+        );
+    }
+    assert!(
+        raiden_squat::create_analyzer(ExerciseId::GobletSquat, SquatConfig::default()).is_some()
+    );
 }

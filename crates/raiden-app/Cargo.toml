@@ -21,6 +21,7 @@ raiden-store = { workspace = true }
 raiden-avatar = { workspace = true }
 raiden-voice = { workspace = true }
 raiden-pose = { workspace = true }
+raiden-exercise = { workspace = true }
 raiden-squat = { workspace = true }
 raiden-cue = { workspace = true }
 raiden-history = { workspace = true }

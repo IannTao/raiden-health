@@ -15,8 +15,9 @@ use raiden_app::timing::{
     DEMONSTRATION_SECONDS, MAX_SESSION_SECONDS, MIN_SESSION_SECONDS, REST_SECONDS, SETS,
     TARGET_REPS, TimingBreakdown, default_session_estimate,
 };
+use raiden_exercise::{ExerciseEvent, ExerciseId};
 use raiden_pose::{Keypoint, Pose};
-use raiden_squat::{SquatAnalyzer, SquatConfig, SquatEvent};
+use raiden_squat::SquatConfig;
 use serde::Deserialize;
 
 #[derive(Debug, Deserialize)]
@@ -57,7 +58,11 @@ fn the_default_session_lands_inside_the_acceptance_window() {
     )
     .expect("parse standard keypoints");
 
-    let mut analyzer = SquatAnalyzer::new(SquatConfig::default().with_target_reps(TARGET_REPS));
+    let mut analyzer = raiden_squat::create_analyzer(
+        ExerciseId::GobletSquat,
+        SquatConfig::default().with_target_reps(TARGET_REPS),
+    )
+    .expect("goblet squat analyzer");
     let mut first_timestamp = None;
     let mut ended_at = None;
     let mut reps = 0u32;
@@ -66,11 +71,11 @@ fn the_default_session_lands_inside_the_acceptance_window() {
         let timestamp = Duration::from_millis(frame.timestamp_ms);
         first_timestamp.get_or_insert(timestamp);
         let pose = pose_from(&frame.keypoints);
-        for event in analyzer.update(timestamp, pose.as_ref()) {
-            if matches!(event, SquatEvent::SetEnded(_)) {
+        for event in analyzer.push_frame(timestamp, pose.as_ref()) {
+            if matches!(event, ExerciseEvent::SetEnded(_)) {
                 ended_at = Some(timestamp);
             }
-            if matches!(event, SquatEvent::Rep(_)) {
+            if matches!(event, ExerciseEvent::Rep(_)) {
                 reps += 1;
             }
         }

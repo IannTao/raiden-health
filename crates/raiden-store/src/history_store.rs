@@ -187,15 +187,19 @@ struct PersistedSetMetrics {
     average_ascent_seconds: f32,
 }
 
+// The v1 on-disk field names are unchanged in #22 (the v2 schema is #23):
+// they map positionally onto the generic metric values of the goblet squat
+// (depth-sufficient, knee-inward tendency, fast-descent) and its two mean
+// phase seconds.
 impl From<&SetMetrics> for PersistedSetMetrics {
     fn from(metrics: &SetMetrics) -> Self {
         Self {
             reps: metrics.reps,
-            depth_sufficient: metrics.depth_sufficient,
-            knee_inward_tendency: metrics.knee_inward_tendency,
-            fast_descent: metrics.fast_descent,
-            average_descent_seconds: metrics.average_descent_seconds,
-            average_ascent_seconds: metrics.average_ascent_seconds,
+            depth_sufficient: metrics.values[0],
+            knee_inward_tendency: metrics.values[1],
+            fast_descent: metrics.values[2],
+            average_descent_seconds: metrics.average_phase_seconds[0],
+            average_ascent_seconds: metrics.average_phase_seconds[1],
         }
     }
 }
@@ -204,11 +208,15 @@ impl From<PersistedSetMetrics> for SetMetrics {
     fn from(metrics: PersistedSetMetrics) -> Self {
         Self {
             reps: metrics.reps,
-            depth_sufficient: metrics.depth_sufficient,
-            knee_inward_tendency: metrics.knee_inward_tendency,
-            fast_descent: metrics.fast_descent,
-            average_descent_seconds: metrics.average_descent_seconds,
-            average_ascent_seconds: metrics.average_ascent_seconds,
+            values: [
+                metrics.depth_sufficient,
+                metrics.knee_inward_tendency,
+                metrics.fast_descent,
+            ],
+            average_phase_seconds: [
+                metrics.average_descent_seconds,
+                metrics.average_ascent_seconds,
+            ],
         }
         .sanitized()
     }
@@ -220,14 +228,15 @@ mod tests {
     use raiden_history::HISTORY_CAPACITY;
     use tempfile::tempdir;
 
+    fn goblet_spec() -> &'static raiden_exercise::ExerciseSpec {
+        raiden_exercise::ExerciseId::GobletSquat.spec()
+    }
+
     fn metrics(index: i64) -> SetMetrics {
         SetMetrics {
             reps: 10,
-            depth_sufficient: 0.4 + index as f32 * 0.01,
-            knee_inward_tendency: 0.20,
-            fast_descent: 0.10,
-            average_descent_seconds: 1.9,
-            average_ascent_seconds: 1.1,
+            values: [0.4 + index as f32 * 0.01, 0.20, 0.10],
+            average_phase_seconds: [1.9, 1.1],
         }
     }
 
@@ -307,12 +316,18 @@ mod tests {
         let restarted = SessionStore::new(&path).load_history();
         assert_eq!(restarted.status, LoadStatus::Loaded);
         assert_eq!(restarted.history, expected);
-        assert_eq!(restarted.history.summary(), expected.summary());
         assert_eq!(
-            restarted.history.summary().trends,
-            expected.summary().trends
+            restarted.history.summary(goblet_spec()),
+            expected.summary(goblet_spec())
         );
-        assert_eq!(restarted.history.summary().trends.depth.arrow(), "↑");
+        assert_eq!(
+            restarted.history.summary(goblet_spec()).trends,
+            expected.summary(goblet_spec()).trends
+        );
+        assert_eq!(
+            restarted.history.summary(goblet_spec()).trends.trends[0].arrow(),
+            "↑"
+        );
     }
 
     #[test]
@@ -394,10 +409,8 @@ mod tests {
         assert_eq!(record.total_sets(), 3);
         assert_eq!(record.target_reps(), 99);
         let set = record.sets()[0];
-        assert_eq!(set.depth_sufficient, 1.0);
-        assert_eq!(set.knee_inward_tendency, 0.0);
-        assert_eq!(set.fast_descent, 1.0);
-        assert_eq!(set.average_descent_seconds, 600.0);
+        assert_eq!(set.values, [1.0, 0.0, 1.0]);
+        assert_eq!(set.average_phase_seconds[0], 600.0);
     }
 
     #[test]

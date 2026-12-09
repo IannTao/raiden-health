@@ -5181,6 +5181,7 @@ dependencies = [
  "raiden-avatar",
  "raiden-cue",
  "raiden-domain",
+ "raiden-exercise",
  "raiden-history",
  "raiden-pose",
  "raiden-squat",
@@ -5211,10 +5212,17 @@ name = "raiden-domain"
 version = "0.1.0"
 
 [[package]]
+name = "raiden-exercise"
+version = "0.1.0"
+dependencies = [
+ "raiden-pose",
+]
+
+[[package]]
 name = "raiden-history"
 version = "0.1.0"
 dependencies = [
- "raiden-squat",
+ "raiden-exercise",
  "serde_json",
 ]
 
@@ -5232,6 +5240,7 @@ dependencies = [
 name = "raiden-squat"
 version = "0.1.0"
 dependencies = [
+ "raiden-exercise",
  "raiden-pose",
 ]
 
@@ -5240,6 +5249,7 @@ name = "raiden-store"
 version = "0.1.0"
 dependencies = [
  "raiden-domain",
+ "raiden-exercise",
  "raiden-history",
  "serde",
  "serde_json",

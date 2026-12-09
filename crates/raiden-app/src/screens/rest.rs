@@ -12,7 +12,7 @@ use crate::screens::Screen;
 use crate::voice::{self, VoiceRuntime};
 use crate::workout::{Interrupt, SessionEndRequest, WorkoutState, interrupt_training};
 use crate::{theme, ui};
-use raiden_squat::SetSummary;
+use raiden_exercise::SetSummary;
 
 #[derive(Component)]
 struct RestSetText;
@@ -253,20 +253,23 @@ fn spawn_summary(parent: &mut ChildSpawnerCommands<'_>) {
             BorderColor::all(theme::SURFACE_BORDER),
         ))
         .with_children(|panel| {
+            // Card titles come from the exercise spec's metric names; for
+            // the goblet squat they are exactly the pre-refactor labels.
+            let spec = raiden_exercise::ExerciseId::GobletSquat.spec();
             panel.spawn(ui::text("上一组三项总结", 15.0, theme::ACCENT));
             panel.spawn((ui::text("", 18.0, theme::TEXT_MUTED), RestSummaryText));
             panel.spawn(ui::divider());
-            panel.spawn(ui::text("下蹲深度", 14.0, theme::ACCENT));
+            panel.spawn(ui::text(spec.metrics[0].name, 14.0, theme::ACCENT));
             panel.spawn((
                 ui::paragraph("", 15.0, theme::TEXT_PRIMARY),
                 RestAdviceText(0),
             ));
-            panel.spawn(ui::text("膝盖方向", 14.0, theme::ACCENT));
+            panel.spawn(ui::text(spec.metrics[1].name, 14.0, theme::ACCENT));
             panel.spawn((
                 ui::paragraph("", 15.0, theme::TEXT_PRIMARY),
                 RestAdviceText(1),
             ));
-            panel.spawn(ui::text("下 / 上节奏", 14.0, theme::ACCENT));
+            panel.spawn(ui::text(spec.metrics[2].name, 14.0, theme::ACCENT));
             panel.spawn((
                 ui::paragraph("", 15.0, theme::TEXT_PRIMARY),
                 RestAdviceText(2),
@@ -432,13 +435,17 @@ fn sync_rest(
 }
 
 fn format_summary(summary: &SetSummary) -> String {
+    // Generic metric ratios (spec metric order) back to per-set counts;
+    // the sentence itself is the unchanged goblet wording.
+    let count =
+        |index: usize| (summary.metrics[index].value * f32::from(summary.reps)).round() as u32;
     format!(
         "有效次数 {} 次，目标 {} 次。下蹲深度较充分 {} 次，膝盖向内靠拢倾向 {} 次，下放偏快 {} 次。",
         summary.reps,
         summary.target_reps,
-        summary.depth.sufficient,
-        summary.valgus.tendency_reps,
-        summary.tempo.fast_descent_reps
+        count(0),
+        count(1),
+        count(2)
     )
 }
 
