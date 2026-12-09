@@ -10,6 +10,7 @@ members = [
     "crates/raiden-squat",
     "crates/raiden-cue",
     "crates/raiden-history",
+    "crates/raiden-plan",
     "crates/raiden-app",
 ]
 
@@ -55,6 +56,7 @@ raiden-exercise = { path = "crates/raiden-exercise" }
 raiden-squat = { path = "crates/raiden-squat" }
 raiden-cue = { path = "crates/raiden-cue" }
 raiden-history = { path = "crates/raiden-history" }
+raiden-plan = { path = "crates/raiden-plan" }
 chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
 sherpa-onnx = "2.0.3"
 ort = { version = "2.0.0-rc.15", default-features = false, features = [

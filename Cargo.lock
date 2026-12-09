@@ -5227,6 +5227,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "raiden-plan"
+version = "0.1.0"
+dependencies = [
+ "raiden-exercise",
+]
+
+[[package]]
 name = "raiden-pose"
 version = "0.1.0"
 dependencies = [
@@ -5251,6 +5258,7 @@ dependencies = [
  "raiden-domain",
  "raiden-exercise",
  "raiden-history",
+ "raiden-plan",
  "serde",
  "serde_json",
  "tempfile",
