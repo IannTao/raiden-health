@@ -32,8 +32,9 @@ fn setup(
         return;
     };
     let write = summary.write.unwrap_or(HistoryWrite::Failed);
-    let session_trend = record.trend();
-    let history_summary = history.0.summary();
+    let spec = raiden_exercise::ExerciseId::GobletSquat.spec();
+    let session_trend = record.trend(spec);
+    let history_summary = history.0.summary(spec);
 
     commands
         .spawn((
@@ -226,6 +227,10 @@ fn spawn_metric_row(
     trend: TrendReport,
 ) {
     let aggregate = record.aggregate();
+    // Titles and trend lines come from the exercise spec (goblet labels and
+    // phrases are unchanged); values are the generic metric ratios in spec
+    // order, with the goblet phase averages for the tempo card.
+    let spec = raiden_exercise::ExerciseId::GobletSquat.spec();
     parent
         .spawn(Node {
             width: percent(100),
@@ -237,32 +242,29 @@ fn spawn_metric_row(
         .with_children(|row| {
             spawn_metric_card(
                 row,
-                "下蹲深度",
-                &format!(
-                    "{:.0}% 的有效次数下蹲比较充分",
-                    aggregate.depth_sufficient * 100.0
-                ),
-                trend.depth_text(),
+                spec.metrics[0].name,
+                &format!("{:.0}% 的有效次数下蹲比较充分", aggregate.values[0] * 100.0),
+                &trend.text_for(spec, 0),
             );
             spawn_metric_card(
                 row,
-                "膝盖方向",
+                spec.metrics[1].name,
                 &format!(
                     "{:.0}% 的有效次数出现向内靠拢倾向",
-                    aggregate.knee_inward_tendency * 100.0
+                    aggregate.values[1] * 100.0
                 ),
-                trend.knee_text(),
+                &trend.text_for(spec, 1),
             );
             spawn_metric_card(
                 row,
-                "下 / 上节奏",
+                spec.metrics[2].name,
                 &format!(
                     "下放平均 {:.1} 秒 · 起身平均 {:.1} 秒 · 偏快 {:.0}%",
-                    aggregate.average_descent_seconds,
-                    aggregate.average_ascent_seconds,
-                    aggregate.fast_descent * 100.0
+                    aggregate.average_phase_seconds[0],
+                    aggregate.average_phase_seconds[1],
+                    aggregate.values[2] * 100.0
                 ),
-                trend.tempo_text(),
+                &trend.text_for(spec, 2),
             );
         });
 }
@@ -271,7 +273,7 @@ fn spawn_metric_card(
     parent: &mut ChildSpawnerCommands<'_>,
     title: &'static str,
     value: &str,
-    trend: &'static str,
+    trend: &str,
 ) {
     parent
         .spawn((

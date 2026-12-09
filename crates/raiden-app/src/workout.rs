@@ -14,11 +14,10 @@ use raiden_cue::{
     CueDecision, CueDisplay, CueObservation, IssueFlags, LiveCue, LiveCueArbitrator, LiveIssue,
 };
 use raiden_domain::{DEFAULT_SETS, RestTimer};
+use raiden_exercise::{AttemptRecord, ExerciseAnalyzer, ExerciseEvent, ExerciseId, SetSummary};
 use raiden_history::TrainingRecord;
 use raiden_pose::Pose;
-use raiden_squat::{
-    AttemptRecord, SetSummary, SquatAnalyzer, SquatConfig, SquatEvent, missing_required,
-};
+use raiden_squat::SquatConfig;
 use raiden_voice::CuePriority;
 
 use crate::history::{SummaryState, TrainingHistoryResource, now_unix_seconds, save_record};
@@ -170,9 +169,9 @@ impl LiveCueRuntime {
 }
 
 /// Shared live-workout state for the workout and rest screens.
-#[derive(Resource, Debug)]
+#[derive(Resource)]
 pub struct WorkoutState {
-    analyzer: Option<SquatAnalyzer>,
+    analyzer: Option<Box<dyn ExerciseAnalyzer>>,
     target_reps: u8,
     rest_seconds: u16,
     last_timestamp: Option<Duration>,
@@ -189,6 +188,20 @@ pub struct WorkoutState {
     live: LiveCueRuntime,
     pending_cue: Option<PendingLiveCue>,
     transition: Option<WorkoutTransition>,
+}
+
+// Manual Debug: the trait-object analyzer has no Debug impl, and the full
+// state (summaries, cues) is noise in logs anyway.
+impl std::fmt::Debug for WorkoutState {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("WorkoutState")
+            .field("has_analyzer", &self.analyzer.is_some())
+            .field("stage", &self.stage)
+            .field("reps", &self.reps)
+            .field("completed_sets", &self.completed_sets)
+            .finish_non_exhaustive()
+    }
 }
 
 impl Default for WorkoutState {
@@ -257,9 +270,10 @@ impl WorkoutState {
         if self.stage != Stage::Active {
             return;
         }
-        self.analyzer = Some(SquatAnalyzer::new(
+        self.analyzer = raiden_squat::create_analyzer(
+            ExerciseId::GobletSquat,
             SquatConfig::default().with_target_reps(self.target_reps),
-        ));
+        );
         self.reset_set_view();
         info!(
             "开始第 {} / {} 组：目标 {} 次",
@@ -381,7 +395,7 @@ impl WorkoutState {
         timestamp: Duration,
         pose: Option<&Pose>,
         muted: bool,
-    ) -> Vec<SquatEvent> {
+    ) -> Vec<ExerciseEvent> {
         if self.stage != Stage::Active || self.paused {
             return Vec::new();
         }
@@ -393,10 +407,8 @@ impl WorkoutState {
         let Some(analyzer) = self.analyzer.as_mut() else {
             return Vec::new();
         };
-        let threshold = analyzer.config().visibility_threshold;
-        let missing = pose
-            .map(|pose| !missing_required(pose, threshold).is_empty())
-            .unwrap_or(true);
+        let threshold = analyzer.visibility_threshold();
+        let missing = pose.is_none_or(|pose| !pose.visible_required(threshold));
         if missing {
             self.live.mark_missing(timestamp);
         } else {
@@ -404,30 +416,30 @@ impl WorkoutState {
         }
         let body_lost = self.live.full_body_lost(timestamp);
 
-        let events = analyzer.update(timestamp, pose);
-        self.reps = analyzer.snapshot().reps;
-        self.depth = analyzer.snapshot().depth;
+        let events = analyzer.push_frame(timestamp, pose);
+        self.reps = analyzer.counted_reps();
+        self.depth = analyzer.amplitude();
         let attempts = analyzer.attempts();
         let set_ends_now = events
             .iter()
-            .any(|event| matches!(event, SquatEvent::SetEnded(_)));
+            .any(|event| matches!(event, ExerciseEvent::SetEnded(_)));
 
         for event in &events {
             match event {
-                SquatEvent::Attempt(attempt) => {
+                ExerciseEvent::Attempt(attempt) => {
                     if !set_ends_now {
                         self.observe_attempt(timestamp, attempt, muted);
                     }
                 }
-                SquatEvent::Rep(_) => {}
-                SquatEvent::Paused { guidance, .. } => {
+                ExerciseEvent::Rep(_) => {}
+                ExerciseEvent::Paused { guidance } => {
                     self.guidance = Some(guidance.clone());
                 }
-                SquatEvent::Resumed => {
+                ExerciseEvent::Resumed => {
                     self.guidance = None;
                     self.live.interrupt();
                 }
-                SquatEvent::SetEnded(summary) => self.apply_set_end(summary.clone()),
+                ExerciseEvent::SetEnded(summary) => self.apply_set_end(summary.clone()),
             }
         }
 
@@ -444,14 +456,19 @@ impl WorkoutState {
     }
 
     fn observe_attempt(&mut self, timestamp: Duration, attempt: &AttemptRecord, muted: bool) {
+        // Generic attempt flags are in spec metric order (amplitude,
+        // alignment, tempo). For the goblet squat that is depth-insufficient,
+        // knee-inward and fast-descent, mapped onto the unchanged cue
+        // priorities; the arbitrator still picks the highest-priority issue.
+        // Semanticising `LiveIssue` itself is issue #28, not this prefactor.
         let mut issues = IssueFlags::empty();
-        if attempt.fast_descent {
+        if attempt.issues[2] {
             issues.insert(LiveIssue::DescentTooFast);
         }
-        if attempt.knee_inward {
+        if attempt.issues[1] {
             issues.insert(LiveIssue::KneeInward);
         }
-        if attempt.depth_insufficient {
+        if attempt.issues[0] {
             issues.insert(LiveIssue::ShallowDepth);
         }
         if issues.is_empty() {
@@ -468,7 +485,7 @@ impl WorkoutState {
         if self.stage != Stage::Active || self.paused {
             return None;
         }
-        let summary = self.analyzer.as_mut()?.end_set();
+        let summary = self.analyzer.as_mut()?.finish_set();
         self.apply_set_end(summary.clone());
         Some(summary)
     }
@@ -787,8 +804,8 @@ fn shortcut_interrupt(keys: &ButtonInput<KeyCode>) -> Option<Interrupt> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use raiden_exercise::SetEndReason;
     use raiden_pose::{Keypoint, KeypointKind};
-    use raiden_squat::SetEndReason;
 
     fn standing() -> Pose {
         let mut keypoints = [Keypoint::missing(); 17];
@@ -949,12 +966,8 @@ mod tests {
             &AttemptRecord {
                 index: 1,
                 counted: true,
-                depth: 0.35,
-                depth_insufficient: true,
-                fast_descent: true,
-                knee_inward: true,
-                knee_ankle_ratio: 0.5,
-                descent: Duration::from_millis(700),
+                // Spec order: depth insufficient, knee inward, fast descent.
+                issues: [true, true, true],
                 completed_at: timestamp,
             },
             false,
@@ -1036,6 +1049,49 @@ mod tests {
         assert_eq!(record.sets_label(), "3/3 组");
         assert_eq!(record.sets().len(), 3);
         assert_eq!(record.total_reps(), 0);
-        assert_eq!(record.trend().depth, raiden_history::Trend::Stable);
+        assert_eq!(
+            record.trend(ExerciseId::GobletSquat.spec()).trends[0],
+            raiden_history::Trend::Stable
+        );
+    }
+
+    #[test]
+    fn metadata_only_registry_entries_do_not_break_the_goblet_flow() {
+        // Acceptance #22-5 at the app seam: the registry already carries
+        // metadata-only exercises, and an extended registry changes nothing
+        // about creating or running the goblet analyzer.
+        for id in [
+            ExerciseId::ReverseLunge,
+            ExerciseId::StandingPress,
+            ExerciseId::BicepsCurl,
+            ExerciseId::LateralRaise,
+        ] {
+            assert!(!id.spec().has_analyzer);
+            assert!(
+                raiden_squat::create_analyzer(id, SquatConfig::default()).is_none(),
+                "{} must stay metadata-only in #22",
+                id.as_str()
+            );
+        }
+        let mut extended: Vec<raiden_exercise::ExerciseSpec> =
+            raiden_exercise::all_specs().to_vec();
+        extended.push(extended[0]);
+        assert_eq!(
+            raiden_exercise::find_spec(&extended, ExerciseId::GobletSquat)
+                .expect("goblet survives an extended registry")
+                .name_zh,
+            "哑铃高脚杯深蹲"
+        );
+
+        let mut state = WorkoutState::default();
+        state.begin_session(10, 60);
+        state.start_set();
+        let pose = standing();
+        state.advance(Duration::ZERO, Some(&pose), false);
+        assert_eq!(state.reps(), 0);
+        let summary = state.end_set().expect("goblet set through the trait");
+        assert_eq!(summary.exercise_id, ExerciseId::GobletSquat);
+        assert_eq!(summary.metrics.len(), 3);
+        assert_eq!(summary.advice.len(), 3);
     }
 }

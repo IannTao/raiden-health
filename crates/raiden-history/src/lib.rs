@@ -6,21 +6,23 @@
 //! ring contract, eviction rule and trend aggregation all live here so they can
 //! be tested without a window or a temporary directory.
 //!
-//! Three metrics are tracked across sets and sessions:
-//!
-//! 1. **下蹲深度** — fraction of counted reps whose depth was sufficient
-//!    (`SetSummary::depth::sufficient_ratio`). Higher is better.
-//! 2. **膝盖内扣** — fraction of counted reps with a knee-inward tendency.
-//!    Lower is better.
-//! 3. **下 / 上节奏** — fraction of counted reps whose descent was faster than
-//!    1.2 s, plus the average descent/ascent seconds. Lower is better for the
-//!    fast fraction.
+//! Issue #22 up-move: this crate no longer depends on `raiden-squat`. It
+//! consumes the generic `raiden_exercise::SetSummary` (exactly three metric
+//! values in [`ExerciseSpec::metrics`](raiden_exercise::ExerciseSpec::metrics)
+//! order) and reads each metric's helpful direction from the exercise spec,
+//! so trends are data-driven instead of hard-coded squat fields. The goblet
+//! squat keeps its exact pre-refactor values and wording: depth-sufficient
+//! ratio (higher is better), knee-inward tendency ratio and fast-descent
+//! ratio (both lower is better), plus mean lowering/raising seconds.
 //!
 //! Trends compare the mean of the older half of a series with the mean of the
 //! newer half. A difference smaller than [`TREND_EPSILON`] is reported as
 //! stable so ordinary frame-to-frame noise never turns into a "trend".
+//!
+//! Scope note: the 30-record ring and the v1 `history.json` field names are
+//! unchanged in #22; cancelling the cap and the v2 schema are issue #23.
 
-use raiden_squat::SetSummary;
+use raiden_exercise::{ExerciseSpec, SetSummary};
 
 /// Maximum number of records kept on disk and in memory.
 pub const HISTORY_CAPACITY: usize = 30;
@@ -28,41 +30,30 @@ pub const HISTORY_CAPACITY: usize = 30;
 /// Ratio change smaller than this is reported as stable.
 pub const TREND_EPSILON: f32 = 0.05;
 
-/// Metrics captured for one finished set.
+/// Metrics captured for one finished set, in generic exercise form.
 #[derive(Debug, Clone, Copy, PartialEq, Default)]
 pub struct SetMetrics {
     /// Counted effective reps.
     pub reps: u8,
-    /// `sufficient / reps` in `0.0..=1.0`. Higher is better.
-    pub depth_sufficient: f32,
-    /// `tendency_reps / reps` in `0.0..=1.0`. Lower is better.
-    pub knee_inward_tendency: f32,
-    /// `fast_descent_reps / reps` in `0.0..=1.0`. Lower is better.
-    pub fast_descent: f32,
-    /// Mean lowering time, in seconds.
-    pub average_descent_seconds: f32,
-    /// Mean standing-up time, in seconds.
-    pub average_ascent_seconds: f32,
+    /// Exactly three headline metric values in
+    /// [`ExerciseSpec::metrics`](raiden_exercise::ExerciseSpec::metrics)
+    /// order. For the goblet squat these are the depth-sufficient ratio,
+    /// knee-inward tendency ratio and fast-descent ratio, each in
+    /// `0.0..=1.0`; helpful direction comes from the spec, not from here.
+    pub values: [f32; 3],
+    /// Mean phase durations in seconds: `[lowering, raising]` for the
+    /// goblet squat (see `raiden_exercise::SetSummary`).
+    pub average_phase_seconds: [f32; 2],
 }
 
 impl SetMetrics {
-    /// Derives the stored metrics from an analyzer summary without changing
-    /// any decision.
+    /// Derives the stored metrics from a generic analyzer summary without
+    /// changing any decision.
     pub fn from_summary(summary: &SetSummary) -> Self {
-        let ratio = |part: u8| {
-            if summary.reps == 0 {
-                0.0
-            } else {
-                f32::from(part) / f32::from(summary.reps)
-            }
-        };
         Self {
             reps: summary.reps,
-            depth_sufficient: summary.depth.sufficient_ratio,
-            knee_inward_tendency: ratio(summary.valgus.tendency_reps),
-            fast_descent: ratio(summary.tempo.fast_descent_reps),
-            average_descent_seconds: summary.tempo.average_descent.as_secs_f32(),
-            average_ascent_seconds: summary.tempo.average_ascent.as_secs_f32(),
+            values: summary.metrics.map(|metric| metric.value),
+            average_phase_seconds: summary.average_phase_seconds,
         }
         .sanitized()
     }
@@ -71,33 +62,32 @@ impl SetMetrics {
     pub fn sanitized(self) -> Self {
         Self {
             reps: self.reps.min(99),
-            depth_sufficient: clamp_ratio(self.depth_sufficient),
-            knee_inward_tendency: clamp_ratio(self.knee_inward_tendency),
-            fast_descent: clamp_ratio(self.fast_descent),
-            average_descent_seconds: clamp_seconds(self.average_descent_seconds),
-            average_ascent_seconds: clamp_seconds(self.average_ascent_seconds),
+            values: self.values.map(clamp_ratio),
+            average_phase_seconds: self.average_phase_seconds.map(clamp_seconds),
         }
     }
 
     fn blend(self, other: Self) -> Self {
+        let mut values = [0.0f32; 3];
+        for index in 0..3 {
+            values[index] = self.values[index] + other.values[index];
+        }
+        let mut phases = [0.0f32; 2];
+        for index in 0..2 {
+            phases[index] = self.average_phase_seconds[index] + other.average_phase_seconds[index];
+        }
         Self {
             reps: self.reps.saturating_add(other.reps),
-            depth_sufficient: self.depth_sufficient + other.depth_sufficient,
-            knee_inward_tendency: self.knee_inward_tendency + other.knee_inward_tendency,
-            fast_descent: self.fast_descent + other.fast_descent,
-            average_descent_seconds: self.average_descent_seconds + other.average_descent_seconds,
-            average_ascent_seconds: self.average_ascent_seconds + other.average_ascent_seconds,
+            values,
+            average_phase_seconds: phases,
         }
     }
 
     fn divided_by(self, count: f32) -> Self {
         Self {
             reps: self.reps,
-            depth_sufficient: self.depth_sufficient / count,
-            knee_inward_tendency: self.knee_inward_tendency / count,
-            fast_descent: self.fast_descent / count,
-            average_descent_seconds: self.average_descent_seconds / count,
-            average_ascent_seconds: self.average_ascent_seconds / count,
+            values: self.values.map(|value| value / count),
+            average_phase_seconds: self.average_phase_seconds.map(|value| value / count),
         }
         .sanitized()
     }
@@ -193,10 +183,11 @@ impl TrainingRecord {
         sum.divided_by(self.sets.len().max(1) as f32)
     }
 
-    /// Trend across this session's sets.
-    pub fn trend(&self) -> TrendReport {
+    /// Trend across this session's sets, with helpful directions read from
+    /// `spec` (the goblet squat spec in the current single-exercise flow).
+    pub fn trend(&self, spec: &ExerciseSpec) -> TrendReport {
         let series: Vec<SetMetrics> = self.sets.clone();
-        TrendReport::from_sets(&series)
+        TrendReport::from_sets(&series, spec)
     }
 
     /// Total counted effective reps across the session.
@@ -279,8 +270,9 @@ impl TrainingHistory {
         self.records.is_empty()
     }
 
-    /// Aggregate averages and trends over the whole window.
-    pub fn summary(&self) -> HistorySummary {
+    /// Aggregate averages and trends over the whole window, with helpful
+    /// directions read from `spec`.
+    pub fn summary(&self, spec: &ExerciseSpec) -> HistorySummary {
         let aggregates: Vec<SetMetrics> =
             self.records.iter().map(TrainingRecord::aggregate).collect();
         let mut totals = SetMetrics::default();
@@ -297,7 +289,7 @@ impl TrainingHistory {
                 .map(|record| u32::from(record.completed_sets()))
                 .sum(),
             averages,
-            trends: TrendReport::from_aggregates(&aggregates),
+            trends: TrendReport::from_aggregates(&aggregates, spec),
         }
     }
 }
@@ -341,60 +333,60 @@ impl Trend {
     }
 }
 
-/// Directions of the three tracked metrics.
+/// Directions of the three tracked metrics, in
+/// [`ExerciseSpec::metrics`](raiden_exercise::ExerciseSpec::metrics) order.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct TrendReport {
-    pub depth: Trend,
-    pub knee: Trend,
-    pub tempo: Trend,
+    pub trends: [Trend; 3],
 }
 
 impl TrendReport {
-    /// Direction per set inside one session.
-    pub fn from_sets(sets: &[SetMetrics]) -> Self {
-        let depth: Vec<f32> = sets.iter().map(|set| set.depth_sufficient).collect();
-        let knee: Vec<f32> = sets.iter().map(|set| set.knee_inward_tendency).collect();
-        let tempo: Vec<f32> = sets.iter().map(|set| set.fast_descent).collect();
-        Self {
-            depth: direction(&depth, true),
-            knee: direction(&knee, false),
-            tempo: direction(&tempo, false),
+    /// Direction per metric, with the helpful direction of each metric read
+    /// from `spec` — flipping a direction in the spec flips the verdict,
+    /// which is what makes the trend generic instead of squat-shaped.
+    pub fn from_sets(sets: &[SetMetrics], spec: &ExerciseSpec) -> Self {
+        let mut trends = [Trend::Insufficient; 3];
+        for (index, metric) in spec.metrics.iter().enumerate() {
+            let series: Vec<f32> = sets.iter().map(|set| set.values[index]).collect();
+            trends[index] = direction(&series, metric.direction.higher_is_better());
         }
+        Self { trends }
     }
 
     /// Direction per session across the rolling history window.
-    pub fn from_aggregates(aggregates: &[SetMetrics]) -> Self {
-        Self::from_sets(aggregates)
+    pub fn from_aggregates(aggregates: &[SetMetrics], spec: &ExerciseSpec) -> Self {
+        Self::from_sets(aggregates, spec)
     }
 
-    /// One short Chinese line for the depth metric.
-    pub const fn depth_text(self) -> &'static str {
-        match self.depth {
-            Trend::Insufficient => "下蹲深度：组数还少，暂时看不出变化 –",
-            Trend::Improving => "下蹲深度：逐步更充分 ↑",
-            Trend::Stable => "下蹲深度：整体比较稳定 →",
-            Trend::Slipping => "下蹲深度：略有回落，下次可以多留意 ↓",
-        }
+    /// One short Chinese line for metric `index` of `spec`:
+    /// `"{metric name}：{spec trend phrase}"`. For the goblet squat this
+    /// reproduces the exact pre-refactor lines.
+    pub fn text_for(self, spec: &ExerciseSpec, index: usize) -> String {
+        let metric = &spec.metrics[index];
+        let suffix = match self.trends[index] {
+            Trend::Insufficient => metric.trend.insufficient,
+            Trend::Improving => metric.trend.improving,
+            Trend::Stable => metric.trend.stable,
+            Trend::Slipping => metric.trend.slipping,
+        };
+        format!("{}：{}", metric.name, suffix)
     }
 
-    /// One short Chinese line for the knee-direction metric.
-    pub const fn knee_text(self) -> &'static str {
-        match self.knee {
-            Trend::Insufficient => "膝盖方向：数据还少，暂时看不出变化 –",
-            Trend::Improving => "膝盖方向：向内靠拢的倾向在减少 ↑",
-            Trend::Stable => "膝盖方向：整体比较稳定 →",
-            Trend::Slipping => "膝盖方向：向内靠拢的倾向略有增加，可以多留意 ↓",
-        }
+    /// Goblet-squat depth line. Kept so existing goblet screens/tests keep
+    /// their exact wording; generic callers should use
+    /// [`Self::text_for`] with the exercise spec.
+    pub fn depth_text(self) -> String {
+        self.text_for(&raiden_exercise::GOBLET_SQUAT_SPEC, 0)
     }
 
-    /// One short Chinese line for the tempo metric.
-    pub const fn tempo_text(self) -> &'static str {
-        match self.tempo {
-            Trend::Insufficient => "下 / 上节奏：数据还少，暂时看不出变化 –",
-            Trend::Improving => "下 / 上节奏：下放偏快的情况在减少 ↑",
-            Trend::Stable => "下 / 上节奏：整体比较稳定 →",
-            Trend::Slipping => "下 / 上节奏：下放偏快的情况略有增加，可以试着放慢 ↓",
-        }
+    /// Goblet-squat knee-direction line (see [`Self::depth_text`]).
+    pub fn knee_text(self) -> String {
+        self.text_for(&raiden_exercise::GOBLET_SQUAT_SPEC, 1)
+    }
+
+    /// Goblet-squat tempo line (see [`Self::depth_text`]).
+    pub fn tempo_text(self) -> String {
+        self.text_for(&raiden_exercise::GOBLET_SQUAT_SPEC, 2)
     }
 }
 
@@ -419,9 +411,9 @@ pub fn history_entry_line(summary: &HistorySummary) -> String {
     format!(
         "最近 {} 次 · 下蹲比较充分 {:.0}% · 膝盖向内靠拢倾向 {:.0}% · 下放偏快 {:.0}%",
         summary.sessions,
-        summary.averages.depth_sufficient * 100.0,
-        summary.averages.knee_inward_tendency * 100.0,
-        summary.averages.fast_descent * 100.0
+        summary.averages.values[0] * 100.0,
+        summary.averages.values[1] * 100.0,
+        summary.averages.values[2] * 100.0
     )
 }
 
@@ -472,16 +464,17 @@ fn clamp_seconds(value: f32) -> f32 {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use raiden_squat::{DepthSummary, SetEndReason, SetSummary, TempoSummary, ValgusSummary};
+    use raiden_exercise::{ExerciseId, MetricValue, SetEndReason};
+
+    fn spec() -> &'static ExerciseSpec {
+        ExerciseId::GobletSquat.spec()
+    }
 
     fn metrics(depth: f32, knee: f32, fast: f32, descent: f32, ascent: f32) -> SetMetrics {
         SetMetrics {
             reps: 10,
-            depth_sufficient: depth,
-            knee_inward_tendency: knee,
-            fast_descent: fast,
-            average_descent_seconds: descent,
-            average_ascent_seconds: ascent,
+            values: [depth, knee, fast],
+            average_phase_seconds: [descent, ascent],
         }
     }
 
@@ -502,27 +495,21 @@ mod tests {
 
     fn summary(depth: f32, tendency: u8, fast: u8) -> SetSummary {
         SetSummary {
+            exercise_id: ExerciseId::GobletSquat,
             reps: 10,
             target_reps: 10,
             reason: SetEndReason::TargetReached,
-            depth: DepthSummary {
-                reps: 10,
-                sufficient: (depth * 10.0) as u8,
-                partial: 0,
-                shallow: 0,
-                sufficient_ratio: depth,
-            },
-            valgus: ValgusSummary {
-                reps: 10,
-                tendency_reps: tendency,
-                baseline_ratio: 0.85,
-            },
-            tempo: TempoSummary {
-                reps: 10,
-                fast_descent_reps: fast,
-                average_descent: std::time::Duration::from_millis(1_800),
-                average_ascent: std::time::Duration::from_millis(1_100),
-            },
+            attempts: 10,
+            metrics: [
+                MetricValue { value: depth },
+                MetricValue {
+                    value: f32::from(tendency) / 10.0,
+                },
+                MetricValue {
+                    value: f32::from(fast) / 10.0,
+                },
+            ],
+            average_phase_seconds: [1.8, 1.1],
             advice: [String::new(), String::new(), String::new()],
         }
     }
@@ -531,18 +518,18 @@ mod tests {
     fn set_metrics_are_derived_from_a_summary() {
         let metrics = SetMetrics::from_summary(&summary(0.8, 2, 3));
         assert_eq!(metrics.reps, 10);
-        assert!((metrics.depth_sufficient - 0.8).abs() < 1e-6);
-        assert!((metrics.knee_inward_tendency - 0.2).abs() < 1e-6);
-        assert!((metrics.fast_descent - 0.3).abs() < 1e-6);
-        assert!((metrics.average_descent_seconds - 1.8).abs() < 1e-6);
-        assert!((metrics.average_ascent_seconds - 1.1).abs() < 1e-6);
+        assert!((metrics.values[0] - 0.8).abs() < 1e-6);
+        assert!((metrics.values[1] - 0.2).abs() < 1e-6);
+        assert!((metrics.values[2] - 0.3).abs() < 1e-6);
+        assert!((metrics.average_phase_seconds[0] - 1.8).abs() < 1e-6);
+        assert!((metrics.average_phase_seconds[1] - 1.1).abs() < 1e-6);
     }
 
     #[test]
     fn zero_set_records_are_never_stored() {
         assert!(TrainingRecord::new(1, 0, 3, 10, Vec::new()).is_none());
         let history = TrainingHistory::new();
-        assert_eq!(history.summary().sessions, 0);
+        assert_eq!(history.summary(spec()).sessions, 0);
         assert_eq!(history.len(), 0);
     }
 
@@ -609,20 +596,18 @@ mod tests {
         )
         .unwrap();
         assert_eq!(
-            record.trend(),
+            record.trend(spec()),
             TrendReport {
-                depth: Trend::Improving,
-                knee: Trend::Improving,
-                tempo: Trend::Improving,
+                trends: [Trend::Improving, Trend::Improving, Trend::Improving],
             }
         );
-        assert_eq!(record.trend().depth_text(), "下蹲深度：逐步更充分 ↑");
+        assert_eq!(record.trend(spec()).depth_text(), "下蹲深度：逐步更充分 ↑");
         assert_eq!(
-            record.trend().knee_text(),
+            record.trend(spec()).knee_text(),
             "膝盖方向：向内靠拢的倾向在减少 ↑"
         );
         assert_eq!(
-            record.trend().tempo_text(),
+            record.trend(spec()).tempo_text(),
             "下 / 上节奏：下放偏快的情况在减少 ↑"
         );
     }
@@ -641,11 +626,9 @@ mod tests {
         )
         .unwrap();
         assert_eq!(
-            record.trend(),
+            record.trend(spec()),
             TrendReport {
-                depth: Trend::Stable,
-                knee: Trend::Stable,
-                tempo: Trend::Stable,
+                trends: [Trend::Stable, Trend::Stable, Trend::Stable],
             }
         );
     }
@@ -654,11 +637,13 @@ mod tests {
     fn a_single_set_has_no_trend() {
         let record = TrainingRecord::from_summaries(1, 3, 10, &[summary(0.8, 0, 0)]).unwrap();
         assert_eq!(
-            record.trend(),
+            record.trend(spec()),
             TrendReport {
-                depth: Trend::Insufficient,
-                knee: Trend::Insufficient,
-                tempo: Trend::Insufficient,
+                trends: [
+                    Trend::Insufficient,
+                    Trend::Insufficient,
+                    Trend::Insufficient
+                ],
             }
         );
     }
@@ -684,16 +669,14 @@ mod tests {
                 .unwrap(),
             );
         }
-        let summary = history.summary();
+        let summary = history.summary(spec());
         assert_eq!(summary.sessions, 3);
         assert_eq!(summary.completed_sets, 9);
-        assert!((summary.averages.depth_sufficient - 0.633_333_3).abs() < 1e-5);
+        assert!((summary.averages.values[0] - 0.633_333_3).abs() < 1e-5);
         assert_eq!(
             summary.trends,
             TrendReport {
-                depth: Trend::Improving,
-                knee: Trend::Improving,
-                tempo: Trend::Improving,
+                trends: [Trend::Improving, Trend::Improving, Trend::Improving],
             }
         );
     }
@@ -719,37 +702,29 @@ mod tests {
     fn corrupted_metric_values_are_clamped() {
         let metrics = SetMetrics {
             reps: 200,
-            depth_sufficient: f32::NAN,
-            knee_inward_tendency: 2.0,
-            fast_descent: -1.0,
-            average_descent_seconds: f32::INFINITY,
-            average_ascent_seconds: -5.0,
+            values: [f32::NAN, 2.0, -1.0],
+            average_phase_seconds: [f32::INFINITY, -5.0],
         }
         .sanitized();
         assert_eq!(metrics.reps, 99);
-        assert_eq!(metrics.depth_sufficient, 0.0);
-        assert_eq!(metrics.knee_inward_tendency, 1.0);
-        assert_eq!(metrics.fast_descent, 0.0);
-        assert_eq!(metrics.average_descent_seconds, 0.0);
-        assert_eq!(metrics.average_ascent_seconds, 0.0);
+        assert_eq!(metrics.values, [0.0, 1.0, 0.0]);
+        assert_eq!(metrics.average_phase_seconds, [0.0, 0.0]);
     }
 
     #[test]
     fn every_public_sentence_avoids_absolute_and_medical_wording() {
         let banned = ["标准", "错误", "不达标", "诊断", "治疗", "处方"];
         let report = TrendReport {
-            depth: Trend::Slipping,
-            knee: Trend::Slipping,
-            tempo: Trend::Slipping,
+            trends: [Trend::Slipping, Trend::Slipping, Trend::Slipping],
         };
         let texts = [
-            report.depth_text().to_string(),
-            report.knee_text().to_string(),
-            report.tempo_text().to_string(),
+            report.depth_text(),
+            report.knee_text(),
+            report.tempo_text(),
             session_advice(1, 3),
             session_advice(3, 3),
-            history_entry_line(&TrainingHistory::new().summary()),
-            history_entry_line(&TrainingHistory::from_records([record(1)]).summary()),
+            history_entry_line(&TrainingHistory::new().summary(spec())),
+            history_entry_line(&TrainingHistory::from_records([record(1)]).summary(spec())),
         ];
         for text in texts {
             for word in banned {
@@ -778,7 +753,33 @@ mod tests {
         let first = TrainingHistory::from_records(records.clone());
         let second = TrainingHistory::from_records(first.records().cloned());
         assert_eq!(first, second);
-        assert_eq!(first.summary(), second.summary());
-        assert_eq!(first.summary().trends.depth, Trend::Improving);
+        assert_eq!(first.summary(spec()), second.summary(spec()));
+        assert_eq!(first.summary(spec()).trends.trends[0], Trend::Improving);
+    }
+
+    #[test]
+    fn trend_direction_comes_from_the_spec_not_from_field_names() {
+        // Same rising series: helpful under the goblet direction (higher is
+        // better), harmful if a spec ever declared the metric lower-better.
+        // This is the generic-consumption proof for #22.
+        let sets = [
+            metrics(0.4, 0.5, 0.5, 1.0, 1.0),
+            metrics(0.9, 0.0, 0.0, 2.0, 1.2),
+        ];
+        let goblet = TrendReport::from_sets(&sets, spec());
+        assert_eq!(goblet.trends[0], Trend::Improving);
+
+        let mut flipped = *spec();
+        flipped.metrics[0].direction = raiden_exercise::MetricDirection::LowerIsBetter;
+        flipped.metrics[0].name = "下蹲深度（方向翻转示例）";
+        let flipped_report = TrendReport::from_sets(&sets, &flipped);
+        assert_eq!(flipped_report.trends[0], Trend::Slipping);
+        assert!(
+            flipped_report
+                .text_for(&flipped, 0)
+                .starts_with("下蹲深度（方向翻转示例）：")
+        );
+        // The built-in goblet spec is untouched by the flipped copy.
+        assert_eq!(spec().metrics[0].name, "下蹲深度");
     }
 }

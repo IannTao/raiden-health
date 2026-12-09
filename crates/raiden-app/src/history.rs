@@ -75,9 +75,9 @@ pub fn format_record_line(record: &TrainingRecord) -> String {
         format_local_timestamp(record.finished_at_unix_seconds()),
         record.sets_label(),
         record.total_reps(),
-        aggregate.depth_sufficient * 100.0,
-        aggregate.knee_inward_tendency * 100.0,
-        aggregate.average_descent_seconds
+        aggregate.values[0] * 100.0,
+        aggregate.values[1] * 100.0,
+        aggregate.average_phase_seconds[0]
     )
 }
 
@@ -133,11 +133,8 @@ mod tests {
     fn record(timestamp: i64, completed_sets: u8) -> TrainingRecord {
         let metrics = SetMetrics {
             reps: 10,
-            depth_sufficient: 0.8,
-            knee_inward_tendency: 0.1,
-            fast_descent: 0.0,
-            average_descent_seconds: 1.9,
-            average_ascent_seconds: 1.1,
+            values: [0.8, 0.1, 0.0],
+            average_phase_seconds: [1.9, 1.1],
         };
         TrainingRecord::new(
             timestamp,

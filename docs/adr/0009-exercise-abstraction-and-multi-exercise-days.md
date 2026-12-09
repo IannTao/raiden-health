@@ -142,6 +142,16 @@ V1.0 只支持**正面 / 前斜 30°–45°**。`raiden-pose` 的偏航启发式
 
 每个动作至少需要一段真实来源的关键点清单（自录并同意，或公共领域素材）；原始视频留在被忽略的 `local-assets/`，仓库只提交关键点 JSON 与来源、SHA-256。合成序列只作边界补充，不能单独作为验收依据。
 
+## #22 实施备注（prefactor 落地，2026-12-09）
+
+issue #22 在不改阈值、不改文案、不动存储 schema 的前提下完成抽象迁移；与上方草图的偏差仅以下三点，均已在代码文档注明：
+
+- **没有 `PoseFrame` 包装类型**：代码库不存在该类型，trait 沿用深蹲分析器既有的确定性输入形态 `push_frame(timestamp: Duration, pose: Option<&Pose>)`，输出 `Vec<ExerciseEvent>`；`finish_set / interrupt / reset_set` 语义与草图一致（`interrupt` 丢弃半程不补算，`reset_set` 清空当前组）。另加 HUD 所需的 `counted_reps / attempts / amplitude / visibility_threshold` 只读方法，避免界面再依赖具体分析器字段。
+- **`SetSummary` 之外保留深蹲详细总结**：`raiden-squat::SquatSetSummary`（深度 / 内扣 / 节奏明细与逐次记录）保留为实现细节供回放工具与深蹲单测使用；通用形态 `raiden_exercise::SetSummary { exercise_id, reps, target_reps, reason, attempts, metrics: [MetricValue; 3], average_phase_seconds: [f32; 2], advice: [String; 3] }` 由 trait 实现统一产出。`average_phase_seconds` 是五个动作共有的下放/起身相位均值，目的是让既有节奏文案与历史字段在不引入深蹲依赖的前提下原样保留。
+- **趋势文案由指标元数据携带**：每个 `MetricSpec` 除名称、方向、单位外带四档趋势短语（不足 / 变好 / 稳定 / 回落），渲染格式为「名称：短语」。高脚杯深蹲三项短语与迁移前逐字一致；其余四个动作仅登记方向化占位短语，不含示范或讲解脚本。`LiveIssue` 语义化与语音全序扩展按边界留待 #28，本次映射仍为深蹲既有四档。
+
+注册表落地为编译期常量 `ALL_SPECS`（五条）+ `find_spec(specs, id)` 切片查找；只有 `goblet_squat` 的 `has_analyzer` 为真，`raiden_squat::create_analyzer` 对其余四项返回 `None` 而非 panic。`history.json` 仍为 v1、30 条滚动环不变（v2 与取消上限见 #23），v1 字段名按位置映射到通用指标值。
+
 ## Consequences
 
 - `raiden-history::SetMetrics` 与 `history.json` 的 v2 结构由本 ADR 决定：记录携带 `exercise_id`，指标值按动作解释。v1 记录迁移到 `goblet_squat` 分支。

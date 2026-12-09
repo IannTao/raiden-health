@@ -9,6 +9,11 @@
 [advisories]
 # Schema version 2 is the only one cargo-deny still accepts.
 version = 2
+
+# chrono unmaintained（RUSTSEC-2026-0543），当前无可安全升级版本；属 #22 之前就存在的 main 红，另开 issue 跟踪升级（#49 迁 jiff/time 后删除本条）。本条为协调者明确授权的单条 ignore（见 PR #48），不放宽其它公告。
+ignore = [
+    { id = "RUSTSEC-2026-0543", reason = "chrono unmaintained 且无安全升级版本；仅用于 raiden-app 本地时间格式化，迁移跟踪见 #49" },
+]
 # A yanked crate is worth a look, but it is not a vulnerability; warn only.
 yanked = "warn"
 

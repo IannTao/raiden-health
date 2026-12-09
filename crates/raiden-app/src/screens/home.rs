@@ -370,7 +370,7 @@ fn spawn_history_card(
     history: &TrainingHistory,
     expanded: bool,
 ) {
-    let summary = history.summary();
+    let summary = history.summary(raiden_exercise::ExerciseId::GobletSquat.spec());
     parent
         .spawn((
             Node {

@@ -6,6 +6,7 @@ members = [
     "crates/raiden-avatar",
     "crates/raiden-voice",
     "crates/raiden-pose",
+    "crates/raiden-exercise",
     "crates/raiden-squat",
     "crates/raiden-cue",
     "crates/raiden-history",
@@ -50,6 +51,7 @@ raiden-store = { path = "crates/raiden-store" }
 raiden-avatar = { path = "crates/raiden-avatar" }
 raiden-voice = { path = "crates/raiden-voice" }
 raiden-pose = { path = "crates/raiden-pose" }
+raiden-exercise = { path = "crates/raiden-exercise" }
 raiden-squat = { path = "crates/raiden-squat" }
 raiden-cue = { path = "crates/raiden-cue" }
 raiden-history = { path = "crates/raiden-history" }

@@ -15,7 +15,13 @@
 
 use std::time::Duration;
 
+use raiden_exercise::{ExerciseAnalyzer, ExerciseId};
 use raiden_pose::keypoint::{KeypointKind, Pose};
+
+/// Where a set ended. Defined with the generic exercise types and
+/// re-exported here so existing `raiden_squat::SetEndReason` paths keep
+/// working after the #22 up-move.
+pub use raiden_exercise::SetEndReason;
 
 /// Smallest allowed target rep count.
 pub const MIN_TARGET_REPS: u8 = 8;
@@ -158,15 +164,6 @@ pub struct RepRecord {
     pub completed_at: Duration,
 }
 
-/// Why a set ended.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum SetEndReason {
-    /// The configured target rep count was reached.
-    TargetReached,
-    /// The user pressed "结束本组".
-    Manual,
-}
-
 /// Depth summary for one set.
 #[derive(Debug, Clone, PartialEq)]
 pub struct DepthSummary {
@@ -207,9 +204,12 @@ pub struct TempoSummary {
     pub average_ascent: Duration,
 }
 
-/// Post-set summary shown on the workout screen.
+/// Detailed squat post-set summary. This is squat-internal detail kept for
+/// replay tooling and the analyzer unit tests; the generic form consumed by
+/// the app, history and trends is `raiden_exercise::SetSummary`, produced by
+/// the [`ExerciseAnalyzer`] implementation below (issue #22 up-move).
 #[derive(Debug, Clone, PartialEq)]
-pub struct SetSummary {
+pub struct SquatSetSummary {
     pub reps: u8,
     pub target_reps: u8,
     pub reason: SetEndReason,
@@ -268,7 +268,7 @@ pub enum SquatEvent {
     /// Required keypoints are visible again; counting resumes.
     Resumed,
     /// The set ended, either automatically or manually.
-    SetEnded(SetSummary),
+    SetEnded(SquatSetSummary),
 }
 
 /// Current state of the analyzer, for the UI.
@@ -315,7 +315,7 @@ pub struct SquatAnalyzer {
     reps: Vec<RepRecord>,
     attempts: u32,
     shallow_attempts: u32,
-    ended: Option<SetSummary>,
+    ended: Option<SquatSetSummary>,
 }
 
 impl Default for SquatAnalyzer {
@@ -374,7 +374,7 @@ impl SquatAnalyzer {
         self.ended.is_some()
     }
 
-    pub fn summary(&self) -> Option<&SetSummary> {
+    pub fn summary(&self) -> Option<&SquatSetSummary> {
         self.ended.as_ref()
     }
 
@@ -439,7 +439,7 @@ impl SquatAnalyzer {
 
     /// Ends the set now, with [`SetEndReason::Manual`], and returns its summary.
     /// Calling this twice returns the already-built summary unchanged.
-    pub fn end_set(&mut self) -> SetSummary {
+    pub fn end_set(&mut self) -> SquatSetSummary {
         if let Some(summary) = &self.ended {
             return summary.clone();
         }
@@ -693,7 +693,7 @@ impl SquatAnalyzer {
         Some(((hip_y - baseline.standing_hip_y) / baseline.hip_knee_span).clamp(-0.5, 2.5))
     }
 
-    fn build_summary(&self, reason: SetEndReason) -> SetSummary {
+    fn build_summary(&self, reason: SetEndReason) -> SquatSetSummary {
         let reps = self.reps.len() as u8;
         let baseline_ratio = self
             .baseline
@@ -755,7 +755,7 @@ impl SquatAnalyzer {
             tempo_advice(&tempo),
         ];
 
-        SetSummary {
+        SquatSetSummary {
             reps,
             target_reps: self.config.target_reps,
             reason,
@@ -858,5 +858,132 @@ fn tempo_advice(tempo: &TempoSummary) -> String {
             tempo.average_descent.as_secs_f32(),
             tempo.average_ascent.as_secs_f32()
         )
+    }
+}
+
+/// Creates the shared-interface analyzer for `id`, if one exists. Only the
+/// goblet squat has an analyzer in #22; metadata-only registry entries
+/// return `None` instead of panicking, so registering another exercise
+/// cannot break the existing single-exercise flow.
+pub fn create_analyzer(id: ExerciseId, config: SquatConfig) -> Option<Box<dyn ExerciseAnalyzer>> {
+    match id {
+        ExerciseId::GobletSquat => Some(Box::new(SquatAnalyzer::new(config))),
+        ExerciseId::ReverseLunge
+        | ExerciseId::StandingPress
+        | ExerciseId::BicepsCurl
+        | ExerciseId::LateralRaise => None,
+    }
+}
+
+fn ratio(part: u8, reps: u8) -> f32 {
+    if reps == 0 {
+        0.0
+    } else {
+        f32::from(part) / f32::from(reps)
+    }
+}
+
+/// Converts the detailed squat summary into the generic up-moved form.
+/// Metric order follows [`ExerciseSpec::metrics`](raiden_exercise::ExerciseSpec::metrics)
+/// for the goblet squat: depth sufficient ratio, knee-inward tendency
+/// ratio, fast-descent ratio. Advice and phase averages are carried over
+/// unchanged, so wording and numbers are identical to the detailed form.
+fn to_generic_summary(detailed: &SquatSetSummary, attempts: u32) -> raiden_exercise::SetSummary {
+    raiden_exercise::SetSummary {
+        exercise_id: ExerciseId::GobletSquat,
+        reps: detailed.reps,
+        target_reps: detailed.target_reps,
+        reason: detailed.reason,
+        attempts,
+        metrics: [
+            raiden_exercise::MetricValue {
+                value: detailed.depth.sufficient_ratio,
+            },
+            raiden_exercise::MetricValue {
+                value: ratio(detailed.valgus.tendency_reps, detailed.reps),
+            },
+            raiden_exercise::MetricValue {
+                value: ratio(detailed.tempo.fast_descent_reps, detailed.reps),
+            },
+        ],
+        average_phase_seconds: [
+            detailed.tempo.average_descent.as_secs_f32(),
+            detailed.tempo.average_ascent.as_secs_f32(),
+        ],
+        advice: detailed.advice.clone(),
+    }
+}
+
+impl ExerciseAnalyzer for SquatAnalyzer {
+    fn spec(&self) -> &'static raiden_exercise::ExerciseSpec {
+        &raiden_exercise::GOBLET_SQUAT_SPEC
+    }
+
+    fn push_frame(
+        &mut self,
+        timestamp: Duration,
+        pose: Option<&Pose>,
+    ) -> Vec<raiden_exercise::ExerciseEvent> {
+        self.update(timestamp, pose)
+            .into_iter()
+            .map(|event| match event {
+                SquatEvent::Rep(rep) => {
+                    raiden_exercise::ExerciseEvent::Rep(raiden_exercise::RepRecord {
+                        index: rep.index,
+                        completed_at: rep.completed_at,
+                    })
+                }
+                SquatEvent::Attempt(attempt) => {
+                    raiden_exercise::ExerciseEvent::Attempt(raiden_exercise::AttemptRecord {
+                        index: attempt.index,
+                        counted: attempt.counted,
+                        // Spec metric order: depth, knee direction, tempo.
+                        issues: [
+                            attempt.depth_insufficient,
+                            attempt.knee_inward,
+                            attempt.fast_descent,
+                        ],
+                        completed_at: attempt.completed_at,
+                    })
+                }
+                SquatEvent::Paused { guidance, .. } => {
+                    raiden_exercise::ExerciseEvent::Paused { guidance }
+                }
+                SquatEvent::Resumed => raiden_exercise::ExerciseEvent::Resumed,
+                SquatEvent::SetEnded(summary) => {
+                    let attempts = self.attempts;
+                    raiden_exercise::ExerciseEvent::SetEnded(to_generic_summary(&summary, attempts))
+                }
+            })
+            .collect()
+    }
+
+    fn finish_set(&mut self) -> raiden_exercise::SetSummary {
+        let detailed = self.end_set();
+        to_generic_summary(&detailed, self.attempts)
+    }
+
+    fn interrupt(&mut self) {
+        SquatAnalyzer::interrupt(self);
+    }
+
+    fn reset_set(&mut self) {
+        self.reset();
+    }
+
+    fn counted_reps(&self) -> u8 {
+        self.snapshot().reps
+    }
+
+    fn attempts(&self) -> u32 {
+        self.attempts
+    }
+
+    fn amplitude(&self) -> f32 {
+        self.snapshot().depth
+    }
+
+    fn visibility_threshold(&self) -> f32 {
+        self.config.visibility_threshold
     }
 }
