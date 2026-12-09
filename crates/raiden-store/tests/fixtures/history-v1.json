@@ -1,0 +1,77 @@
+{
+  "version": 1,
+  "records": [
+    {
+      "finished_at_unix_seconds": 1700000100,
+      "completed_sets": 3,
+      "total_sets": 3,
+      "target_reps": 10,
+      "sets": [
+        {
+          "reps": 10,
+          "depth_sufficient": 0.7,
+          "knee_inward_tendency": 0.2,
+          "fast_descent": 0.1,
+          "average_descent_seconds": 1.9,
+          "average_ascent_seconds": 1.1
+        },
+        {
+          "reps": 10,
+          "depth_sufficient": 0.8,
+          "knee_inward_tendency": 0.1,
+          "fast_descent": 0.0,
+          "average_descent_seconds": 1.8,
+          "average_ascent_seconds": 1.0
+        },
+        {
+          "reps": 9,
+          "depth_sufficient": 0.9,
+          "knee_inward_tendency": 0.0,
+          "fast_descent": 0.2,
+          "average_descent_seconds": 2.0,
+          "average_ascent_seconds": 1.2
+        }
+      ]
+    },
+    {
+      "finished_at_unix_seconds": 1699999000,
+      "completed_sets": 2,
+      "total_sets": 3,
+      "target_reps": 8,
+      "sets": [
+        {
+          "reps": 8,
+          "depth_sufficient": 0.5,
+          "knee_inward_tendency": 0.4,
+          "fast_descent": 0.3,
+          "average_descent_seconds": 1.6,
+          "average_ascent_seconds": 0.9
+        },
+        {
+          "reps": 8,
+          "depth_sufficient": 0.6,
+          "knee_inward_tendency": 0.3,
+          "fast_descent": 0.1,
+          "average_descent_seconds": 1.7,
+          "average_ascent_seconds": 1.0
+        }
+      ]
+    },
+    {
+      "finished_at_unix_seconds": 1700000200,
+      "completed_sets": 1,
+      "total_sets": 3,
+      "target_reps": 12,
+      "sets": [
+        {
+          "reps": 12,
+          "depth_sufficient": 1.0,
+          "knee_inward_tendency": 0.0,
+          "fast_descent": 0.0,
+          "average_descent_seconds": 2.1,
+          "average_ascent_seconds": 1.3
+        }
+      ]
+    }
+  ]
+}

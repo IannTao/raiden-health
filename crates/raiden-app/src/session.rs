@@ -9,22 +9,34 @@ use crate::screens::Screen;
 pub struct SessionStoreResource(pub SessionStore);
 
 /// Runtime view of everything restored from and written to the local store.
+///
+/// The gate and the two currently wired preferences are edited live; the
+/// rest of the v2 partitions (camera/voice/avatar/ui and the remaining
+/// training switches) are carried through untouched so saving never resets
+/// settings this build does not edit yet. Requiring re-acknowledgement when
+/// `acknowledged_version < policy_version` is issue #25, not this wiring.
 #[derive(Resource)]
 pub struct AppSession {
     gate: SafetyGate,
     preferences: WorkoutPreferences,
+    partitions: SessionSnapshot,
 }
 
 impl AppSession {
     pub fn from_snapshot(snapshot: SessionSnapshot) -> Self {
         Self {
-            gate: SafetyGate::restored(snapshot.safety_acknowledged),
-            preferences: snapshot.preferences,
+            gate: SafetyGate::restored(snapshot.safety.acknowledged),
+            preferences: snapshot.training.preferences(),
+            partitions: snapshot,
         }
     }
 
     pub fn snapshot(&self) -> SessionSnapshot {
-        SessionSnapshot::new(self.gate.is_acknowledged(), self.preferences)
+        let mut snapshot = self.partitions.clone();
+        snapshot.safety.acknowledged = self.gate.is_acknowledged();
+        snapshot.training.target_reps = self.preferences.target_reps();
+        snapshot.training.rest_seconds = self.preferences.rest_seconds();
+        snapshot
     }
 
     pub fn gate(&self) -> SafetyGate {
@@ -41,7 +53,10 @@ impl AppSession {
     }
 
     pub fn confirm_safety_gate(&mut self) -> Result<(), GateError> {
-        self.gate.confirm()
+        self.gate.confirm()?;
+        // The user just acknowledged the currently published policy.
+        self.partitions.safety.acknowledged_version = self.partitions.safety.policy_version.max(1);
+        Ok(())
     }
 
     pub fn adjust_target_reps(&mut self, delta: i16) {
@@ -137,11 +152,40 @@ mod tests {
         }
 
         let store = SessionStore::new(&path);
-        let restarted = AppSession::from_snapshot(store.load().session);
+        let restarted_snapshot = store.load().session;
+        let restarted = AppSession::from_snapshot(restarted_snapshot.clone());
 
         assert_eq!(initial_screen(&restarted), Screen::Home);
         assert!(restarted.can_start_workout());
         assert_eq!(restarted.preferences().target_reps(), 12);
         assert_eq!(restarted.preferences().rest_seconds(), 90);
+        assert!(restarted_snapshot.safety.acknowledged);
+        assert_eq!(
+            restarted_snapshot.safety.acknowledged_version,
+            restarted_snapshot.safety.policy_version,
+            "confirming records the published policy version"
+        );
+    }
+
+    #[test]
+    fn untouched_partitions_pass_through_a_save_unchanged() {
+        let directory = tempdir().unwrap();
+        let path = directory.path().join("session.json");
+        let store = SessionStore::new(&path);
+        let mut original = SessionSnapshot::default();
+        original.camera.mirror = false;
+        original.voice.volume = 0.25;
+        original.ui.large_text = true;
+        store.save(&original).unwrap();
+
+        let mut session = AppSession::from_snapshot(store.load().session);
+        session.adjust_target_reps(1);
+        store.save(&session.snapshot()).unwrap();
+
+        let reloaded = store.load().session;
+        assert!(!reloaded.camera.mirror);
+        assert_eq!(reloaded.voice.volume, 0.25);
+        assert!(reloaded.ui.large_text);
+        assert_eq!(reloaded.training.target_reps, 11);
     }
 }

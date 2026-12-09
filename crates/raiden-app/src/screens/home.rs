@@ -9,7 +9,7 @@ use crate::session::{AppSession, SaveStatus, SessionStoreResource, persist};
 use crate::voice;
 use crate::{theme, ui};
 use raiden_domain::{DEFAULT_SETS, Exercise, REST_SECONDS_STEP};
-use raiden_history::{HISTORY_CAPACITY, TrainingHistory, history_entry_line};
+use raiden_history::{TrainingHistory, history_entry_line};
 
 #[derive(Component)]
 struct HomeSummaryText;
@@ -402,10 +402,7 @@ fn spawn_history_card(
                     children![
                         ui::text("最近训练趋势", 22.0, theme::TEXT_PRIMARY),
                         ui::text(
-                            format!(
-                                "本地滚动保存最近 {HISTORY_CAPACITY} 次 · 本次启动已恢复 {} 次",
-                                history.len()
-                            ),
+                            format!("本地保存全部训练记录 · 本次启动已恢复 {} 次", history.len()),
                             13.0,
                             theme::TEXT_FAINT,
                         ),
@@ -419,7 +416,7 @@ fn spawn_history_card(
                     },
                     BackgroundColor(theme::SURFACE_ALT),
                     children![ui::text(
-                        format!("{} / {HISTORY_CAPACITY} 次", history.len()),
+                        format!("{} 次", history.len()),
                         12.0,
                         theme::ACCENT
                     )],

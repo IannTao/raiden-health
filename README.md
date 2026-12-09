@@ -3,13 +3,15 @@
 面向居家零基础用户的 **哑铃高脚杯深蹲** 3D 示范与离线摄像头跟练 Windows 桌面应用。
 MVP 采用 Rust + Bevy，全程离线、免登录、不向云端上传任何数据。
 
-当前分支完成的是 **MVP-7**：在 MVP-6 的三组闭环之上，补上训练结束总结页与
-最近 30 条本地训练记录趋势。完成训练或中途结束（已完成 ≥ 1 组）后展示日期时间、
-`2/3 组` 形式的完成组数、下蹲深度 / 膝盖方向 / 上下节奏三项整体趋势和温和建议，
-并自动写入 `%APPDATA%\raiden-health\history.json`；首页提供最近训练趋势入口，
-可展开查看最近记录。第 1 组未完成即退出（0 组）不写入记录、不污染趋势；满
-30 条自动淘汰最旧，重启后完整恢复。计数、提示仲裁与休息倒计时仍只依赖输入时间戳
-或帧 delta，不使用系统时钟作为规则输入。
+在 **MVP-7** 的三组闭环与训练结束总结页之上，本地存储已升级为 v2（#23）：
+训练记录不再有 30 条上限、也不自动淘汰，趋势按单个动作最近 30 次
+`assessed` 记录计算（`demo_only` 不进趋势、仍计入总量）。完成训练或中途结束
+（已完成 ≥ 1 组）后展示日期时间、`2/3 组` 形式的完成组数、下蹲深度 / 膝盖方向 /
+上下节奏三项整体趋势和温和建议，并自动写入
+`%APPDATA%\raiden-health\history.json`；首页提供最近训练趋势入口，可展开查看最近
+记录。旧版 `history.json`（version 1）读时自动迁移为 v2，下一次保存写出 v2；
+第 1 组未完成即退出（0 组）不写入记录、不污染趋势，重启后完整恢复。计数、提示
+仲裁与休息倒计时仍只依赖输入时间戳或帧 delta，不使用系统时钟作为规则输入。
 
 ## 运行
 
@@ -237,7 +239,7 @@ cargo test -p raiden-app live_cue_audio_ready_latency_is_below_500ms -- --ignore
 完整裁决矩阵与取舍见 `docs/adr/0007-live-cue-arbitration-and-rest-flow.md`，开发机
 验证记录见 `docs/validation/mvp-6/README.md`。
 
-## 结束总结与最近 30 条本地训练记录（MVP-7）
+## 结束总结与本地训练记录（MVP-7 + #23 v2）
 
 ### 结束总结页
 
@@ -249,25 +251,29 @@ cargo test -p raiden-app live_cue_audio_ready_latency_is_below_500ms -- --ignore
 - 写盘发生在进入总结页之前；页面会显示「已保存到本机」或写入失败提示。
 - 第 1 组未完成即退出（0 组）不进入总结页、不写记录、不影响趋势。
 
-### 最近 30 条滚动记录
+### 本地训练记录（无上限）
 
-- `history.json` 与 `session.json` 同目录，带显式 schema 版本；写入使用同目录
-  临时文件 + 原子改名。
-- 只有 ≥ 1 组的会话才构造记录；满 30 条再追加时淘汰最旧；读取时按完成时间
-  升序重建，重启后记录与三项趋势完整恢复。
-- 文件缺失、损坏、非 UTF-8、未知版本回退为空历史；单条无效记录被丢弃，
-  不影响其余记录，也不崩溃。
-- 首页「最近训练趋势」卡片显示最近记录数、三项平均值与趋势摘要；点「展开最近记录」
-  可查看最近 10 条明细（全部 30 条仍参与趋势计算）。首页内容超过窗口高度时可用
-  鼠标滚轮滚动。
-- 纯逻辑在 `raiden-history`：`TrainingHistory`（30 条环形窗口 + 淘汰）、
-  `TrainingRecord`、`SetMetrics`、`TrendReport`。`SessionStore` 只负责
-  `load_history` / `save_history` 的读写。
+- `history.json` 与 `session.json` 同目录，schema v2；写入使用同目录
+  临时文件 + 原子改名。每条含 `session_group`（同一次训练共享，调用方分配）、
+  `exercise_id`、可空 plan 快照、`mode`（`assessed` / `demo_only`）、逐组
+  `target_reps` 与指标、`feel`、`note`。
+- 只有 ≥ 1 组的动作练习才构造记录；**取消 30 条上限、不自动淘汰**，读取时按
+  完成时间升序重建，重启后记录与三项趋势完整恢复。趋势只用该动作最近 30 次
+  `assessed` 记录，`demo_only` 排除在趋势/平均之外、总量计数保留。
+- MVP-7 的 v1 文件读时逐条迁移（`goblet_squat`、`assessed`、按时间生成
+  `session_group`），下一次正常保存写 v2。
+- 文件缺失回退为空历史；单条损坏只丢该条并计数；整体损坏 / 未知版本回退为空
+  历史并把原文件留为 `history.json.corrupt.bak`（保留最近 3 份），不崩溃。
+- 首页「最近训练趋势」卡片显示记录数、该动作最近窗口的三项平均值与趋势摘要；
+  点「展开最近记录」可查看最近 10 条明细。首页内容超过窗口高度时可用鼠标滚轮滚动。
+- 纯逻辑在 `raiden-history`：`TrainingHistory`（无上限追加、`session_group`
+  分配）、`TrainingRecord`、`SetMetrics`、`TrendReport`。`SessionStore` 只负责
+  `load_history` / `save_history` 的读写与版本兼容。
 
 ```powershell
-# 30 条环形契约、0 组拒绝、1 组写入、趋势与措辞（无需窗口/临时目录）
+# 无上限、0 组拒绝、分组分配、按动作趋势与 demo_only 口径（无需窗口/临时目录）
 cargo test -p raiden-history -- --nocapture
-# 31 条写盘淘汰、重启恢复 30 条与趋势、损坏文件回退（临时目录）
+# 写满 31/50/100 条可读、v1 迁移、单条/整体损坏、原子写（临时目录）
 cargo test -p raiden-store -- --nocapture
 # 默认节奏确定性核算：真实 standard 基准时间戳 + 示范/休息/站位常数
 cargo test -p raiden-app --test session_timing -- --nocapture
@@ -312,7 +318,7 @@ crates/
   raiden-pose/     无 Bevy/设备的姿态类型、SimCC 解码、CameraSource、站位自检纯逻辑
   raiden-squat/    无 Bevy/设备/时钟的确定性深蹲计数、2 秒暂停与组后三项总结规则
   raiden-cue/      无 Bevy/时钟的实时轻提示仲裁：同屏 1 条、每周期 1 条、5 秒冷却与优先级
-  raiden-history/  无 Bevy/UI/时钟的 30 条滚动训练记录、淘汰规则与三项趋势聚合
+  raiden-history/  无 Bevy/UI/时钟的无上限训练记录、分组与按动作三项趋势聚合
   raiden-app/      Bevy Windows 桌面外壳：窗口、中文字体、3D 示范、语音/摄像头接线、UI 屏幕
 ```
 
@@ -332,8 +338,8 @@ crates/
   用合成关键点覆盖计数、暂停、结组和三项建议。
 - `raiden-cue` 只依赖 `Duration`：输入帧时间戳、周期与问题集合，输出显示/冷却/丢弃；
   同屏单条、每周期单条、5 秒冷却与优先级矩阵都在合成序列上可复现。
-- `raiden-history` 只依赖 `raiden-squat::SetSummary` 的统计值：环形窗口、淘汰、
-  0 组拒绝、三项趋势与温和文案都不读时钟、不写文件，可直接单测。
+- `raiden-history` 只依赖 `raiden-exercise::SetSummary` 的统计值：无上限追加、
+  分组分配、0 组拒绝、按动作三项趋势与温和文案都不读时钟、不写文件，可直接单测。
 - `raiden-app` 是唯一接触窗口、资产服务器、GPU、真实音频、Windows 摄像头与 ONNX
   Runtime 的层；3D 场景加载、骨骼绑定、程序化动画、语音播放、采集/推理线程、三组
   状态推进、结束总结写盘与按钮/快捷键只做接线。
@@ -383,55 +389,75 @@ crates/
 
 ## 本地存储格式
 
-`session.json` 带有显式版本号，写入采用同目录临时文件 + 原子改名：
+`session.json` 为 schema v2，按 `safety / training / camera / voice / avatar / ui`
+分区，写入采用同目录临时文件 + 原子改名：
 
 ```json
 {
-  "version": 1,
-  "safety_acknowledged": true,
-  "preferences": {
+  "version": 2,
+  "safety": {
+    "acknowledged": true,
+    "policy_version": 1,
+    "acknowledged_version": 1
+  },
+  "training": {
+    "sets": 3,
     "target_reps": 10,
-    "rest_seconds": 60
-  }
+    "rest_seconds": 60,
+    "inter_exercise_rest_seconds": 90,
+    "demo_mode": "full",
+    "auto_countdown": true,
+    "companion_window": true
+  },
+  "camera": { "device_id": null, "mirror": true, "show_keypoints": false, "show_reference_frame": true, "show_debug_metrics": false },
+  "voice": { "muted": false, "volume": 0.8, "rate": "normal", "demo_voice": true, "live_cue_voice": true, "rep_count_voice": true, "rest_voice": true, "vits_dir": null },
+  "avatar": { "selected_path": null, "cached_file": null },
+  "ui": { "fullscreen": false, "fullscreen_on_workout": true, "large_text": false }
 }
 ```
 
-- 文件缺失：使用默认值（未确认、10 次、60 秒）。
-- 非法 JSON、非 UTF-8、字段越界：回退到默认值并钳制越界值，不崩溃。
-- 未知版本：不猜测字段含义，回退默认值。
+- 文件缺失：使用分区默认值（未确认、10 次、60 秒）。
+- v1 文件读时迁移：`safety_acknowledged` → `safety.acknowledged` 且
+  `acknowledged_version = 0`，`preferences` → `training`；下一次保存写 v2。
+  安全复签拦截（已确认版本落后时重新门禁）由 #25 实现，本期只落字段。
+- 非法 JSON、非 UTF-8、未知版本：回退默认值，并把原文件留为
+  `session.json.corrupt.bak`（保留最近 3 份）；越界字段钳制，不崩溃。
 - 退出或修改设置时立即写入；写入失败只影响持久化，不阻断当前操作。
-- 角色选择不写入 `session.json`（本轮范围）；应用重启后回到内置角色。
 
-训练记录单独保存在同目录的 `history.json`（同样带 `version: 1` 与原子写入）：
+训练记录单独保存在同目录的 `history.json`（schema v2，原子写入）：
 
 ```json
 {
-  "version": 1,
+  "version": 2,
   "records": [
     {
+      "session_group": 1,
+      "started_at_unix_seconds": 1796632700,
       "finished_at_unix_seconds": 1796632800,
+      "exercise_id": "goblet_squat",
+      "plan": null,
+      "mode": "assessed",
       "completed_sets": 2,
       "total_sets": 3,
-      "target_reps": 10,
       "sets": [
         {
+          "target_reps": 10,
           "reps": 10,
-          "depth_sufficient": 0.8,
-          "knee_inward_tendency": 0.1,
-          "fast_descent": 0.0,
-          "average_descent_seconds": 1.9,
-          "average_ascent_seconds": 1.1
+          "values": [0.8, 0.1, 0.0],
+          "average_phase_seconds": [1.9, 1.1]
         }
-      ]
+      ],
+      "feel": null,
+      "note": null
     }
   ]
 }
 ```
 
-- 只有完成 ≥ 1 组的会话才写入；0 组退出不产生记录。
-- 最多保留最新 30 条，满 30 条再追加时淘汰最旧。
-- 文件缺失、损坏、非 UTF-8、未知版本回退为空历史；无效单条记录被丢弃，
-  不阻塞其余记录。
+- 只有完成 ≥ 1 组的动作练习才写入；0 组退出不产生记录。
+- 无上限、不自动淘汰；`plan.day_index` 存 0 起始序号，UI 展示时 +1。
+- v1 文件读时迁移为上表结构（`started_at = finished_at`），下一次保存写 v2。
+- 单条损坏只丢该条；整体损坏回退为空历史并留 `history.json.corrupt.bak`。
 - 三项趋势不落盘，读取后由原始分组指标按同一套纯函数重算。
 
 ## 中文显示
@@ -492,14 +518,16 @@ crates/
   - 静音时仍显示但 `speak=false`，不重置冷却或周期预算；解除静音不补播；
   - 2,000 帧高密度序列的不变量检查；时间戳倒退重置时间线。
 - `raiden-history`：
-  - 0 组记录无法构造、`push` 拒绝 0 组；1 组写入并显示 `1/3 组`；
-  - 连续 31 条只保留最新 30 条并淘汰最旧；乱序输入按完成时间重排；
-  - 会话内与 30 条历史的三项趋势（变好 / 稳定 / 回落 / 数据不足）；
+  - 0 组 / 0 分组记录无法构造、`push` 拒绝；1 组写入并显示 `1/3 组`；
+  - 无上限：连续 100 条全部保留；乱序输入按完成时间重排；
+  - 会话内与该动作最近 30 次 `assessed` 历史的三项趋势（变好 / 稳定 / 回落 /
+    数据不足）；`demo_only` 只计总量、不进趋势与平均；
   - 指标越界与 NaN/Infinity 钳制；公开文案不含绝对或医疗措辞。
 - `raiden-store` 训练记录文件：
-  - 缺失/损坏/未知版本回退为空历史；0 组与不完整记录被丢弃；
-  - 连续写入 31 条后只保留最新 30 条；重启后 30 条与三项趋势一致；
-  - 越界字段钳制、原子写入无临时文件残留。
+  - 缺失回退为空历史；单条损坏只丢该条，整体损坏留 `.corrupt.bak`（最近 3 份）；
+  - 写满 31/50/100 条全部可读；重启后记录与三项趋势一致；
+  - v1 fixture 迁移（按时间生成 `session_group`，下一次保存写 v2）；
+  - 越界字段钳制、原子写入无临时文件残留，残缺临时文件不成为正式文件。
 - `raiden-domain`：休息倒计时默认 60 秒、60–90 钳制、tick 到 0、+15 叠加多次、
   提前结束、暂停不走表、剩余秒数向上取整。
 - `raiden-app`：
@@ -630,7 +658,7 @@ FPS、单帧延迟与最近提示延迟，便于在无截图的情况下留下�
     不新增记录。
 27. **首页趋势入口**：回到首页应看到「最近训练趋势」卡片、记录数、三项平均值与
     趋势摘要；点「展开最近记录」显示最近 10 条明细，再点收起。重启应用后记录数、
-    明细和趋势保持不变；累计 31 条后只保留最新 30 条。
+    明细和趋势保持不变；累计超过 30 条后仍全部保留（趋势只取该动作最近 30 次）。
 
 ## 仓库与素材约定
 
@@ -648,5 +676,5 @@ FPS、单帧延迟与最近提示延迟，便于在无截图的情况下留下�
 - 多动作库、账号、云同步、订阅
 - 跨设备/云端趋势对比、训练计划生成、医疗或康复建议
 
-MVP-7 已包含实时轻提示、语音同步、暂停/结束、三组组间休息、结束总结页与最近
-30 条本地训练记录；更长周期的计划编排与多动作库不在本期范围。
+MVP-7 已包含实时轻提示、语音同步、暂停/结束、三组组间休息、结束总结页与本地
+训练记录；#23 起记录为无上限 v2。更长周期的计划编排与多动作库不在本期范围。

@@ -38,7 +38,7 @@ MVP-7 的配置只有 `target_reps` 与 `rest_seconds` 两项，角色选择刻�
     "target_reps": 10,
     "rest_seconds": 60,
     "inter_exercise_rest_seconds": 90,
-    "demo_mode": "full" | "short" | "skip",
+    "demo_mode": "full" | "brief" | "skip",
     "auto_countdown": true,
     "companion_window": true
   },
@@ -116,6 +116,17 @@ MVP-7 的配置只有 `target_reps` 与 `rest_seconds` 两项，角色选择刻�
 - `.corrupt.bak` 与导入前备份各保留最近 **3** 份，超出按时间删除最旧，避免无上限历史带来备份堆积。
 - 「清空历史记录」只删 `history.json` 内容；「恢复出厂设置」把三个文件重置为默认值并清除角色选择；两者均二次确认。
 - 数据目录路径与「打开本地文件夹」按钮常驻在设置页，不隐藏真实路径。
+
+## #23 实施备注（2026-12-10）
+
+issue #23 只落地 `session.json` v2 的存储层，不做设置中心 UI（#34）、安全复签拦截（#25）或备份导入导出（#46）：
+
+- 六个分区已按上表落为强类型结构并原子写（同目录临时文件 + `sync_all` + 改名）。`demo_mode` 取值统一为 `full | brief | skip`，与 `raiden-exercise::DemoMode` 对齐（本文草图中的 `short` 已更正为 `brief`）。
+- `safety` 分区落盘字段为 `acknowledged` / `policy_version` / `acknowledged_version`；本构建发布 `policy_version = 1`，新建与 v1 迁移的用户 `acknowledged_version = 0`。本 issue 只持久化字段：`acknowledged_version < policy_version` 时重新门禁的拦截由 #25 实现，#23 不改 `SafetyGate` 的放行条件。
+- v1 迁移在内存完成（不回写）：旧 `safety_acknowledged` → `safety.acknowledged`，旧 `preferences` → `training`，其余分区取默认值；下一次正常保存写 v2。越界值加载钳制：组数 1–5、目标次数走领域范围 8–12、组间休息 60–90 秒、动作间休息 60–600 秒（默认 90）、音量 0–1，枚举非法值回退默认。
+- `raiden-app` 当前只编辑安全确认与 `training.target_reps / rest_seconds`，其余分区原样透传保存，不会被默认值覆盖。
+- 整体损坏（不可解析 / 未知版本）时原文件移为 `session.json.corrupt.bak`，保留最近 3 份（`.bak`、`.bak.1`、`.bak.2`），随后回退默认值；单文件损坏不影响 `history.json`。
+- 回滚点：#23 之前的 `ff84c14`。旧二进制不认识 v2 的 session/history（未知版本 → 默认值 + `.corrupt.bak` 留档），因此回滚不会静默吞掉文件，但会暂时看不到 v2 记录，直到重新升级。
 
 ## Consequences
 

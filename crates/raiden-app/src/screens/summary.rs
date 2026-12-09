@@ -1,14 +1,12 @@
 //! End-of-session summary: date, completed sets and the three metrics for the
 //! session, with the gentle next-step advice. The same record has already been
-//! written to the rolling local history before this screen is entered.
+//! written to the local history before this screen is entered.
 
 use bevy::ecs::hierarchy::ChildSpawnerCommands;
 use bevy::picking::events::PointerClick;
 use bevy::prelude::*;
 use bevy::ui_widgets::observe;
-use raiden_history::{
-    HISTORY_CAPACITY, TrainingHistory, TrainingRecord, TrendReport, session_advice,
-};
+use raiden_history::{TrainingHistory, TrainingRecord, TrendReport, session_advice};
 
 use crate::history::{HistoryWrite, SummaryState, TrainingHistoryResource, format_local_timestamp};
 use crate::screens::Screen;
@@ -187,13 +185,9 @@ fn spawn_history_card(
         ))
         .with_children(|card| {
             card.spawn(ui::text("本机训练记录", 22.0, theme::TEXT_PRIMARY));
-            card.spawn(ui::text(
-                format!("{sessions} / {HISTORY_CAPACITY} 次"),
-                30.0,
-                theme::ACCENT,
-            ));
+            card.spawn(ui::text(format!("{sessions} 次"), 30.0, theme::ACCENT));
             card.spawn(ui::paragraph(
-                "超过 30 次后自动淘汰最旧记录，继续滚动保存最新 30 次。",
+                "记录保存在本机，不设条数上限。",
                 13.0,
                 theme::TEXT_MUTED,
             ));

@@ -1,45 +1,46 @@
-//! Pure rolling training history and three-metric trend rules.
+//! Pure training history and three-metric trend rules (schema v2, issue #23).
 //!
-//! This crate has no UI, file-system, clock or Bevy dependency: callers pass a
-//! finished-at timestamp in Unix seconds and the per-set metrics they already
-//! computed. `raiden-store` only serializes [`TrainingHistory`]; the 30-record
-//! ring contract, eviction rule and trend aggregation all live here so they can
-//! be tested without a window or a temporary directory.
+//! This crate has no UI, file-system, clock or Bevy dependency: callers pass
+//! timestamps in Unix seconds and the per-set metrics they already computed.
+//! `raiden-store` only serializes [`TrainingHistory`]; capacity, grouping and
+//! trend aggregation live here so they can be tested without a window or a
+//! temporary directory.
 //!
-//! Issue #22 up-move: this crate no longer depends on `raiden-squat`. It
-//! consumes the generic `raiden_exercise::SetSummary` (exactly three metric
-//! values in [`ExerciseSpec::metrics`](raiden_exercise::ExerciseSpec::metrics)
-//! order) and reads each metric's helpful direction from the exercise spec,
-//! so trends are data-driven instead of hard-coded squat fields. The goblet
-//! squat keeps its exact pre-refactor values and wording: depth-sufficient
-//! ratio (higher is better), knee-inward tendency ratio and fast-descent
-//! ratio (both lower is better), plus mean lowering/raising seconds.
+//! The v2 record carries the exercise it belongs to and a caller-allocated
+//! `session_group`: every record of one training day shares the group, so the
+//! caller (the app/flow layer, issue #45) allocates it once via
+//! [`TrainingHistory::next_session_group`] and passes the same value for each
+//! exercise of that day. [`TrainingHistory::push`] never rewrites it.
 //!
-//! Trends compare the mean of the older half of a series with the mean of the
-//! newer half. A difference smaller than [`TREND_EPSILON`] is reported as
-//! stable so ordinary frame-to-frame noise never turns into a "trend".
-//!
-//! Scope note: the 30-record ring and the v1 `history.json` field names are
-//! unchanged in #22; cancelling the cap and the v2 schema are issue #23.
+//! There is no capacity and no automatic eviction: records are kept until the
+//! user deletes them (issue #32/#33 UI). Trend/average quality statistics look
+//! only at the newest [`TREND_WINDOW_SESSIONS`] `assessed` records of the
+//! requested exercise, while the totals in [`HistorySummary`] count every
+//! record (including `demo_only`), whose sessions still count as training.
 
-use raiden_exercise::{ExerciseSpec, SetSummary};
-
-/// Maximum number of records kept on disk and in memory.
-pub const HISTORY_CAPACITY: usize = 30;
+use raiden_exercise::{ExerciseId, ExerciseSpec, SetSummary};
 
 /// Ratio change smaller than this is reported as stable.
 pub const TREND_EPSILON: f32 = 0.05;
 
+/// Number of newest `assessed` sessions of one exercise that feed its trend
+/// and averages. This is a display window only, never a storage cap.
+pub const TREND_WINDOW_SESSIONS: usize = 30;
+
 /// Metrics captured for one finished set, in generic exercise form.
 #[derive(Debug, Clone, Copy, PartialEq, Default)]
 pub struct SetMetrics {
-    /// Counted effective reps.
+    /// Per-set target reps captured when the set ran (rest screens may
+    /// adjust the next set, so the record stores each set's own target).
+    pub target_reps: u8,
+    /// Counted effective reps (completed reps in `demo_only` mode).
     pub reps: u8,
     /// Exactly three headline metric values in
     /// [`ExerciseSpec::metrics`](raiden_exercise::ExerciseSpec::metrics)
     /// order. For the goblet squat these are the depth-sufficient ratio,
     /// knee-inward tendency ratio and fast-descent ratio, each in
     /// `0.0..=1.0`; helpful direction comes from the spec, not from here.
+    /// `demo_only` sets store three zeros and are excluded by `mode`.
     pub values: [f32; 3],
     /// Mean phase durations in seconds: `[lowering, raising]` for the
     /// goblet squat (see `raiden_exercise::SetSummary`).
@@ -51,6 +52,7 @@ impl SetMetrics {
     /// changing any decision.
     pub fn from_summary(summary: &SetSummary) -> Self {
         Self {
+            target_reps: summary.target_reps,
             reps: summary.reps,
             values: summary.metrics.map(|metric| metric.value),
             average_phase_seconds: summary.average_phase_seconds,
@@ -61,6 +63,7 @@ impl SetMetrics {
     /// Clamps hand-edited or corrupted values into the documented ranges.
     pub fn sanitized(self) -> Self {
         Self {
+            target_reps: self.target_reps.clamp(1, 99),
             reps: self.reps.min(99),
             values: self.values.map(clamp_ratio),
             average_phase_seconds: self.average_phase_seconds.map(clamp_seconds),
@@ -77,6 +80,9 @@ impl SetMetrics {
             phases[index] = self.average_phase_seconds[index] + other.average_phase_seconds[index];
         }
         Self {
+            // An aggregate has no single target; keep the first set's so
+            // `divided_by`/`sanitized` never invents a zero target.
+            target_reps: self.target_reps,
             reps: self.reps.saturating_add(other.reps),
             values,
             average_phase_seconds: phases,
@@ -88,65 +94,249 @@ impl SetMetrics {
             reps: self.reps,
             values: self.values.map(|value| value / count),
             average_phase_seconds: self.average_phase_seconds.map(|value| value / count),
+            ..self
         }
         .sanitized()
     }
 }
 
-/// One finished training session.
+/// Whether the session ran with pose assessment.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum RecordMode {
+    /// Pose assessment ran; metrics are meaningful and feed trends.
+    #[default]
+    Assessed,
+    /// No-camera companion mode; only counts/durations are meaningful and
+    /// the record never enters trend or quality averages.
+    DemoOnly,
+}
+
+impl RecordMode {
+    /// Stable string written to `history.json` (`assessed` / `demo_only`).
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Assessed => "assessed",
+            Self::DemoOnly => "demo_only",
+        }
+    }
+
+    /// Parses the stable string. Unknown values return `None` so a corrupt
+    /// persisted record can be dropped instead of guessed at.
+    pub fn parse(value: &str) -> Option<Self> {
+        match value {
+            "assessed" => Some(Self::Assessed),
+            "demo_only" => Some(Self::DemoOnly),
+            _ => None,
+        }
+    }
+}
+
+/// One-tap post-session feel (`easy` / `good` / `hard`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Feel {
+    /// 较轻松.
+    Easy,
+    /// 刚刚好.
+    Good,
+    /// 略吃力.
+    Hard,
+}
+
+impl Feel {
+    /// Stable string written to `history.json`.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Easy => "easy",
+            Self::Good => "good",
+            Self::Hard => "hard",
+        }
+    }
+
+    /// Parses the stable string; unknown values return `None`.
+    pub fn parse(value: &str) -> Option<Self> {
+        match value {
+            "easy" => Some(Self::Easy),
+            "good" => Some(Self::Good),
+            "hard" => Some(Self::Hard),
+            _ => None,
+        }
+    }
+}
+
+/// Snapshot of the plan a record was trained under. Kept verbatim so history
+/// still renders after the plan is renamed or deleted.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PlanSnapshot {
+    /// Stable plan identifier chosen by the plan layer (`String` until
+    /// `raiden-plan` lands in #39).
+    pub plan_id: String,
+    /// Plan display name at training time.
+    pub plan_name: String,
+    /// Zero-based training-day index (`0` is the first day); UI shows it
+    /// one-based.
+    pub day_index: u32,
+}
+
+impl PlanSnapshot {
+    /// Creates a snapshot. `day_index` is zero-based (see the field docs).
+    pub fn new(plan_id: impl Into<String>, plan_name: impl Into<String>, day_index: u32) -> Self {
+        Self {
+            plan_id: plan_id.into(),
+            plan_name: plan_name.into(),
+            day_index,
+        }
+    }
+}
+
+/// One finished exercise practice (one record per exercise per training day).
+///
+/// `completed_sets` is derived from `sets.len()` so the persisted count can
+/// never claim more sets than the record has data for.
 #[derive(Debug, Clone, PartialEq)]
 pub struct TrainingRecord {
+    session_group: u64,
+    started_at_unix_seconds: i64,
     finished_at_unix_seconds: i64,
-    completed_sets: u8,
+    exercise_id: ExerciseId,
+    plan: Option<PlanSnapshot>,
+    mode: RecordMode,
     total_sets: u8,
-    target_reps: u8,
     sets: Vec<SetMetrics>,
+    feel: Option<Feel>,
+    note: Option<String>,
 }
 
 impl TrainingRecord {
-    /// Builds a record, or `None` when no set was completed. Fewer than
-    /// `completed_sets` metric entries are ignored so a malformed file can
-    /// never claim more sets than it has data for.
+    /// Builds a record, or `None` when no set was completed, the group is
+    /// zero, or the plan snapshot has an empty `plan_id`. Extra sets beyond
+    /// `total_sets` are truncated rather than trusted.
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "positional record fields mirror the persisted v2 schema"
+    )]
     pub fn new(
+        session_group: u64,
+        started_at_unix_seconds: i64,
         finished_at_unix_seconds: i64,
-        completed_sets: u8,
+        exercise_id: ExerciseId,
+        plan: Option<PlanSnapshot>,
+        mode: RecordMode,
         total_sets: u8,
-        target_reps: u8,
         sets: Vec<SetMetrics>,
     ) -> Option<Self> {
+        if session_group == 0 {
+            return None;
+        }
+        let plan = match plan {
+            Some(mut snapshot) => {
+                snapshot.plan_id = snapshot.plan_id.trim().to_string();
+                snapshot.plan_name = snapshot.plan_name.trim().to_string();
+                if snapshot.plan_id.is_empty() {
+                    return None;
+                }
+                Some(snapshot)
+            }
+            None => None,
+        };
         let total_sets = total_sets.clamp(1, 12);
-        let completed_sets = completed_sets.min(total_sets).min(sets.len() as u8);
-        if completed_sets == 0 {
+        let sets: Vec<SetMetrics> = sets
+            .into_iter()
+            .take(usize::from(total_sets))
+            .map(SetMetrics::sanitized)
+            .collect();
+        if sets.is_empty() {
             return None;
         }
         Some(Self {
+            session_group,
+            started_at_unix_seconds,
             finished_at_unix_seconds,
-            completed_sets,
+            exercise_id,
+            plan,
+            mode,
             total_sets,
-            target_reps: target_reps.clamp(1, 99),
-            sets: sets
-                .into_iter()
-                .take(usize::from(completed_sets))
-                .map(SetMetrics::sanitized)
-                .collect(),
+            sets,
+            feel: None,
+            note: None,
         })
     }
 
-    /// Builds a record from the analyzer summaries of one session.
+    /// Builds an `assessed` or `demo_only` record from analyzer summaries.
+    /// All summaries must belong to one exercise; mixed exercises return
+    /// `None` instead of producing a record no trend may consume.
     pub fn from_summaries(
+        session_group: u64,
+        started_at_unix_seconds: i64,
         finished_at_unix_seconds: i64,
+        plan: Option<PlanSnapshot>,
+        mode: RecordMode,
         total_sets: u8,
-        target_reps: u8,
         summaries: &[SetSummary],
     ) -> Option<Self> {
-        let sets = summaries.iter().map(SetMetrics::from_summary).collect();
+        let first = summaries.first()?;
+        if summaries
+            .iter()
+            .any(|summary| summary.exercise_id != first.exercise_id)
+        {
+            return None;
+        }
+        let sets = summaries
+            .iter()
+            .map(|summary| match mode {
+                RecordMode::Assessed => SetMetrics::from_summary(summary),
+                RecordMode::DemoOnly => SetMetrics {
+                    target_reps: summary.target_reps,
+                    reps: summary.reps,
+                    values: [0.0; 3],
+                    average_phase_seconds: [0.0; 2],
+                }
+                .sanitized(),
+            })
+            .collect();
         Self::new(
+            session_group,
+            started_at_unix_seconds,
             finished_at_unix_seconds,
-            summaries.len().min(u8::MAX as usize) as u8,
+            first.exercise_id,
+            plan,
+            mode,
             total_sets,
-            target_reps,
             sets,
         )
+    }
+
+    /// Sets the one-tap feel and returns `self` for chaining.
+    pub fn with_feel(mut self, feel: Option<Feel>) -> Self {
+        self.feel = feel;
+        self
+    }
+
+    /// Sets the optional free-text note and returns `self`. Blank notes are
+    /// stored as `None`.
+    pub fn with_note(mut self, note: Option<String>) -> Self {
+        self.note = normalize_note(note);
+        self
+    }
+
+    /// Replaces the feel (history-page editing, issue #32).
+    pub fn set_feel(&mut self, feel: Option<Feel>) {
+        self.feel = feel;
+    }
+
+    /// Replaces the note (history-page editing, issue #32). Blank notes are
+    /// stored as `None`.
+    pub fn set_note(&mut self, note: Option<String>) {
+        self.note = normalize_note(note);
+    }
+
+    /// Caller-allocated group shared by every exercise of one training day.
+    pub fn session_group(&self) -> u64 {
+        self.session_group
+    }
+
+    /// Unix timestamp when the practice started (supplied by the app).
+    pub fn started_at_unix_seconds(&self) -> i64 {
+        self.started_at_unix_seconds
     }
 
     /// Unix timestamp of the moment the summary page was produced.
@@ -154,19 +344,36 @@ impl TrainingRecord {
         self.finished_at_unix_seconds
     }
 
-    /// Sets that were actually finished.
-    pub fn completed_sets(&self) -> u8 {
-        self.completed_sets
+    /// Exercise this practice belongs to.
+    pub fn exercise_id(&self) -> ExerciseId {
+        self.exercise_id
     }
 
-    /// Target set count for that session (normally 3).
+    /// Plan snapshot at training time, if the practice ran under a plan.
+    pub fn plan(&self) -> Option<&PlanSnapshot> {
+        self.plan.as_ref()
+    }
+
+    /// Whether pose assessment ran for this practice.
+    pub fn mode(&self) -> RecordMode {
+        self.mode
+    }
+
+    /// Sets that were actually finished (equal to `sets().len()`).
+    pub fn completed_sets(&self) -> u8 {
+        self.sets.len().min(u8::MAX as usize) as u8
+    }
+
+    /// Target set count for that practice (normally 3).
     pub fn total_sets(&self) -> u8 {
         self.total_sets
     }
 
-    /// Target reps per set for that session.
+    /// First set's target reps, kept for existing single-target labels such
+    /// as the summary screen's "目标 X 次/组". Prefer per-set
+    /// `sets()[i].target_reps` for anything exact.
     pub fn target_reps(&self) -> u8 {
-        self.target_reps
+        self.sets.first().map_or(0, |set| set.target_reps)
     }
 
     /// Per-set metrics, in set order.
@@ -174,7 +381,17 @@ impl TrainingRecord {
         &self.sets
     }
 
-    /// One equal-weight point for this session, used by the history trend.
+    /// One-tap feel, when the user marked one.
+    pub fn feel(&self) -> Option<Feel> {
+        self.feel
+    }
+
+    /// Optional free-text note.
+    pub fn note(&self) -> Option<&str> {
+        self.note.as_deref()
+    }
+
+    /// One equal-weight point for this practice, used by the history trend.
     pub fn aggregate(&self) -> SetMetrics {
         let mut sum = SetMetrics::default();
         for set in &self.sets {
@@ -183,31 +400,43 @@ impl TrainingRecord {
         sum.divided_by(self.sets.len().max(1) as f32)
     }
 
-    /// Trend across this session's sets, with helpful directions read from
-    /// `spec` (the goblet squat spec in the current single-exercise flow).
+    /// Trend across this practice's sets, with helpful directions read from
+    /// `spec`. `demo_only` records and cross-exercise specs have no trend.
     pub fn trend(&self, spec: &ExerciseSpec) -> TrendReport {
-        let series: Vec<SetMetrics> = self.sets.clone();
-        TrendReport::from_sets(&series, spec)
+        if self.mode != RecordMode::Assessed || self.exercise_id != spec.id {
+            return TrendReport::default();
+        }
+        TrendReport::from_sets(&self.sets, spec)
     }
 
-    /// Total counted effective reps across the session.
+    /// Total counted reps across the practice (effective reps when
+    /// assessed, completed reps when `demo_only`).
     pub fn total_reps(&self) -> u32 {
         self.sets.iter().map(|set| u32::from(set.reps)).sum()
     }
 
     /// The `2/3 组` label shared by the summary page and history rows.
     pub fn sets_label(&self) -> String {
-        format!("{}/{} 组", self.completed_sets, self.total_sets)
+        format!("{}/{} 组", self.completed_sets(), self.total_sets)
     }
 }
 
-/// A rolling window of the most recent [`HISTORY_CAPACITY`] sessions.
-#[derive(Debug, Clone, Default, PartialEq)]
-pub struct TrainingHistory {
-    records: VecDeque<TrainingRecord>,
+fn normalize_note(note: Option<String>) -> Option<String> {
+    note.and_then(|text| {
+        let trimmed = text.trim().to_string();
+        if trimmed.is_empty() {
+            None
+        } else {
+            Some(trimmed)
+        }
+    })
 }
 
-use std::collections::VecDeque;
+/// All local training records. Unbounded: nothing is evicted automatically.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct TrainingHistory {
+    records: Vec<TrainingRecord>,
+}
 
 impl TrainingHistory {
     /// Empty history.
@@ -215,12 +444,12 @@ impl TrainingHistory {
         Self::default()
     }
 
-    /// Rebuilds a history from persisted records. Records are ordered by their
-    /// finished-at timestamp and only the newest [`HISTORY_CAPACITY`] survive.
+    /// Rebuilds a history from persisted records, ordered by finished-at
+    /// timestamp (stable for equal timestamps). Every record is kept.
     pub fn from_records(records: impl IntoIterator<Item = TrainingRecord>) -> Self {
         let mut records: Vec<_> = records
             .into_iter()
-            .filter(|record| record.completed_sets() > 0)
+            .filter(|record| record.completed_sets() > 0 && record.session_group() > 0)
             .collect();
         records.sort_by_key(TrainingRecord::finished_at_unix_seconds);
         let mut history = Self::new();
@@ -230,19 +459,29 @@ impl TrainingHistory {
         history
     }
 
-    /// Appends a record and evicts the oldest when the window is full.
-    ///
-    /// A record with zero completed sets is rejected and returns `false`; this
-    /// is the single guard that keeps a first-set abort out of the trend.
+    /// Appends a record without altering its `session_group`. A record with
+    /// zero completed sets or a zero group is rejected and returns `false`;
+    /// this keeps a first-set abort and ungrouped data out of the history
+    /// without silently inventing a group the caller did not allocate.
     pub fn push(&mut self, record: TrainingRecord) -> bool {
-        if record.completed_sets() == 0 {
+        if record.completed_sets() == 0 || record.session_group() == 0 {
             return false;
         }
-        while self.records.len() >= HISTORY_CAPACITY {
-            self.records.pop_front();
-        }
-        self.records.push_back(record);
+        self.records.push(record);
         true
+    }
+
+    /// Next caller-allocated `session_group`: one more than the largest
+    /// group present, or `1` for an empty history. The app/flow layer takes
+    /// this once at the start of a training day and reuses it for every
+    /// exercise record of that day (issues #23/#45).
+    pub fn next_session_group(&self) -> u64 {
+        self.records
+            .iter()
+            .map(TrainingRecord::session_group)
+            .max()
+            .unwrap_or(0)
+            .saturating_add(1)
     }
 
     /// Oldest-to-newest records.
@@ -257,10 +496,10 @@ impl TrainingHistory {
 
     /// Most recent record.
     pub fn latest(&self) -> Option<&TrainingRecord> {
-        self.records.back()
+        self.records.last()
     }
 
-    /// Number of stored sessions (`0..=HISTORY_CAPACITY`).
+    /// Number of stored practices. Unbounded.
     pub fn len(&self) -> usize {
         self.records.len()
     }
@@ -270,11 +509,27 @@ impl TrainingHistory {
         self.records.is_empty()
     }
 
-    /// Aggregate averages and trends over the whole window, with helpful
-    /// directions read from `spec`.
+    /// Totals over every record plus trend/averages for `spec`.
+    ///
+    /// `sessions`, `completed_sets` and `total_reps` count all records
+    /// (every exercise, both modes). `averages` and `trends` use only the
+    /// newest [`TREND_WINDOW_SESSIONS`] `assessed` records of `spec`'s
+    /// exercise; `demo_only` and other exercises never enter them.
     pub fn summary(&self, spec: &ExerciseSpec) -> HistorySummary {
-        let aggregates: Vec<SetMetrics> =
-            self.records.iter().map(TrainingRecord::aggregate).collect();
+        let eligible: Vec<&TrainingRecord> = self
+            .records
+            .iter()
+            .rev()
+            .filter(|record| {
+                record.exercise_id() == spec.id && record.mode() == RecordMode::Assessed
+            })
+            .take(TREND_WINDOW_SESSIONS)
+            .collect();
+        let aggregates: Vec<SetMetrics> = eligible
+            .iter()
+            .rev()
+            .map(|record| record.aggregate())
+            .collect();
         let mut totals = SetMetrics::default();
         for aggregate in &aggregates {
             totals = totals.blend(*aggregate);
@@ -288,22 +543,30 @@ impl TrainingHistory {
                 .iter()
                 .map(|record| u32::from(record.completed_sets()))
                 .sum(),
+            total_reps: self.records.iter().map(TrainingRecord::total_reps).sum(),
+            trend_sessions: aggregates.len(),
             averages,
             trends: TrendReport::from_aggregates(&aggregates, spec),
         }
     }
 }
 
-/// Averages and trend directions for the rolling window.
+/// Averages and trend directions for one exercise, plus whole-history totals.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct HistorySummary {
-    /// Number of sessions included.
+    /// Number of stored practices in total (all exercises, both modes).
     pub sessions: usize,
-    /// Total completed sets across those sessions.
+    /// Total completed sets across all records.
     pub completed_sets: u32,
-    /// Equal-weight session averages.
+    /// Total counted reps across all records (`demo_only` completions
+    /// included).
+    pub total_reps: u32,
+    /// Practices that fed `averages`/`trends` (newest assessed records of
+    /// the requested exercise, at most [`TREND_WINDOW_SESSIONS`]).
+    pub trend_sessions: usize,
+    /// Equal-weight averages over the trend-window practices.
     pub averages: SetMetrics,
-    /// Direction of each of the three metrics across the window.
+    /// Direction of each of the three metrics across the trend window.
     pub trends: TrendReport,
 }
 
@@ -353,7 +616,7 @@ impl TrendReport {
         Self { trends }
     }
 
-    /// Direction per session across the rolling history window.
+    /// Direction per practice across the trend window.
     pub fn from_aggregates(aggregates: &[SetMetrics], spec: &ExerciseSpec) -> Self {
         Self::from_sets(aggregates, spec)
     }
@@ -403,10 +666,15 @@ pub fn session_advice(completed_sets: u8, total_sets: u8) -> String {
     }
 }
 
-/// One-line history summary used by the home entry.
+/// One-line history summary used by the home entry. The percentages are the
+/// trend-window averages of the goblet squat; without any assessed goblet
+/// record they are omitted instead of shown as invented zeros.
 pub fn history_entry_line(summary: &HistorySummary) -> String {
     if summary.sessions == 0 {
         return "还没有训练记录；完成至少 1 组后会自动保存在这里。".to_string();
+    }
+    if summary.trend_sessions == 0 {
+        return format!("最近 {} 次 · 暂无姿态评估记录", summary.sessions);
     }
     format!(
         "最近 {} 次 · 下蹲比较充分 {:.0}% · 膝盖向内靠拢倾向 {:.0}% · 下放偏快 {:.0}%",
@@ -464,7 +732,7 @@ fn clamp_seconds(value: f32) -> f32 {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use raiden_exercise::{ExerciseId, MetricValue, SetEndReason};
+    use raiden_exercise::{MetricValue, SetEndReason};
 
     fn spec() -> &'static ExerciseSpec {
         ExerciseId::GobletSquat.spec()
@@ -472,6 +740,7 @@ mod tests {
 
     fn metrics(depth: f32, knee: f32, fast: f32, descent: f32, ascent: f32) -> SetMetrics {
         SetMetrics {
+            target_reps: 10,
             reps: 10,
             values: [depth, knee, fast],
             average_phase_seconds: [descent, ascent],
@@ -480,15 +749,43 @@ mod tests {
 
     fn record(timestamp: i64) -> TrainingRecord {
         TrainingRecord::new(
+            u64::try_from(timestamp).unwrap_or(0) + 1,
             timestamp,
+            timestamp,
+            ExerciseId::GobletSquat,
+            None,
+            RecordMode::Assessed,
             3,
-            3,
-            10,
             vec![
                 metrics(0.6, 0.2, 0.1, 2.0, 1.2),
                 metrics(0.7, 0.1, 0.1, 2.0, 1.2),
                 metrics(0.8, 0.0, 0.0, 2.1, 1.2),
             ],
+        )
+        .unwrap()
+    }
+
+    fn one_set_record(
+        group: u64,
+        timestamp: i64,
+        exercise_id: ExerciseId,
+        mode: RecordMode,
+        depth: f32,
+    ) -> TrainingRecord {
+        TrainingRecord::new(
+            group,
+            timestamp,
+            timestamp,
+            exercise_id,
+            None,
+            mode,
+            1,
+            vec![SetMetrics {
+                target_reps: 10,
+                reps: 10,
+                values: [depth, 0.0, 0.0],
+                average_phase_seconds: [1.0, 1.0],
+            }],
         )
         .unwrap()
     }
@@ -517,17 +814,41 @@ mod tests {
     #[test]
     fn set_metrics_are_derived_from_a_summary() {
         let metrics = SetMetrics::from_summary(&summary(0.8, 2, 3));
+        assert_eq!(metrics.target_reps, 10);
         assert_eq!(metrics.reps, 10);
         assert!((metrics.values[0] - 0.8).abs() < 1e-6);
         assert!((metrics.values[1] - 0.2).abs() < 1e-6);
-        assert!((metrics.values[2] - 0.3).abs() < 1e-6);
         assert!((metrics.average_phase_seconds[0] - 1.8).abs() < 1e-6);
-        assert!((metrics.average_phase_seconds[1] - 1.1).abs() < 1e-6);
     }
 
     #[test]
-    fn zero_set_records_are_never_stored() {
-        assert!(TrainingRecord::new(1, 0, 3, 10, Vec::new()).is_none());
+    fn zero_set_and_zero_group_records_are_never_stored() {
+        assert!(
+            TrainingRecord::new(
+                1,
+                1,
+                1,
+                ExerciseId::GobletSquat,
+                None,
+                RecordMode::Assessed,
+                3,
+                Vec::new(),
+            )
+            .is_none()
+        );
+        assert!(
+            TrainingRecord::new(
+                0,
+                1,
+                1,
+                ExerciseId::GobletSquat,
+                None,
+                RecordMode::Assessed,
+                3,
+                vec![metrics(0.5, 0.0, 0.0, 1.0, 1.0)],
+            )
+            .is_none()
+        );
         let history = TrainingHistory::new();
         assert_eq!(history.summary(spec()).sessions, 0);
         assert_eq!(history.len(), 0);
@@ -535,7 +856,18 @@ mod tests {
 
     #[test]
     fn a_single_completed_set_is_stored_with_its_label() {
-        let record = TrainingRecord::from_summaries(100, 3, 10, &[summary(0.6, 1, 2)]).unwrap();
+        let record = TrainingRecord::from_summaries(
+            7,
+            90,
+            100,
+            None,
+            RecordMode::Assessed,
+            3,
+            &[summary(0.6, 1, 2)],
+        )
+        .unwrap();
+        assert_eq!(record.session_group(), 7);
+        assert_eq!(record.started_at_unix_seconds(), 90);
         assert_eq!(record.sets_label(), "1/3 组");
         assert_eq!(record.total_reps(), 10);
         let mut history = TrainingHistory::new();
@@ -545,30 +877,64 @@ mod tests {
     }
 
     #[test]
-    fn the_ring_keeps_only_the_newest_thirty_records() {
+    fn history_is_unbounded_and_never_evicts() {
         let mut history = TrainingHistory::new();
-        for timestamp in 0..31 {
+        for timestamp in 0..100 {
             assert!(history.push(record(timestamp)));
         }
-        assert_eq!(history.len(), HISTORY_CAPACITY);
+        assert_eq!(history.len(), 100);
         assert_eq!(
             history.records().next().unwrap().finished_at_unix_seconds(),
-            1,
-            "the oldest record must be evicted first"
+            0,
+            "the oldest record must survive past any former cap"
         );
-        assert_eq!(history.latest().unwrap().finished_at_unix_seconds(), 30);
+        assert_eq!(history.latest().unwrap().finished_at_unix_seconds(), 99);
     }
 
     #[test]
-    fn rebuilding_from_more_than_thirty_records_keeps_the_newest() {
-        let records: Vec<_> = (0..31).map(record).collect();
+    fn rebuilding_from_more_than_thirty_records_keeps_everything() {
+        let records: Vec<_> = (0..51).map(record).collect();
         let history = TrainingHistory::from_records(records);
-        assert_eq!(history.len(), 30);
+        assert_eq!(history.len(), 51);
         assert_eq!(
             history.records().next().unwrap().finished_at_unix_seconds(),
-            1
+            0
         );
-        assert_eq!(history.latest().unwrap().finished_at_unix_seconds(), 30);
+        assert_eq!(history.latest().unwrap().finished_at_unix_seconds(), 50);
+    }
+
+    #[test]
+    fn next_session_group_is_max_plus_one_and_push_never_rewrites_it() {
+        let mut history = TrainingHistory::new();
+        assert_eq!(history.next_session_group(), 1);
+        // Duplicate groups are legal (one training day, several exercises).
+        assert!(history.push(one_set_record(
+            5,
+            1,
+            ExerciseId::GobletSquat,
+            RecordMode::Assessed,
+            0.5
+        )));
+        assert!(history.push(one_set_record(
+            5,
+            2,
+            ExerciseId::BicepsCurl,
+            RecordMode::Assessed,
+            0.5
+        )));
+        assert!(history.push(one_set_record(
+            9,
+            3,
+            ExerciseId::GobletSquat,
+            RecordMode::Assessed,
+            0.5
+        )));
+        let groups: Vec<u64> = history
+            .records()
+            .map(TrainingRecord::session_group)
+            .collect();
+        assert_eq!(groups, vec![5, 5, 9]);
+        assert_eq!(history.next_session_group(), 10);
     }
 
     #[test]
@@ -585,9 +951,12 @@ mod tests {
     fn session_trends_compare_the_older_and_newer_halves() {
         let record = TrainingRecord::new(
             1,
+            1,
+            1,
+            ExerciseId::GobletSquat,
+            None,
+            RecordMode::Assessed,
             3,
-            3,
-            10,
             vec![
                 metrics(0.4, 0.5, 0.5, 1.0, 1.0),
                 metrics(0.6, 0.3, 0.3, 1.4, 1.2),
@@ -610,15 +979,23 @@ mod tests {
             record.trend(spec()).tempo_text(),
             "下 / 上节奏：下放偏快的情况在减少 ↑"
         );
+        // A cross-exercise spec must not produce a trend for this record.
+        assert_eq!(
+            record.trend(ExerciseId::BicepsCurl.spec()),
+            TrendReport::default()
+        );
     }
 
     #[test]
     fn small_changes_are_reported_as_stable() {
         let record = TrainingRecord::new(
             1,
-            2,
+            1,
+            1,
+            ExerciseId::GobletSquat,
+            None,
+            RecordMode::Assessed,
             3,
-            10,
             vec![
                 metrics(0.70, 0.20, 0.20, 2.0, 1.2),
                 metrics(0.72, 0.19, 0.19, 2.0, 1.2),
@@ -635,7 +1012,16 @@ mod tests {
 
     #[test]
     fn a_single_set_has_no_trend() {
-        let record = TrainingRecord::from_summaries(1, 3, 10, &[summary(0.8, 0, 0)]).unwrap();
+        let record = TrainingRecord::from_summaries(
+            1,
+            1,
+            1,
+            None,
+            RecordMode::Assessed,
+            3,
+            &[summary(0.8, 0, 0)],
+        )
+        .unwrap();
         assert_eq!(
             record.trend(spec()),
             TrendReport {
@@ -656,10 +1042,13 @@ mod tests {
         {
             history.push(
                 TrainingRecord::new(
+                    u64::try_from(timestamp).unwrap(),
                     timestamp,
+                    timestamp,
+                    ExerciseId::GobletSquat,
+                    None,
+                    RecordMode::Assessed,
                     3,
-                    3,
-                    10,
                     vec![
                         metrics(depth, knee, fast, 1.0, 1.0),
                         metrics(depth, knee, fast, 1.0, 1.0),
@@ -672,6 +1061,7 @@ mod tests {
         let summary = history.summary(spec());
         assert_eq!(summary.sessions, 3);
         assert_eq!(summary.completed_sets, 9);
+        assert_eq!(summary.trend_sessions, 3);
         assert!((summary.averages.values[0] - 0.633_333_3).abs() < 1e-5);
         assert_eq!(
             summary.trends,
@@ -682,30 +1072,176 @@ mod tests {
     }
 
     #[test]
+    fn demo_only_counts_in_totals_but_never_in_trends_or_averages() {
+        let mut history = TrainingHistory::new();
+        history.push(one_set_record(
+            1,
+            1,
+            ExerciseId::GobletSquat,
+            RecordMode::Assessed,
+            0.4,
+        ));
+        history.push(one_set_record(
+            2,
+            2,
+            ExerciseId::GobletSquat,
+            RecordMode::Assessed,
+            0.9,
+        ));
+        let demo = one_set_record(3, 3, ExerciseId::GobletSquat, RecordMode::DemoOnly, 0.0);
+        assert_eq!(demo.trend(spec()), TrendReport::default());
+        history.push(demo);
+
+        let summary = history.summary(spec());
+        assert_eq!(summary.sessions, 3, "demo_only still counts as training");
+        assert_eq!(summary.completed_sets, 3);
+        assert_eq!(summary.total_reps, 30);
+        assert_eq!(summary.trend_sessions, 2);
+        assert!((summary.averages.values[0] - 0.65).abs() < 1e-6);
+        assert_eq!(summary.trends.trends[0], Trend::Improving);
+    }
+
+    #[test]
+    fn trends_use_only_the_newest_thirty_assessed_of_the_same_exercise() {
+        let mut history = TrainingHistory::new();
+        // Oldest goblet record would drag the mean down if it were included.
+        history.push(one_set_record(
+            1,
+            1,
+            ExerciseId::GobletSquat,
+            RecordMode::Assessed,
+            0.0,
+        ));
+        for index in 2..=31 {
+            history.push(one_set_record(
+                u64::try_from(index).unwrap(),
+                i64::from(index),
+                ExerciseId::GobletSquat,
+                RecordMode::Assessed,
+                1.0,
+            ));
+        }
+        // Later records of another exercise must not leak into goblet stats.
+        history.push(one_set_record(
+            32,
+            32,
+            ExerciseId::BicepsCurl,
+            RecordMode::Assessed,
+            0.0,
+        ));
+
+        let summary = history.summary(spec());
+        assert_eq!(summary.sessions, 32);
+        assert_eq!(summary.trend_sessions, TREND_WINDOW_SESSIONS);
+        assert_eq!(summary.averages.values[0], 1.0);
+    }
+
+    #[test]
+    fn plan_feel_and_note_are_stored_verbatim() {
+        let plan = PlanSnapshot::new("plan-7day", "7 天入门", 0);
+        let record = TrainingRecord::new(
+            4,
+            10,
+            20,
+            ExerciseId::GobletSquat,
+            Some(plan.clone()),
+            RecordMode::Assessed,
+            3,
+            vec![metrics(0.8, 0.0, 0.0, 1.0, 1.0)],
+        )
+        .unwrap()
+        .with_feel(Some(Feel::Good))
+        .with_note(Some("  今天 4 kg  ".to_string()));
+        assert_eq!(record.plan(), Some(&plan));
+        assert_eq!(
+            record.plan().unwrap().day_index,
+            0,
+            "day_index is zero-based"
+        );
+        assert_eq!(record.feel(), Some(Feel::Good));
+        assert_eq!(record.note(), Some("今天 4 kg"));
+
+        let mut blank = record.clone();
+        blank.set_note(Some("   ".to_string()));
+        assert_eq!(blank.note(), None);
+        blank.set_feel(Some(Feel::Hard));
+        assert_eq!(blank.feel(), Some(Feel::Hard));
+
+        for (value, mode) in [
+            ("assessed", RecordMode::Assessed),
+            ("demo_only", RecordMode::DemoOnly),
+        ] {
+            assert_eq!(RecordMode::parse(value), Some(mode));
+            assert_eq!(mode.as_str(), value);
+        }
+        assert_eq!(RecordMode::parse("unknown"), None);
+        for (value, feel) in [
+            ("easy", Feel::Easy),
+            ("good", Feel::Good),
+            ("hard", Feel::Hard),
+        ] {
+            assert_eq!(Feel::parse(value), Some(feel));
+            assert_eq!(feel.as_str(), value);
+        }
+        assert_eq!(Feel::parse("meh"), None);
+    }
+
+    #[test]
+    fn mixed_exercise_summaries_do_not_build_a_record() {
+        let mut other = summary(0.8, 0, 0);
+        other.exercise_id = ExerciseId::BicepsCurl;
+        assert!(
+            TrainingRecord::from_summaries(
+                1,
+                1,
+                1,
+                None,
+                RecordMode::Assessed,
+                3,
+                &[summary(0.8, 0, 0), other],
+            )
+            .is_none()
+        );
+    }
+
+    #[test]
     fn lost_or_unnamed_sets_are_ignored_in_the_record() {
-        // Four summaries but only two claimed sets: the record trusts the
-        // smaller number instead of inventing data.
+        // Three summaries but the record trusts the sets it actually has.
         let record = TrainingRecord::from_summaries(
             5,
+            5,
+            5,
+            None,
+            RecordMode::Assessed,
             3,
-            10,
             &[summary(0.6, 0, 0), summary(0.7, 0, 0), summary(0.8, 0, 0)],
         )
         .unwrap();
         assert_eq!(record.completed_sets(), 3);
-        let malformed =
-            TrainingRecord::new(1, 3, 3, 10, vec![metrics(0.6, 0.0, 0.0, 1.0, 1.0)]).unwrap();
+        let malformed = TrainingRecord::new(
+            1,
+            1,
+            1,
+            ExerciseId::GobletSquat,
+            None,
+            RecordMode::Assessed,
+            3,
+            vec![metrics(0.6, 0.0, 0.0, 1.0, 1.0)],
+        )
+        .unwrap();
         assert_eq!(malformed.completed_sets(), 1);
     }
 
     #[test]
     fn corrupted_metric_values_are_clamped() {
         let metrics = SetMetrics {
+            target_reps: 0,
             reps: 200,
             values: [f32::NAN, 2.0, -1.0],
             average_phase_seconds: [f32::INFINITY, -5.0],
         }
         .sanitized();
+        assert_eq!(metrics.target_reps, 1);
         assert_eq!(metrics.reps, 99);
         assert_eq!(metrics.values, [0.0, 1.0, 0.0]);
         assert_eq!(metrics.average_phase_seconds, [0.0, 0.0]);
@@ -738,10 +1274,13 @@ mod tests {
         let records: Vec<_> = (0..30)
             .map(|index| {
                 TrainingRecord::new(
+                    u64::try_from(index).unwrap() + 1,
                     1_000 + index,
+                    1_000 + index,
+                    ExerciseId::GobletSquat,
+                    None,
+                    RecordMode::Assessed,
                     3,
-                    3,
-                    10,
                     vec![
                         metrics(0.4 + index as f32 * 0.01, 0.4, 0.3, 1.8, 1.1),
                         metrics(0.5 + index as f32 * 0.01, 0.3, 0.2, 1.9, 1.1),

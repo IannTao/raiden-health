@@ -39,10 +39,10 @@ raiden-app::SummaryState / Summary / Home / History
 | 追加 | `TrainingHistory::push` 追加到队尾 |
 | 淘汰 | **不自动淘汰**；只由用户单条删除或按筛选批量删除 |
 | 写入门槛 | 每个动作练习 `completed_sets >= 1` 才构造 `TrainingRecord`；0 组退出返回 `None`，不写内存也不写盘 |
-| 分组 | 同一次训练日的多条记录共享自增 `session_group`；历史页默认折叠，趋势仍按单条记录取点 |
+| 分组 | 同一次训练日的多条记录共享 `session_group`，由调用方在训练日开始时用 `TrainingHistory::next_session_group()` 分配一次并复用；`push` 不改写已分配值，0 为无效并拒绝。重复 group 合法（同一训练日多动作）。历史页默认折叠，趋势仍按单条记录取点 |
 | 重启恢复 | 读取时按 `finished_at_unix_seconds` 升序重建，再走同一个 `push`，顺序与运行时一致 |
 | 损坏回退 | 缺失/不可读/非法 JSON/未知版本 → 空历史 + 对应 `LoadStatus`；单条无效记录被丢弃并计入 `dropped`；原文件保留为 `.corrupt.bak`，最多 3 份 |
-| 版本迁移 | 读 v1 记录：`exercise_id = goblet_squat`、`mode = assessed`、`session_group` 按时间顺序生成、`plan / feel / note` 为空；下一次正常保存写 v2 |
+| 版本迁移 | 读 v1 记录：`exercise_id = goblet_squat`、`mode = assessed`、`session_group` 按 `finished_at` 升序（同时间戳保持文件原序）生成 1..n、一条一个 group，`started_at = finished_at`、`plan / feel / note` 为空；下一次正常保存写 v2 |
 | 原子写 | 同目录临时文件 + `sync_all` + 改名，失败只影响持久化，不阻断当前操作 |
 
 `TrainingRecord` v2 保存：
@@ -126,6 +126,16 @@ delta <= -0.05  → 略有回落
 - `5.693 s` 来自提交的 `benchmarks/squat/standard.frames.json`：一段 86 帧、15 FPS 的完整标准 rep，10 次循环实测 56.93 s。集成测试 `session_timing` 把该清单逐帧喂给真实 `SquatAnalyzer`，用 `SetEnded` 时间戳复核单组时长，再套用示范/休息/站位常数。
 - 该模型不含用户手动「+15 秒」延长休息、暂停、或额外停留首页的时间；这些属于用户选择，不计入“默认节奏”。
 - GUI 短流程另有实测记录，误差来源与机器信息写在 `docs/validation/mvp-7/README.md`。
+
+## #23 实施备注（2026-12-10）
+
+- `HISTORY_CAPACITY` 已移除：`TrainingHistory` 无上限追加、永不淘汰；31 / 50 / 100 条写入后全部可读有测试覆盖。趋势窗口仍是每动作最近 30 次 `assessed` 记录——那是展示窗口，不是存储上限。
+- 趋势与总量的口径已在 `raiden-history` 查询层分开（UI 留 #32/#33）：`HistorySummary` 的 `sessions / completed_sets / total_reps` 统计全部记录（所有动作、两种模式，`demo_only` 照常计数）；`averages / trends` 只取目标动作最近 30 次 `assessed` 记录，`demo_only` 与其他动作永不进入。
+- `sets[]` 落盘为 `{target_reps, reps, values[3], average_phase_seconds[2]}`，指标按该记录 `exercise_id` 的 `ExerciseSpec` 顺序解释；`demo_only` 的 sets 保存 target/reps 与三项零指标，靠 `mode` 排除出趋势。`completed_sets` 由 sets 长度导出，读取时以持久化计数、目标组数、实际 sets 三者中最小者为准。
+- `started_at_unix_seconds` 为必填非 optional，由 app 在会话开始时打戳传入；v1 迁移填 `started = finished`。`plan.day_index` 存 0 起始序号，UI 展示时 +1。
+- `session_group` 由调用方分配（见上表分组行）：app 在一次训练开始/结束写盘时用 `next_session_group()` 取值，多动作训练日由 #45 的 flow 在训练日开始时取一次、整日复用；push 不得自动改写；读取时 group 为 0 按单条损坏丢弃，重复 group 合法保留。
+- 迁移夹具 `crates/raiden-store/tests/fixtures/history-v1.json` 由 #23 之前的 v1 `save_history` 代码（`ff84c14`）实际生成后改名留存，文件内三条记录的时间序与文件序不同，用于证明 group 按时间而非文件顺序生成。
+- 损坏处理：逐条解析 `records` 数组，单条类型/语义损坏只丢该条并计数；整体不可解析或未知版本时移为 `history.json.corrupt.bak`（最近 3 份轮转）并返回空历史。原子写为同目录临时文件 + `sync_all` + 改名，残缺临时文件不会成为正式文件（有测试）。
 
 ## Consequences
 

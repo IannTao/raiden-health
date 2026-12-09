@@ -13,7 +13,7 @@ pub fn run() {
     let store = SessionStore::open_default();
     let store_path = store.path().display().to_string();
     let outcome = store.load();
-    let app_session = AppSession::from_snapshot(outcome.session);
+    let app_session = AppSession::from_snapshot(outcome.session.clone());
     let initial_screen = std::env::var("RAIDEN_START_SCREEN")
         .ok()
         .and_then(|value| match value.as_str() {
