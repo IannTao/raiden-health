@@ -1,6 +1,7 @@
 use bevy::prelude::*;
 
 mod demonstration;
+mod history;
 mod home;
 mod rest;
 mod safety_gate;
@@ -78,6 +79,7 @@ impl Screen {
 pub fn plugin(app: &mut App) {
     safety_gate::plugin(app);
     home::plugin(app);
+    history::plugin(app);
     skeleton::plugin(app);
     demonstration::plugin(app);
     station_check::plugin(app);

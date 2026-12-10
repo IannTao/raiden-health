@@ -19,12 +19,15 @@ pub const SIDEBAR_WIDTH: f32 = 216.0;
 
 /// Spawns the shell plus a scrollable content column, then lets `build` fill
 /// the content. The whole tree despawns when `screen` exits.
+///
+/// Returns the root entity so callers that rebuild their content in place can
+/// despawn exactly one page tree without touching the rest of the UI.
 pub fn spawn_page(
     commands: &mut Commands,
     active: NavSection,
     screen: Screen,
     build: impl FnOnce(&mut ChildSpawnerCommands<'_>),
-) {
+) -> Entity {
     debug_assert!(
         screen.shows_shell(),
         "only navigation pages may spawn the shell"
@@ -71,7 +74,8 @@ pub fn spawn_page(
                     })
                     .with_children(build);
             });
-        });
+        })
+        .id()
 }
 
 fn sidebar(active: NavSection) -> impl Bundle {
