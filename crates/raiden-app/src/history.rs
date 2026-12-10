@@ -95,7 +95,9 @@ pub fn update_record(
     persist_history(history, store)
 }
 
-fn persist_history(history: &TrainingHistory, store: &SessionStoreResource) -> HistoryWrite {
+/// Writes the whole history atomically after an edit, delete or other local
+/// mutation made on the history page.
+pub fn persist_history(history: &TrainingHistory, store: &SessionStoreResource) -> HistoryWrite {
     match store.0.save_history(history) {
         Ok(()) => HistoryWrite::Saved,
         Err(error) => {
@@ -220,5 +222,67 @@ mod tests {
             )
             .is_none()
         );
+    }
+
+    #[test]
+    fn deleting_one_record_survives_a_restart_and_keeps_the_rest() {
+        let directory = tempdir().unwrap();
+        let store = SessionStoreResource(SessionStore::new(directory.path().join("session.json")));
+        let mut history = TrainingHistory::new();
+        save_record(&mut history, &store, record(10, 2));
+        save_record(&mut history, &store, record(20, 3));
+
+        let key = history.latest().unwrap().key();
+        assert!(history.remove(key));
+        assert_eq!(persist_history(&history, &store), HistoryWrite::Saved);
+
+        let restarted = load_history(&store.0);
+        assert_eq!(restarted.len(), 1);
+        assert_eq!(restarted.latest().unwrap().finished_at_unix_seconds(), 10);
+        assert_eq!(
+            restarted
+                .summary(raiden_exercise::ExerciseId::GobletSquat.spec())
+                .completed_sets,
+            2,
+            "statistics recompute from the remaining records"
+        );
+    }
+
+    #[test]
+    fn deleting_the_current_filter_only_removes_matching_records() {
+        let directory = tempdir().unwrap();
+        let store = SessionStoreResource(SessionStore::new(directory.path().join("session.json")));
+        let mut history = TrainingHistory::new();
+        save_record(&mut history, &store, record(10, 2));
+        let mut curl = TrainingRecord::new(
+            2,
+            20,
+            20,
+            ExerciseId::BicepsCurl,
+            None,
+            RecordMode::Assessed,
+            1,
+            vec![SetMetrics {
+                target_reps: 10,
+                reps: 10,
+                values: [0.8, 0.1, 0.0],
+                average_phase_seconds: [1.9, 1.1],
+            }],
+        )
+        .unwrap();
+        curl.set_note(Some("保留这条".to_string()));
+        save_record(&mut history, &store, curl);
+        save_record(&mut history, &store, record(30, 3));
+
+        let removed =
+            history.remove_where(|record| record.exercise_id() == ExerciseId::GobletSquat);
+        assert_eq!(removed, 2);
+        assert_eq!(persist_history(&history, &store), HistoryWrite::Saved);
+
+        let restarted = load_history(&store.0);
+        assert_eq!(restarted.len(), 1);
+        let kept = restarted.latest().unwrap();
+        assert_eq!(kept.exercise_id(), ExerciseId::BicepsCurl);
+        assert_eq!(kept.note(), Some("保留这条"));
     }
 }
