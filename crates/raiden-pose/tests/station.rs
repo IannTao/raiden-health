@@ -149,6 +149,21 @@ fn ready_state_relocks_when_the_person_leaves() {
 }
 
 #[test]
+fn reset_discards_the_hold_and_requires_the_full_hold_again() {
+    let mut check = StationCheck::default();
+    let pose = synthetic_pose(0.0);
+    assert!(!check.update(ms(0), Some(&pose)).is_ready());
+    assert!(check.update(ms(1_500), Some(&pose)).is_ready());
+
+    // Cancelling the countdown calls reset: the body is still in frame, but
+    // the stored 1.5 seconds no longer count.
+    check.reset();
+    assert!(!check.update(ms(2_000), Some(&pose)).is_ready());
+    assert!(!check.update(ms(3_499), Some(&pose)).is_ready());
+    assert!(check.update(ms(3_500), Some(&pose)).is_ready());
+}
+
+#[test]
 fn non_monotonic_timestamps_restart_rather_than_reusing_stale_time() {
     let mut check = StationCheck::default();
     let pose = synthetic_pose(0.0);

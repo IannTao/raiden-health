@@ -21,7 +21,7 @@ use raiden_flow::{FlowConfig, FlowEvent, FlowMachine, FlowPrompt, SaveStatus, St
 use raiden_history::{Feel, TrainingRecord};
 use raiden_pose::Pose;
 use raiden_squat::SquatConfig;
-use raiden_voice::CuePriority;
+use raiden_voice::{CuePriority, SpeechPriority};
 
 use crate::history::{SummaryState, TrainingHistoryResource, now_unix_seconds, save_record};
 use crate::pose::PoseRuntime;
@@ -54,6 +54,23 @@ pub struct PendingLiveCue {
     pub issue: LiveIssue,
     pub priority: CuePriority,
     pub detected_at: Instant,
+}
+
+/// A spoken prompt produced by the station countdown. It goes through the same
+/// arbiter as every other cue, so a dropped countdown number is never replayed.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PendingVoice {
+    pub text: String,
+    pub priority: SpeechPriority,
+}
+
+fn countdown_number_zh(seconds: u8) -> String {
+    match seconds {
+        1 => "一".to_string(),
+        2 => "二".to_string(),
+        3 => "三".to_string(),
+        other => other.to_string(),
+    }
 }
 
 #[derive(Debug, Default)]
@@ -123,11 +140,7 @@ impl LiveCueRuntime {
                 Some(PendingLiveCue {
                     text: cue.text,
                     issue: cue.issue,
-                    priority: if cue.issue == LiveIssue::FullBodyLost {
-                        CuePriority::Critical
-                    } else {
-                        CuePriority::Normal
-                    },
+                    priority: cue.issue.speech_priority(),
                     detected_at: Instant::now(),
                 })
             }
@@ -167,6 +180,10 @@ pub struct WorkoutState {
     depth: f32,
     live: LiveCueRuntime,
     pending_cue: Option<PendingLiveCue>,
+    pending_voice: Option<PendingVoice>,
+    /// Whether a locked station starts the automatic countdown. Read from the
+    /// local session configuration (#26); `false` keeps manual click-to-start.
+    auto_countdown: bool,
     /// Wall-clock start of the current session, stamped by the app layer
     /// (gameplay never reads it); `None` until the first workout screen.
     started_at_unix_seconds: Option<i64>,
@@ -204,6 +221,8 @@ impl Default for WorkoutState {
             depth: 0.0,
             live: LiveCueRuntime::default(),
             pending_cue: None,
+            pending_voice: None,
+            auto_countdown: true,
             started_at_unix_seconds: None,
             finalized: false,
             demo_review_requested: false,
@@ -216,23 +235,35 @@ impl WorkoutState {
     /// analyzer is created when the workout screen is entered.
     #[cfg(test)]
     pub fn begin_session(&mut self, target_reps: u8, rest_seconds: u16) {
-        self.begin_quick_start(QuickStart::new(
-            ExerciseId::GobletSquat,
-            DEFAULT_SETS,
-            target_reps,
-            rest_seconds,
-        ));
+        // Most flow tests exercise set/rest rules directly; the automatic
+        // countdown has its own tests.
+        self.begin_quick_start_with(
+            QuickStart::new(
+                ExerciseId::GobletSquat,
+                DEFAULT_SETS,
+                target_reps,
+                rest_seconds,
+            ),
+            false,
+        );
     }
 
-    /// Starts a fresh practice from the home quick-start card, carrying its
-    /// exercise, set count, target reps and rest into the flow.
-    pub fn begin_quick_start(&mut self, quick_start: QuickStart) {
+    /// Starts a fresh practice and chooses whether a locked station starts the
+    /// automatic countdown (`true`) or waits for the user to click start
+    /// (`false`). The switch comes from the local training settings (#26).
+    pub fn begin_quick_start_with(&mut self, quick_start: QuickStart, auto_countdown: bool) {
         self.exercise_id = quick_start.exercise();
-        self.flow = Some(FlowMachine::new(FlowConfig::new(
+        self.auto_countdown = auto_countdown;
+        let config = FlowConfig::new(
             quick_start.sets(),
             quick_start.target_reps(),
             quick_start.rest_seconds(),
-        )));
+        );
+        self.flow = Some(FlowMachine::new(if auto_countdown {
+            config.with_auto_countdown()
+        } else {
+            config
+        }));
         self.analyzer = None;
         self.guidance = None;
         self.started_at_unix_seconds = None;
@@ -292,16 +323,29 @@ impl WorkoutState {
         prompts
     }
 
-    /// Maps the machine's voice/prompt events onto the existing log lines.
-    /// The current UI renders stage state directly, so this is the only
-    /// consumer of the prompt stream; a later voice issue can forward the
-    /// rest reminders and rep milestones without touching the flow.
-    fn log_prompts(&self, prompts: &[FlowPrompt]) {
+    /// Maps the machine's prompt events onto log lines and the station voice
+    /// queue. Rest reminders and rep milestones stay log-only in #26; the
+    /// priority table already has their final slots (#28).
+    fn log_prompts(&mut self, prompts: &[FlowPrompt]) {
         for prompt in prompts {
             match prompt {
                 FlowPrompt::DemonstrationFinished | FlowPrompt::RepCounted { .. } => {}
                 FlowPrompt::CountdownStarted { seconds } => {
                     info!("站位已锁定：{seconds} 秒后自动开始跟练");
+                    // Short on purpose: the next countdown number arrives one
+                    // second later and the arbiter never queues, so a long
+                    // opening sentence would silence the rest of the count.
+                    self.pending_voice = Some(PendingVoice {
+                        text: format!("准备，{}", countdown_number_zh(*seconds)),
+                        priority: SpeechPriority::StationGuidance,
+                    });
+                }
+                FlowPrompt::CountdownSecond { remaining_seconds } => {
+                    info!("自动倒数：还剩 {remaining_seconds} 秒");
+                    self.pending_voice = Some(PendingVoice {
+                        text: countdown_number_zh(*remaining_seconds),
+                        priority: SpeechPriority::StationGuidance,
+                    });
                 }
                 FlowPrompt::CountdownCancelled => info!("倒数已取消，回到站位自检"),
                 FlowPrompt::TrainingStarted { set, target_reps } => info!(
@@ -369,9 +413,75 @@ impl WorkoutState {
         std::mem::take(&mut self.demo_review_requested)
     }
 
-    /// The station check unlocked and the user started the current set.
+    /// The station check unlocked. In the default configuration this starts
+    /// the automatic three-second countdown; in manual mode it starts the set
+    /// directly.
     pub fn mark_station_ready(&mut self) {
         self.send(FlowEvent::StationLocked);
+    }
+
+    /// Whether the automatic countdown is enabled for this practice.
+    pub fn auto_countdown(&self) -> bool {
+        self.auto_countdown
+    }
+
+    /// Whether the machine is currently in the automatic countdown stage.
+    pub fn is_counting_down(&self) -> bool {
+        self.stage() == Some(Stage::Countdown)
+    }
+
+    /// Time left on the automatic countdown.
+    pub fn countdown_remaining(&self) -> Duration {
+        self.flow
+            .as_ref()
+            .map_or(Duration::ZERO, FlowMachine::countdown_remaining)
+    }
+
+    /// Whole seconds left on the countdown, rounded up for display.
+    pub fn countdown_seconds(&self) -> u8 {
+        let millis = self.countdown_remaining().as_millis();
+        millis
+            .div_ceil(1_000)
+            .min(u128::from(u8::MAX))
+            .try_into()
+            .unwrap_or(u8::MAX)
+    }
+
+    /// Advances the automatic countdown. Returns `true` when it reached zero
+    /// and the stage is now training.
+    pub fn tick_countdown(&mut self, delta: Duration) -> bool {
+        if !self.is_counting_down() {
+            return false;
+        }
+        self.send(FlowEvent::CountdownTick(delta));
+        !self.is_counting_down()
+    }
+
+    /// `Space` or the on-screen cancel button during the countdown. Returns to
+    /// the station check; the caller must also reset the pose hold so the full
+    /// 1.5 seconds are accumulated again.
+    pub fn cancel_countdown(&mut self) -> bool {
+        if !self.is_counting_down() {
+            return false;
+        }
+        self.send(FlowEvent::CountdownCancelled);
+        self.pending_voice = None;
+        true
+    }
+
+    /// Required keypoints left the frame during the countdown.
+    pub fn station_lost(&mut self) -> bool {
+        if !self.is_counting_down() {
+            return false;
+        }
+        self.send(FlowEvent::StationLost);
+        self.pending_voice = None;
+        true
+    }
+
+    /// Voice prompt for the station screen, if any.
+    pub fn take_pending_voice(&mut self) -> Option<PendingVoice> {
+        self.pending_voice.take()
     }
 
     /// Creates the analyzer for the current set. Safe to call every time the
@@ -393,6 +503,7 @@ impl WorkoutState {
         self.reps = 0;
         self.depth = 0.0;
         self.pending_cue = None;
+        self.pending_voice = None;
         self.live.reset();
     }
 
@@ -669,6 +780,7 @@ impl WorkoutState {
         }
         self.send(FlowEvent::Pause);
         self.pending_cue = None;
+        self.pending_voice = None;
         self.live.clear();
     }
 
@@ -691,6 +803,7 @@ impl WorkoutState {
     pub fn stop(&mut self) {
         self.send(FlowEvent::EndSession);
         self.pending_cue = None;
+        self.pending_voice = None;
         self.live.clear();
         self.analyzer = None;
         self.guidance = None;
@@ -790,7 +903,7 @@ fn prepare_demonstration(
     }
     if state.flow.is_none() {
         let quick = launch.take_or(session.quick_start());
-        state.begin_quick_start(quick);
+        state.begin_quick_start_with(quick, session.auto_countdown());
         state.mark_session_started(now_unix_seconds());
         // 自动跳过策略: the freshly opened practice leaves the demonstration
         // stage immediately, so `drive_flow_screen` routes to the station
@@ -808,7 +921,7 @@ fn prepare_station(
 ) {
     if state.flow.is_none() {
         let quick = launch.take_or(session.quick_start());
-        state.begin_quick_start(quick);
+        state.begin_quick_start_with(quick, session.auto_countdown());
     }
     // A direct station entry (developer switch or a fresh session) skips the
     // demonstration without touching completed sets.
@@ -825,12 +938,15 @@ fn prepare_workout(
 ) {
     if state.flow.is_none() {
         let quick = launch.take_or(session.quick_start());
-        state.begin_quick_start(quick);
+        state.begin_quick_start_with(quick, session.auto_countdown());
     }
     if state.stage() == Some(Stage::Demonstration) {
         state.finish_demonstration();
     }
-    if state.stage() == Some(Stage::StationCheck) {
+    // Manual mode: a direct workout-screen entry still needs the explicit
+    // start. In automatic mode the countdown belongs to the station screen,
+    // which keeps the camera preview and the reference frame visible.
+    if state.stage() == Some(Stage::StationCheck) && !state.auto_countdown() {
         state.mark_station_ready();
     }
     state.mark_session_started(now_unix_seconds());
@@ -909,8 +1025,10 @@ fn drive_flow_screen(
     }
     let target = match stage {
         Stage::Demonstration => Screen::Demonstration,
-        Stage::StationCheck => Screen::StationCheck,
-        Stage::Countdown | Stage::Training => Screen::WorkoutPreview,
+        // The countdown stays on the station screen so the preview, the human
+        // reference frame and the out-of-frame cancel keep working.
+        Stage::StationCheck | Stage::Countdown => Screen::StationCheck,
+        Stage::Training => Screen::WorkoutPreview,
         Stage::Rest => Screen::Rest,
         Stage::AwaitingSave => return,
         Stage::Summary => Screen::Summary,
@@ -1147,7 +1265,7 @@ mod tests {
             .take_pending_cue()
             .expect("full-body loss must create a cue");
         assert_eq!(cue.issue, LiveIssue::FullBodyLost);
-        assert_eq!(cue.priority, CuePriority::Critical);
+        assert_eq!(cue.priority, CuePriority::Emergency);
 
         // Consecutive frames must not stack a second cue.
         state.advance(Duration::from_millis(700), None, false);
@@ -1226,9 +1344,67 @@ mod tests {
     }
 
     #[test]
+    fn the_countdown_setting_switches_between_automatic_and_manual_start() {
+        let quick = QuickStart::new(ExerciseId::GobletSquat, 3, 10, 60);
+
+        let mut automatic = WorkoutState::default();
+        automatic.begin_quick_start_with(quick, true);
+        automatic.finish_demonstration();
+        automatic.mark_station_ready();
+        assert_eq!(automatic.stage(), Some(Stage::Countdown));
+        assert_eq!(automatic.countdown_seconds(), 3);
+        let voice = automatic
+            .take_pending_voice()
+            .expect("the countdown must speak through the arbiter");
+        assert_eq!(voice.priority, SpeechPriority::StationGuidance);
+        assert!(voice.text.contains('三'));
+        assert!(!automatic.tick_countdown(Duration::from_secs(2)));
+        assert!(automatic.tick_countdown(Duration::from_secs(1)));
+        assert_eq!(automatic.stage(), Some(Stage::Training));
+
+        let mut manual = WorkoutState::default();
+        manual.begin_quick_start_with(quick, false);
+        manual.finish_demonstration();
+        manual.mark_station_ready();
+        assert_eq!(
+            manual.stage(),
+            Some(Stage::Training),
+            "manual mode never inserts a countdown"
+        );
+        assert!(manual.take_pending_voice().is_none());
+        assert!(!manual.tick_countdown(Duration::from_secs(1)));
+    }
+
+    #[test]
+    fn cancelling_the_countdown_returns_to_the_station_without_resuming() {
+        let mut state = WorkoutState::default();
+        state.begin_quick_start_with(QuickStart::new(ExerciseId::GobletSquat, 3, 10, 60), true);
+        state.finish_demonstration();
+        state.mark_station_ready();
+        state.tick_countdown(Duration::from_secs(1));
+        assert_eq!(state.countdown_seconds(), 2);
+        assert!(state.take_pending_voice().is_some());
+
+        assert!(state.cancel_countdown());
+        assert_eq!(state.stage(), Some(Stage::StationCheck));
+        assert_eq!(state.countdown_remaining(), Duration::ZERO);
+        assert!(!state.cancel_countdown(), "nothing is left to cancel");
+
+        // A fresh lock starts the whole three seconds again, not the remaining
+        // two, and the cancelled voice prompt is not replayed.
+        state.mark_station_ready();
+        assert_eq!(state.countdown_seconds(), 3);
+        assert!(
+            state
+                .take_pending_voice()
+                .is_some_and(|voice| voice.text.contains('三'))
+        );
+    }
+
+    #[test]
     fn quick_start_parameters_reach_the_flow() {
         let mut state = WorkoutState::default();
-        state.begin_quick_start(QuickStart::new(ExerciseId::GobletSquat, 4, 11, 75));
+        state.begin_quick_start_with(QuickStart::new(ExerciseId::GobletSquat, 4, 11, 75), false);
         assert_eq!(state.stage(), Some(Stage::Demonstration));
         state.finish_demonstration();
         assert_eq!(state.total_sets(), 4);
@@ -1249,7 +1425,7 @@ mod tests {
 
         let chosen = launch.take_or(home_default);
         let mut state = WorkoutState::default();
-        state.begin_quick_start(chosen);
+        state.begin_quick_start_with(chosen, false);
         assert_eq!(state.total_sets(), 5);
         assert_eq!(state.target_reps(), 12);
         assert_eq!(state.rest_seconds(), 85);
@@ -1263,11 +1439,11 @@ mod tests {
 
     #[test]
     fn the_skip_strategy_leaves_the_demonstration_for_the_station_check() {
-        // `prepare_demonstration` there calls `begin_quick_start` followed by
+        // `prepare_demonstration` starts the flow and then calls
         // `skip_demonstration`; the result must be the station check, and
         // nothing about the stored strategy changes here.
         let mut state = WorkoutState::default();
-        state.begin_quick_start(QuickStart::new(ExerciseId::GobletSquat, 3, 10, 60));
+        state.begin_quick_start_with(QuickStart::new(ExerciseId::GobletSquat, 3, 10, 60), false);
         assert_eq!(state.stage(), Some(Stage::Demonstration));
         state.skip_demonstration();
         assert_eq!(state.stage(), Some(Stage::StationCheck));
@@ -1277,7 +1453,7 @@ mod tests {
     #[test]
     fn reopening_the_demonstration_requests_one_full_review() {
         let mut state = WorkoutState::default();
-        state.begin_quick_start(QuickStart::new(ExerciseId::GobletSquat, 3, 10, 60));
+        state.begin_quick_start_with(QuickStart::new(ExerciseId::GobletSquat, 3, 10, 60), false);
         state.finish_demonstration();
         assert_eq!(state.stage(), Some(Stage::StationCheck));
         state.review_demonstration();

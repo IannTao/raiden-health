@@ -394,8 +394,14 @@ fn a_configured_countdown_ticks_cancels_and_pauses() {
     assert_eq!(flow.countdown_remaining(), at(3_000));
     assert_eq!(prompts, vec![FlowPrompt::CountdownStarted { seconds: 3 }]);
 
-    flow.handle(at(2_000), FlowEvent::CountdownTick(at(1_000)));
+    let prompts = flow.handle(at(2_000), FlowEvent::CountdownTick(at(1_000)));
     assert_eq!(flow.countdown_remaining(), at(2_000));
+    assert_eq!(
+        prompts,
+        vec![FlowPrompt::CountdownSecond {
+            remaining_seconds: 2
+        }]
+    );
 
     flow.handle(at(2_500), FlowEvent::Pause);
     flow.handle(at(4_500), FlowEvent::CountdownTick(at(1_000)));
@@ -424,6 +430,67 @@ fn a_configured_countdown_ticks_cancels_and_pauses() {
     let prompts = flow.handle(at(500), FlowEvent::StationLost);
     assert_stage(&flow, Stage::StationCheck);
     assert_eq!(prompts, vec![FlowPrompt::CountdownCancelled]);
+}
+
+#[test]
+fn the_three_second_countdown_counts_down_and_starts_training() {
+    let mut flow = FlowMachine::new(FlowConfig::new(1, 10, 60).with_auto_countdown());
+    flow.handle(at(0), FlowEvent::DemonstrationFinished);
+    let prompts = flow.handle(at(1_500), FlowEvent::StationLocked);
+    assert_stage(&flow, Stage::Countdown);
+    assert_eq!(prompts, vec![FlowPrompt::CountdownStarted { seconds: 3 }]);
+
+    assert_eq!(
+        flow.handle(at(2_500), FlowEvent::CountdownTick(at(1_000))),
+        vec![FlowPrompt::CountdownSecond {
+            remaining_seconds: 2
+        }]
+    );
+    assert_eq!(
+        flow.handle(at(3_500), FlowEvent::CountdownTick(at(1_000))),
+        vec![FlowPrompt::CountdownSecond {
+            remaining_seconds: 1
+        }]
+    );
+    let prompts = flow.handle(at(4_500), FlowEvent::CountdownTick(at(1_000)));
+    assert_stage(&flow, Stage::Training);
+    assert_eq!(
+        prompts,
+        vec![FlowPrompt::TrainingStarted {
+            set: 1,
+            target_reps: 10
+        }]
+    );
+    assert_eq!(flow.completed_sets(), 0);
+}
+
+#[test]
+fn cancelling_the_countdown_requires_a_fresh_lock_and_full_countdown() {
+    let mut flow = FlowMachine::new(FlowConfig::new(1, 10, 60).with_auto_countdown());
+    flow.handle(at(0), FlowEvent::DemonstrationFinished);
+    flow.handle(at(1_500), FlowEvent::StationLocked);
+    flow.handle(at(2_500), FlowEvent::CountdownTick(at(1_000)));
+
+    // Space or an out-of-frame event cancels; the partial countdown is gone.
+    assert_eq!(
+        flow.handle(at(2_600), FlowEvent::CountdownCancelled),
+        vec![FlowPrompt::CountdownCancelled]
+    );
+    assert_stage(&flow, Stage::StationCheck);
+    assert_eq!(flow.countdown_remaining(), Duration::ZERO);
+
+    // A new lock does not resume at 2 seconds: the whole countdown restarts.
+    let prompts = flow.handle(at(5_000), FlowEvent::StationLocked);
+    assert_stage(&flow, Stage::Countdown);
+    assert_eq!(flow.countdown_remaining(), at(3_000));
+    assert_eq!(prompts, vec![FlowPrompt::CountdownStarted { seconds: 3 }]);
+    for second in [1, 2, 3] {
+        flow.handle(
+            at(5_000 + second * 1_000),
+            FlowEvent::CountdownTick(at(1_000)),
+        );
+    }
+    assert_stage(&flow, Stage::Training);
 }
 
 #[test]

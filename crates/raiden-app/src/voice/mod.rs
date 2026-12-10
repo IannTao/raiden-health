@@ -212,6 +212,21 @@ impl VoiceRuntime {
         }
     }
 
+    /// Offers a non-live-cue sentence (station guidance, countdown, rest
+    /// reminder, rep count) through the same arbiter. Returns `None` when the
+    /// cue was dropped or no backend is ready; a dropped prompt is never
+    /// replayed.
+    pub fn speak_priority(&mut self, text: &str, priority: CuePriority) -> Option<CueId> {
+        if !self.is_ready() {
+            return None;
+        }
+        match self.arbiter.submit(text, priority) {
+            SubmitOutcome::Started(id) => Some(id),
+            SubmitOutcome::Preempted { started, .. } => Some(started),
+            SubmitOutcome::Dropped(_) => None,
+        }
+    }
+
     fn track_live_latency(&mut self, id: CueId, detected_at: Instant, issue: LiveIssue) {
         if matches!(self.engine_kind(), VoiceEngineKind::System) {
             // The system backend starts synchronously inside `speak`.
@@ -421,7 +436,7 @@ fn tick_narration(
         // The subtitle already shows the line; reading along still works.
         return;
     }
-    match voice.arbiter.submit(line.text, CuePriority::Low) {
+    match voice.arbiter.submit(line.text, CuePriority::Narration) {
         SubmitOutcome::Started(id) => {
             info!("语音播报开始：{id:?} {}", line.text);
         }
@@ -591,7 +606,7 @@ mod tests {
         assert!(matches!(
             arbiter.submit(
                 "这次下放有点快，下一次试着数两秒慢慢下。",
-                CuePriority::Normal
+                CuePriority::Correction
             ),
             SubmitOutcome::Started(_)
         ));
@@ -657,7 +672,7 @@ mod tests {
         app.world_mut()
             .resource_mut::<VoiceRuntime>()
             .arbiter
-            .submit(DEMO_NARRATION[0].text, CuePriority::Low);
+            .submit(DEMO_NARRATION[0].text, CuePriority::Narration);
         let clip_deadline = Instant::now() + Duration::from_secs(10);
         while app.world().resource::<VoiceRuntime>().playback.is_none()
             && Instant::now() < clip_deadline
@@ -698,7 +713,7 @@ mod tests {
         app.world_mut()
             .resource_mut::<VoiceRuntime>()
             .arbiter
-            .submit(DEMO_NARRATION[1].text, CuePriority::Low);
+            .submit(DEMO_NARRATION[1].text, CuePriority::Narration);
         let clip_deadline = Instant::now() + Duration::from_secs(10);
         while app.world().resource::<VoiceRuntime>().playback.is_none()
             && Instant::now() < clip_deadline

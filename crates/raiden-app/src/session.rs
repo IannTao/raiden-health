@@ -94,6 +94,18 @@ impl AppSession {
         self.partitions.avatar.cached_file = None;
     }
 
+    /// Whether a locked station starts the 3-second countdown automatically.
+    /// `false` is the manual-click mode (#26); the settings screen that edits
+    /// this switch belongs to #34.
+    pub fn auto_countdown(&self) -> bool {
+        self.partitions.training.auto_countdown
+    }
+
+    /// Mirror the camera preview left-to-right. Defaults to `true` (#26).
+    pub fn camera_mirror(&self) -> bool {
+        self.partitions.camera.mirror
+    }
+
     /// The most recently practiced exercise becomes the quick-start default.
     /// The target is reclamped into that exercise's safe range.
     pub fn remember_last_exercise(&mut self, exercise: ExerciseId) {
@@ -286,6 +298,19 @@ mod tests {
             restarted_snapshot.safety.acknowledged_version, SAFETY_POLICY_VERSION,
             "confirming records the published policy version"
         );
+    }
+
+    #[test]
+    fn the_station_settings_are_read_from_the_training_and_camera_partitions() {
+        let mut snapshot = SessionSnapshot::new(true, WorkoutPreferences::default());
+        assert!(AppSession::from_snapshot(snapshot.clone()).auto_countdown());
+        assert!(AppSession::from_snapshot(snapshot.clone()).camera_mirror());
+
+        snapshot.training.auto_countdown = false;
+        snapshot.camera.mirror = false;
+        let session = AppSession::from_snapshot(snapshot);
+        assert!(!session.auto_countdown());
+        assert!(!session.camera_mirror());
     }
 
     #[test]

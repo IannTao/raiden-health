@@ -39,6 +39,10 @@ use raiden_history::{Feel, PlanSnapshot, RecordMode, TrainingRecord};
 /// but the record schema already allows up to 12 sets.
 pub const MAX_TOTAL_SETS: u8 = 12;
 
+/// Automatic countdown after the station unlocks (#26): the product spec is a
+/// three-second voice + visual countdown before the first set starts.
+pub const AUTO_COUNTDOWN_SECONDS: u64 = 3;
+
 /// One stage of a single exercise practice.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Stage {
@@ -143,6 +147,12 @@ impl FlowConfig {
         self.countdown = countdown;
         self
     }
+
+    /// The default automatic-start configuration: a three-second countdown.
+    pub fn with_auto_countdown(mut self) -> Self {
+        self.countdown = Duration::from_secs(AUTO_COUNTDOWN_SECONDS);
+        self
+    }
 }
 
 /// Everything the sequence reacts to. Every call to [`FlowMachine::handle`]
@@ -205,6 +215,13 @@ pub enum FlowPrompt {
     CountdownStarted {
         /// Whole seconds requested by the configuration.
         seconds: u8,
+    },
+    /// The countdown crossed a whole-second boundary. Emitted once per
+    /// remaining second (for example `2` then `1` for a three-second
+    /// countdown); the start value comes from [`Self::CountdownStarted`].
+    CountdownSecond {
+        /// Whole seconds still left.
+        remaining_seconds: u8,
     },
     /// The countdown was cancelled; the station check is required again.
     CountdownCancelled,
@@ -514,6 +531,7 @@ impl FlowMachine {
         if self.paused {
             return;
         }
+        let before = self.countdown_whole_seconds();
         self.countdown = self.countdown.saturating_sub(delta);
         if self.countdown.is_zero() {
             self.stage = Stage::Training;
@@ -521,7 +539,20 @@ impl FlowMachine {
                 set: self.current_set(),
                 target_reps: self.config.target_reps,
             });
+            return;
         }
+        let after = self.countdown_whole_seconds();
+        if after < before && after > 0 {
+            prompts.push(FlowPrompt::CountdownSecond {
+                remaining_seconds: after,
+            });
+        }
+    }
+
+    fn countdown_whole_seconds(&self) -> u8 {
+        let millis = self.countdown.as_millis();
+        let seconds = millis.div_ceil(1_000);
+        seconds.min(u128::from(u8::MAX)) as u8
     }
 
     fn finish_set(&mut self, summary: SetSummary, prompts: &mut Vec<FlowPrompt>) {
