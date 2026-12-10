@@ -10,7 +10,7 @@ cargo clippy --all-targets -- -D warnings
 cargo test
 ```
 
-结果：**332 passed / 0 failed / 3 ignored**（34 个测试套件）。新增覆盖：
+结果：**359 passed / 0 failed / 3 ignored**（34 个测试套件）。新增覆盖：
 
 - `raiden-cue`：`SpeechPriority` 全序表、全部两两组合的严格胜者、`LiveIssue` 到急停/纠偏的映射。
 - `raiden-voice`：全序表驱动的 36 组「正在播报 × 新提示」；同档/更低档丢弃、严格更高档抢占一次；被抢占句不补播。
@@ -33,3 +33,4 @@ $env:RAIDEN_START_SCREEN = "station"
 - 窗口正常启动并停留在站位页，12 秒内无 panic、无崩溃；无摄像头降级文案正常显示。
 - 本次冒烟不占用真实摄像头、不操作 owner 的鼠标键盘。
 - 无摄像头时无法真实触发 1.5 秒解锁与 3 秒倒数，倒数的语音/视觉与镜像预览由上述无窗口测试与代码路径覆盖；真实摄像头下的远距可读性留待 owner 手动验收（#34 设置中心与 #27 HUD 票同样需要）。
+
