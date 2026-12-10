@@ -4,10 +4,12 @@
 //! be tested against a temporary directory without opening a window.
 
 mod history_store;
+mod plans_store;
 mod session_store;
 
 pub use history_store::HISTORY_SCHEMA_VERSION;
 pub use history_store::HistoryLoadOutcome;
+pub use plans_store::{PLANS_SCHEMA_VERSION, PlansLoadOutcome};
 pub use session_store::{
     AvatarSettings, CORRUPT_BACKUP_COUNT, CameraSettings, LoadOutcome, LoadStatus,
     SAFETY_POLICY_VERSION, SCHEMA_VERSION, SafetySettings, SessionSnapshot, SessionStore,

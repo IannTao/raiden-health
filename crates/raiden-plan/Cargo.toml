@@ -1,0 +1,13 @@
+[package]
+name = "raiden-plan"
+description = "Pure workout-plan model, sequential scheduling and day-completion rules for raiden-health"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[dependencies]
+raiden-exercise = { workspace = true }
+
+[lints]
+workspace = true
