@@ -113,5 +113,8 @@ impl Plugin for RaidenUiPlugin {
 }
 
 fn setup_camera(mut commands: Commands) {
-    commands.spawn(Camera2d);
+    // Pin the full-screen UI to the 2D camera: the live-workout screen adds a
+    // second `Camera3d` for the companion window (#27), and Bevy otherwise
+    // picks the highest-order camera as the default UI target.
+    commands.spawn((Camera2d, IsDefaultUiCamera));
 }

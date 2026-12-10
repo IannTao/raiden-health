@@ -239,6 +239,10 @@ pub struct ExerciseSpec {
     pub has_analyzer: bool,
     /// Default opening-demonstration strategy.
     pub default_demo_mode: DemoMode,
+    /// Suggested seconds for one complete repetition, used by the rhythm
+    /// companion window (#27). Rendering-only metadata: the analyzer never
+    /// reads it and no counting rule depends on it.
+    pub tempo_seconds: u8,
     /// Exactly three headline metrics, in display/trend order.
     pub metrics: [MetricSpec; 3],
 }
@@ -280,6 +284,7 @@ pub const GOBLET_SQUAT_SPEC: ExerciseSpec = ExerciseSpec {
     default_rest_seconds: 60,
     has_analyzer: true,
     default_demo_mode: DemoMode::Full,
+    tempo_seconds: 4,
     metrics: [
         MetricSpec {
             name: "下蹲深度",
@@ -334,6 +339,7 @@ pub const REVERSE_LUNGE_SPEC: ExerciseSpec = ExerciseSpec {
     default_rest_seconds: 60,
     has_analyzer: false,
     default_demo_mode: DemoMode::Full,
+    tempo_seconds: 4,
     metrics: [
         MetricSpec {
             name: "前腿屈膝深度",
@@ -373,6 +379,7 @@ pub const STANDING_PRESS_SPEC: ExerciseSpec = ExerciseSpec {
     default_rest_seconds: 60,
     has_analyzer: false,
     default_demo_mode: DemoMode::Full,
+    tempo_seconds: 3,
     metrics: [
         MetricSpec {
             name: "推举幅度",
@@ -412,6 +419,7 @@ pub const BICEPS_CURL_SPEC: ExerciseSpec = ExerciseSpec {
     default_rest_seconds: 60,
     has_analyzer: false,
     default_demo_mode: DemoMode::Full,
+    tempo_seconds: 3,
     metrics: [
         MetricSpec {
             name: "幅度完整度",
@@ -451,6 +459,7 @@ pub const LATERAL_RAISE_SPEC: ExerciseSpec = ExerciseSpec {
     default_rest_seconds: 60,
     has_analyzer: false,
     default_demo_mode: DemoMode::Full,
+    tempo_seconds: 3,
     metrics: [
         MetricSpec {
             name: "抬臂高度",
@@ -676,6 +685,11 @@ mod tests {
             assert!(spec.rep_range.default <= spec.rep_range.max);
             assert_eq!(spec.default_sets, 3);
             assert_eq!(spec.default_rest_seconds, 60);
+            assert!(
+                (2..=6).contains(&spec.tempo_seconds),
+                "{} needs a plausible suggested tempo",
+                spec.id.as_str()
+            );
         }
         // Unique ids: the registry must never alias two exercises.
         for (index, spec) in ALL_SPECS.iter().enumerate() {
@@ -703,6 +717,10 @@ mod tests {
         );
         assert!(spec.has_analyzer);
         assert_eq!(spec.default_demo_mode, DemoMode::Full);
+        assert_eq!(
+            spec.tempo_seconds, 4,
+            "the goblet squat companion keeps the 4-second demonstration cycle"
+        );
         let names: Vec<&str> = spec.metrics.iter().map(|metric| metric.name).collect();
         assert_eq!(names, ["下蹲深度", "膝盖方向", "下 / 上节奏"]);
         assert_eq!(spec.metrics[0].direction, MetricDirection::HigherIsBetter);

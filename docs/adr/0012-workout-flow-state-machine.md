@@ -177,6 +177,37 @@ Demonstration ──► StationCheck ──► Countdown ──► Training ─�
 - 取消的语音走 `CueArbiter::stop(Skipped)`；`pending_voice` 清空，被取消的数字不会补播。
 - 设置读取只做行为：`AppSession::auto_countdown()` 来自 `session.json` 的 `training.auto_countdown`，`AppSession::camera_mirror()` 来自 `camera.mirror`。设置中心 UI 属 #34。
 
+## V1 #27 远距 HUD、3D 节奏伴练小窗与性能守卫
+
+`raiden-flow` 的事件语义与阈值在本票没有任何改动；跟练页只新增两类渲染侧内容（大字 HUD 与小窗），以及一个只读的 `WorkoutState::session_serial` 作为渲染侧会话标识。
+
+### 远距 HUD
+
+- 跟练页改为「读数优先」布局：`有效次数 / 目标` 用 72 px 数字、组数 `已完成 X / Y 组` 用 24 px、组进度条 14 px、单条实时轻提示横幅 30 px、状态行 26 px。调试 FPS / 延迟行默认 `display: none`，仅当 `camera.show_debug_metrics` 为真时显示。
+- 所有大字数值来自新增的纯模型 `crate::hud::WorkoutHud`（reps、target、组号、已完成组数、两个进度比例与文案），屏幕只负责把它画出来。`hud` 的单测直接喂 `WorkoutState`，断言大字与 flow 状态一致，不测像素。
+- 72 px 是刻意上限：debug 构建的文本管线在 ~80 px 以上会明显掉帧，进而误触发下面的性能守卫；远距可读性由 2–3 米手动验收与 25% 缩放对照截图记录。
+- 实时轻提示仍是同一条 `raiden-cue` 输出：同屏 ≤1 条、每周期 ≤1 条、冷却 ≥5 秒，本票只放大字号与横幅高度。
+
+### 3D 节奏伴练小窗
+
+- 默认值来自 `session.json` 的 `training.companion_window`（默认 `true`）。运行期开关是 `CompanionRuntime::toggle()`，只影响本次会话；持久化默认值仍归设置中心（#34）。
+- 时间轴来自动作元数据：`ExerciseSpec::tempo_seconds`（深蹲与箭步蹲 4 秒、推举 / 弯举 / 侧平举 3 秒）决定一次完整循环的秒数，`TempoClock` 只累加 Bevy `Time` 的帧间隔，不读系统时钟，也不参与计次判定。同一 `AvatarRig` 曲线按该循环驱动小窗角色，因此小窗与开场示范共用一套骨架契约。
+- 渲染用一个额外的 `Camera3d` + viewport：每帧从 UI 卡片的 `ComputedNode` / `UiGlobalTransform` 读取物理矩形，填入 `Camera::viewport`，相机 `order = 1`。`Camera2d` 被标记为 `IsDefaultUiCamera`，否则 Bevy 会把「最高 order 的相机」当成默认 UI 目标，把整页 UI 画进小窗。
+- 小窗是独立场景（自己的 `WorldAssetRoot` / 灯光 / 地面），不复用示范页实体；示范页与小窗互斥于不同屏幕，骨架与角色回退规则完全复用 `raiden-avatar` 校验与内置占位角色。
+- 暂停、非跟练阶段或关闭状态时 `camera.is_active = false`，3D 不参与渲染；关闭小窗不影响 `Space`/`Esc`、计次、休息、总结或写盘。
+
+### 性能守卫与降级
+
+- `PerformanceGuard` 是纯结构：输入注入的帧时间、渲染 FPS 与推理 FPS（`None` 表示姿态管线未在分析，不能当作 0 FPS）。连续 3 秒渲染 < 30 FPS **或**推理 < 15 FPS 时触发一次。
+- 每次训练会话有 3 秒启动宽限：首帧会编译 3D 管线、加载角色场景，这是瞬时抖动而非持续低帧；宽限结束后才累计。宽限同样在手动重新打开小窗后重新计时。
+- 触发后只关闭一次：`triggered` 锁存，同一会话内不会二次自动关闭；小窗不会自动重开；一次性提示文案只出现一次（手动重开后也不重复）。手动关闭永远不显示性能提示。
+- 守卫只隐藏渲染、不碰 flow；`CompanionRuntime` 用 `WorkoutState::session_serial` 区分「新会话」与「同会话下一组」，因此第 1 组被降级后，第 2 组进入跟练页仍保持关闭与已提示状态。
+- 渲染 / 推理低于下限只是关闭小窗，计数、组后总结、休息与训练记录 **不降级**；这是本票唯一的用户可见性能策略。
+
+### 测试
+
+无窗口、无设备：连续 3 秒低渲染 / 低推理触发、恢复窗口重置、未知推理不按 0 计、一次性提示、恢复后不自动重开、手动关闭不提示、默认值来自配置、新一组保持守卫状态、新会话重置、关闭小窗后三组 flow 与记录不变；HUD 模型跟 flow 走；文案措辞测试。`cargo test` 同时覆盖既有 flow / 历史 / 存储回归。GUI 只做 15 秒短冒烟（基准视频回放、无真实摄像头），截图见 `docs/validation/v1-27/`。
+
 ## Consequences
 
 - `raiden-app` 不再持有阶段规则；屏幕路由由 `Stage` 映射，写盘由 `AwaitingSave` 驱动，`Space`/`Esc` 仍走唯一入口 `interrupt_training`。

@@ -174,6 +174,11 @@ pub struct WorkoutState {
     /// demo page plays the full programme even if the stored strategy is
     /// 精简 or 自动跳过.
     demo_review_requested: bool,
+    /// Monotonic id of the training session this state belongs to. It only
+    /// exists so render-side features (the #27 companion window) can tell a
+    /// new session from a new set of the same session; the flow never reads
+    /// it.
+    session_serial: u64,
 }
 
 // Manual Debug: the trait-object analyzer has no Debug impl, and the full
@@ -207,6 +212,7 @@ impl Default for WorkoutState {
             started_at_unix_seconds: None,
             finalized: false,
             demo_review_requested: false,
+            session_serial: 0,
         }
     }
 }
@@ -235,6 +241,7 @@ impl WorkoutState {
     pub fn begin_quick_start_with(&mut self, quick_start: QuickStart, auto_countdown: bool) {
         self.exercise_id = quick_start.exercise();
         self.auto_countdown = auto_countdown;
+        self.session_serial = self.session_serial.wrapping_add(1);
         let config = FlowConfig::new(
             quick_start.sets(),
             quick_start.target_reps(),
@@ -268,7 +275,21 @@ impl WorkoutState {
 
     /// Clears everything when returning home.
     pub fn reset_session(&mut self) {
+        // The serial survives a reset so the next session can never alias the
+        // previous one; no rules read it, only render-side session identity.
+        let serial = self.session_serial;
         *self = Self::default();
+        self.session_serial = serial;
+    }
+
+    /// Monotonic training-session id (render-side identity only).
+    pub fn session_serial(&self) -> u64 {
+        self.session_serial
+    }
+
+    /// The exercise being practiced.
+    pub fn exercise_id(&self) -> ExerciseId {
+        self.exercise_id
     }
 
     /// Current stage, or `None` before a session starts.
@@ -1306,6 +1327,29 @@ mod tests {
         assert_eq!(state.target_reps(), 8);
         assert_eq!(state.total_sets(), 3);
         assert_eq!(state.rest_seconds(), 90);
+    }
+
+    #[test]
+    fn the_render_session_serial_never_aliases_a_new_session() {
+        // #27 uses this serial to keep the companion's one-time performance
+        // notice scoped to one session; the flow itself never reads it.
+        let mut state = WorkoutState::default();
+        assert_eq!(state.session_serial(), 0);
+        state.begin_session(10, 60);
+        let first = state.session_serial();
+        assert_ne!(first, 0);
+        state.finish_demonstration();
+        state.mark_station_ready();
+        state.start_set();
+        assert_eq!(
+            state.session_serial(),
+            first,
+            "sets of one session share the serial"
+        );
+        state.reset_session();
+        state.begin_session(10, 60);
+        assert_ne!(state.session_serial(), first);
+        assert_eq!(state.exercise_id(), ExerciseId::GobletSquat);
     }
 
     #[test]

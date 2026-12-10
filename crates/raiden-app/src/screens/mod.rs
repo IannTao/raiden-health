@@ -9,6 +9,7 @@ mod shell;
 mod skeleton;
 mod station_check;
 mod summary;
+mod workout_companion;
 mod workout_preview;
 
 /// Top-level UI screens. `Home`, `Plan`, `History` and `Settings` share the
@@ -83,6 +84,7 @@ pub fn plugin(app: &mut App) {
     skeleton::plugin(app);
     demonstration::plugin(app);
     station_check::plugin(app);
+    workout_companion::plugin(app);
     workout_preview::plugin(app);
     rest::plugin(app);
     summary::plugin(app);

@@ -87,7 +87,23 @@ impl AvatarRig {
     /// sides; external characters keep their own bind pose so a T-pose model
     /// does not develop broken shoulders.
     pub fn animate(&self, elapsed: f32, pose_arms: bool, transforms: &mut Query<&mut Transform>) {
-        let phase = (elapsed % SQUAT_CYCLE_SECONDS) / SQUAT_CYCLE_SECONDS;
+        self.animate_with_cycle(elapsed, SQUAT_CYCLE_SECONDS, pose_arms, transforms);
+    }
+
+    /// Same curve as [`Self::animate`], with an explicit repetition length.
+    ///
+    /// The demonstration uses the 4-second programme cycle; the rhythm
+    /// companion (#27) uses the exercise's suggested tempo instead, so the
+    /// same rig animates at whatever pace the metadata asks for.
+    pub fn animate_with_cycle(
+        &self,
+        elapsed: f32,
+        cycle_seconds: f32,
+        pose_arms: bool,
+        transforms: &mut Query<&mut Transform>,
+    ) {
+        let cycle = cycle_seconds.max(0.1);
+        let phase = (elapsed.max(0.0) % cycle) / cycle;
         let raw = 0.5 - 0.5 * (std::f32::consts::TAU * phase).cos();
         let depth = raw * raw * (3.0 - 2.0 * raw);
 
