@@ -10,6 +10,7 @@ pub mod worker;
 use bevy::prelude::*;
 
 use crate::screens::Screen;
+use crate::session::AppSession;
 
 pub use worker::{CameraState, ModelState, Observation, PoseRuntime, PreviewFrame};
 
@@ -28,11 +29,13 @@ impl Plugin for PosePlugin {
     }
 }
 
-fn start_pipeline(mut runtime: ResMut<PoseRuntime>) {
+fn start_pipeline(session: Res<AppSession>, mut runtime: ResMut<PoseRuntime>) {
+    runtime.set_mirror(session.camera_mirror());
     runtime.start();
 }
 
-fn start_pipeline_if_stopped(mut runtime: ResMut<PoseRuntime>) {
+fn start_pipeline_if_stopped(session: Res<AppSession>, mut runtime: ResMut<PoseRuntime>) {
+    runtime.set_mirror(session.camera_mirror());
     runtime.start_if_stopped();
 }
 

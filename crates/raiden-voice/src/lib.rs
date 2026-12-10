@@ -31,4 +31,5 @@ pub use narration::{
     BRIEF_DEMO_DURATION_SECONDS, BRIEF_NARRATION, DEMO_DURATION_SECONDS, DEMO_NARRATION,
     DemoNarration, EMPTY_NARRATION, FULL_NARRATION, NarrationCursor, NarrationLine, NarrationStep,
 };
+pub use raiden_cue::SpeechPriority;
 pub use recording::{CoachCall, RecordingCoach};

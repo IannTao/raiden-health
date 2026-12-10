@@ -92,6 +92,10 @@ impl PipelineStatus {
 
 struct Shared {
     stop: AtomicBool,
+    /// Mirror the preview and the published keypoints left-to-right.
+    mirror: AtomicBool,
+    /// Ask the inference thread to forget the accumulated 1.5-second hold.
+    reset_station: AtomicBool,
     preview: LatestSlot<Arc<PreviewFrame>>,
     frame: LatestSlot<VideoFrame>,
     observation: LatestSlot<Observation>,
@@ -99,9 +103,11 @@ struct Shared {
 }
 
 impl Shared {
-    fn new() -> Self {
+    fn new(mirror: bool) -> Self {
         Self {
             stop: AtomicBool::new(false),
+            mirror: AtomicBool::new(mirror),
+            reset_station: AtomicBool::new(false),
             preview: LatestSlot::new(),
             frame: LatestSlot::new(),
             observation: LatestSlot::new(),
@@ -137,6 +143,7 @@ pub struct PoseRuntime {
     preview: Option<Arc<PreviewFrame>>,
     observation: Option<Observation>,
     status: PipelineStatus,
+    mirror: bool,
 }
 
 impl Default for PoseRuntime {
@@ -153,13 +160,41 @@ impl PoseRuntime {
             preview: None,
             observation: None,
             status: PipelineStatus::default(),
+            mirror: true,
         }
+    }
+
+    /// Sets left-right mirroring for the preview and published keypoints.
+    /// Takes effect immediately on a running pipeline and is kept for the next
+    /// [`Self::start`].
+    pub fn set_mirror(&mut self, mirror: bool) {
+        self.mirror = mirror;
+        if let Some(shared) = &self.shared {
+            shared.mirror.store(mirror, Ordering::Relaxed);
+        }
+    }
+
+    /// Whether the preview is mirrored left-to-right.
+    pub fn is_mirrored(&self) -> bool {
+        self.mirror
+    }
+
+    /// Forgets the accumulated 1.5-second station hold. Used when the user
+    /// cancels the countdown: the next unlock must hold the full duration
+    /// again even when the body never left the frame.
+    pub fn reset_station(&mut self) {
+        if let Some(shared) = &self.shared {
+            shared.reset_station.store(true, Ordering::Release);
+        }
+        // Drop the local snapshot so the caller cannot see the previous
+        // "Ready" for one more frame and immediately restart the countdown.
+        self.observation = None;
     }
 
     /// Starts capture + inference. Safe to call again after [`Self::stop`].
     pub fn start(&mut self) {
         self.stop();
-        let shared = Arc::new(Shared::new());
+        let shared = Arc::new(Shared::new(self.mirror));
         let capture_shared = Arc::clone(&shared);
         let inference_shared = Arc::clone(&shared);
         let capture = thread::Builder::new()
@@ -291,9 +326,10 @@ fn capture_loop(shared: Arc<Shared>) {
         }
         match source.next_frame() {
             Ok(frame) => {
+                let mirror = shared.mirror.load(Ordering::Relaxed);
                 shared
                     .preview
-                    .publish(Arc::new(make_preview(&frame, 640, 480)));
+                    .publish(Arc::new(make_preview(&frame, 640, 480, mirror)));
                 shared.frame.publish(frame);
                 if let Some(fps) = meter.tick() {
                     shared.update_status(|status| status.capture_fps = fps);
@@ -353,6 +389,9 @@ fn inference_loop(shared: Arc<Shared>) {
         if shared.stopping() {
             break;
         }
+        if shared.reset_station.swap(false, Ordering::Acquire) {
+            check.reset();
+        }
         let Some(frame) = shared.frame.take() else {
             thread::sleep(Duration::from_millis(2));
             continue;
@@ -389,6 +428,14 @@ fn inference_loop(shared: Arc<Shared>) {
         });
         shared.update_status(|status| status.inference_fps = inference_fps);
 
+        // The station check always sees the raw camera coordinates; the UI
+        // gets the mirrored pose so the keypoints line up with the mirrored
+        // preview.
+        let pose = if shared.mirror.load(Ordering::Relaxed) {
+            pose.as_ref().map(mirrored_pose)
+        } else {
+            pose
+        };
         shared.observation.publish(Observation {
             timestamp: frame.timestamp,
             pose,
@@ -405,13 +452,16 @@ fn inference_loop(shared: Arc<Shared>) {
 /// Converts RGB to RGBA and scales down to fit `max_width × max_height` with a
 /// nearest-neighbour sample. Preview quality is cosmetic; inference always uses
 /// the full-resolution frame.
-fn make_preview(frame: &VideoFrame, max_width: u32, max_height: u32) -> PreviewFrame {
+fn make_preview(frame: &VideoFrame, max_width: u32, max_height: u32, mirror: bool) -> PreviewFrame {
     let (width, height) = fit(frame.width, frame.height, max_width, max_height);
     let mut rgba = Vec::with_capacity((width * height * 4) as usize);
     for y in 0..height {
         let source_y = (y as u64 * frame.height as u64 / height.max(1) as u64) as usize;
         for x in 0..width {
-            let source_x = (x as u64 * frame.width as u64 / width.max(1) as u64) as usize;
+            // Mirroring happens here so the whole preview is flipped in the
+            // same sample pass, without a second copy per frame.
+            let display_x = if mirror { width - 1 - x } else { x };
+            let source_x = (display_x as u64 * frame.width as u64 / width.max(1) as u64) as usize;
             let index = (source_y * frame.width as usize + source_x) * 3;
             if index + 2 < frame.rgb.len() {
                 rgba.extend_from_slice(&[
@@ -430,6 +480,18 @@ fn make_preview(frame: &VideoFrame, max_width: u32, max_height: u32) -> PreviewF
         height,
         rgba,
     }
+}
+
+/// Mirrors a pose horizontally (`x → 1 - x`). Missing keypoints keep their
+/// out-of-frame coordinates, so they stay invisible.
+fn mirrored_pose(pose: &Pose) -> Pose {
+    let mut keypoints = *pose.keypoints();
+    for keypoint in &mut keypoints {
+        if (0.0..=1.0).contains(&keypoint.x) {
+            keypoint.x = 1.0 - keypoint.x;
+        }
+    }
+    Pose::new(keypoints)
 }
 
 fn fit(width: u32, height: u32, max_width: u32, max_height: u32) -> (u32, u32) {
@@ -482,11 +544,42 @@ mod tests {
     #[test]
     fn preview_scales_and_keeps_aspect_ratio() {
         let frame = VideoFrame::new(Duration::ZERO, 1920, 1080, vec![7; 1920 * 1080 * 3]);
-        let preview = make_preview(&frame, 640, 480);
+        let preview = make_preview(&frame, 640, 480, false);
         assert_eq!(preview.width, 640);
         assert_eq!(preview.height, 360);
         assert_eq!(preview.rgba.len(), 640 * 360 * 4);
         assert_eq!(&preview.rgba[0..4], &[7, 7, 7, 255]);
+    }
+
+    #[test]
+    fn mirroring_flips_the_preview_left_to_right() {
+        let mut rgb = vec![0u8; 2 * 2 * 3];
+        // Left pixel red, right pixel blue (the second row stays black).
+        rgb[0..3].copy_from_slice(&[255, 0, 0]);
+        rgb[3..6].copy_from_slice(&[0, 0, 255]);
+        let frame = VideoFrame::new(Duration::ZERO, 2, 2, rgb);
+
+        let plain = make_preview(&frame, 2, 2, false);
+        assert_eq!(&plain.rgba[0..4], &[255, 0, 0, 255]);
+        assert_eq!(&plain.rgba[4..8], &[0, 0, 255, 255]);
+
+        let mirrored = make_preview(&frame, 2, 2, true);
+        assert_eq!(&mirrored.rgba[0..4], &[0, 0, 255, 255]);
+        assert_eq!(&mirrored.rgba[4..8], &[255, 0, 0, 255]);
+    }
+
+    #[test]
+    fn mirrored_pose_flips_keypoints_and_keeps_missing_points_missing() {
+        let mut keypoints = [raiden_pose::Keypoint::missing(); 17];
+        keypoints[raiden_pose::KeypointKind::LeftShoulder.coco_index()] =
+            raiden_pose::Keypoint::new(0.2, 0.3, 0.9);
+        let pose = Pose::new(keypoints);
+        let mirrored = mirrored_pose(&pose);
+        assert!((mirrored.get(raiden_pose::KeypointKind::LeftShoulder).x - 0.8).abs() < 1e-6);
+        assert_eq!(
+            mirrored.get(raiden_pose::KeypointKind::RightShoulder),
+            raiden_pose::Keypoint::missing()
+        );
     }
 
     #[test]
