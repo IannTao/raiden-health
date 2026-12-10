@@ -1,10 +1,9 @@
-//! Navigation skeletons for the screens delivered by later issues.
+//! Navigation skeleton for the screen delivered by a later issue.
 //!
-//! This issue only builds the shell and the four first-level entries; the full
-//! history review (#32/#33) and settings (#34–#37) features are deliberately
-//! absent. Each page is a titled placeholder with a return path back to home,
-//! so the rail never dead-ends. The plan page is delivered by #31 in
-//! `screens::plan`.
+//! The workout plan is a real page in `screens/plan.rs` (#31) and the history
+//! review is a real page in `screens/history.rs` (#32). Only the settings
+//! placeholder remains here until #34–#37 deliver the settings centre; it keeps
+//! a return path back to home, so the rail never dead-ends.
 
 use bevy::picking::events::PointerClick;
 use bevy::prelude::*;
@@ -13,32 +12,12 @@ use crate::screens::{NavSection, Screen, shell};
 use crate::session::AppSession;
 use crate::{theme, ui};
 
-/// Placeholder copy shown on the history page.
-pub const HISTORY_PLACEHOLDER: &str =
-    "完整历史回顾页面由后续专票交付。本期的首页趋势摘要与最近记录已可用。";
 /// Placeholder copy shown on the settings page.
 pub const SETTINGS_PLACEHOLDER: &str =
     "应用设置页面由后续专票交付。本期只保留全局静音与离线状态入口。";
 
 pub fn plugin(app: &mut App) {
-    app.add_systems(OnEnter(Screen::History), setup_history)
-        .add_systems(OnEnter(Screen::Settings), setup_settings);
-}
-
-fn setup_history(
-    commands: Commands,
-    session: Res<AppSession>,
-    mut next_screen: ResMut<NextState<Screen>>,
-) {
-    setup_page(
-        commands,
-        &session,
-        &mut next_screen,
-        NavSection::History,
-        Screen::History,
-        "历史回顾",
-        HISTORY_PLACEHOLDER,
-    );
+    app.add_systems(OnEnter(Screen::Settings), setup_settings);
 }
 
 fn setup_settings(
@@ -122,7 +101,7 @@ mod tests {
     #[test]
     fn placeholder_copy_avoids_absolute_and_medical_wording() {
         let banned = ["标准", "错误", "不达标", "诊断", "治疗", "处方"];
-        for text in [HISTORY_PLACEHOLDER, SETTINGS_PLACEHOLDER] {
+        for text in [SETTINGS_PLACEHOLDER] {
             for word in banned {
                 assert!(!text.contains(word), "{text:?} contains {word}");
             }

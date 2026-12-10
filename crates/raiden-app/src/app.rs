@@ -22,6 +22,7 @@ pub fn run() {
             "station" if app_session.can_start_workout() => Some(screens::Screen::StationCheck),
             "demo" if app_session.can_start_workout() => Some(screens::Screen::Demonstration),
             "workout" if app_session.can_start_workout() => Some(screens::Screen::WorkoutPreview),
+            "history" if app_session.can_start_workout() => Some(screens::Screen::History),
             "home" if app_session.can_start_workout() => Some(screens::Screen::Home),
             "plan" if app_session.can_start_workout() => Some(screens::Screen::Plan),
             "detail" if app_session.can_start_workout() => Some(screens::Screen::ExerciseDetail),

@@ -2,6 +2,7 @@ use bevy::prelude::*;
 
 mod demonstration;
 mod exercise_detail;
+mod history;
 mod home;
 mod plan;
 mod rest;
@@ -98,6 +99,7 @@ pub fn plugin(app: &mut App) {
     safety_gate::plugin(app);
     home::plugin(app);
     plan::plugin(app);
+    history::plugin(app);
     skeleton::plugin(app);
     demonstration::plugin(app);
     exercise_detail::plugin(app);

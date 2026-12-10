@@ -18,7 +18,7 @@
 cargo test --workspace
 ```
 
-结果：**355 passed / 3 ignored / 0 failed**（共 358 个用例）。与 #31 直接相关的用例：
+结果：**383 passed / 3 ignored / 0 failed**（共 386 个用例）。与 #31 直接相关的用例：
 
 - `raiden-app::exercise_catalog::tests`
   - `the_list_has_all_five_registry_cards_with_complete_metadata`
@@ -41,7 +41,7 @@ cargo test --workspace
 - 相机预设 / 拖拽 / 缩放的边界继续由 #29 的
   `raiden-app::avatar::camera::tests` 覆盖；详情页直接复用该 `OrbitCamera`。
 
-`raiden-app` 单库为 **112 passed / 2 ignored**（114 个用例，忽略的是需要真实声卡的
+`raiden-app` 单库为 **138 passed / 2 ignored**（140 个用例，忽略的是需要真实声卡的
 语音延迟用例）。
 
 ## 2. 静态检查与依赖策略
