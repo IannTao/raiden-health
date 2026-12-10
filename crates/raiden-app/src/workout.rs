@@ -25,6 +25,7 @@ use raiden_voice::CuePriority;
 
 use crate::history::{SummaryState, TrainingHistoryResource, now_unix_seconds, save_record};
 use crate::pose::PoseRuntime;
+use crate::quick_start::QuickStart;
 use crate::screens::Screen;
 use crate::session::{AppSession, SessionStoreResource};
 use crate::voice::VoiceRuntime;
@@ -139,6 +140,7 @@ impl LiveCueRuntime {
 #[derive(Resource)]
 pub struct WorkoutState {
     flow: Option<FlowMachine>,
+    exercise_id: ExerciseId,
     analyzer: Option<Box<dyn ExerciseAnalyzer>>,
     last_timestamp: Option<Duration>,
     guidance: Option<String>,
@@ -171,6 +173,7 @@ impl Default for WorkoutState {
     fn default() -> Self {
         Self {
             flow: None,
+            exercise_id: ExerciseId::GobletSquat,
             analyzer: None,
             last_timestamp: None,
             guidance: None,
@@ -187,13 +190,24 @@ impl Default for WorkoutState {
 impl WorkoutState {
     /// Starts a fresh practice at the opening demonstration. The first set's
     /// analyzer is created when the workout screen is entered.
+    #[cfg(test)]
     pub fn begin_session(&mut self, target_reps: u8, rest_seconds: u16) {
-        let target_reps =
-            target_reps.clamp(raiden_squat::MIN_TARGET_REPS, raiden_squat::MAX_TARGET_REPS);
-        self.flow = Some(FlowMachine::new(FlowConfig::new(
+        self.begin_quick_start(QuickStart::new(
+            ExerciseId::GobletSquat,
             DEFAULT_SETS,
             target_reps,
             rest_seconds,
+        ));
+    }
+
+    /// Starts a fresh practice from the home quick-start card, carrying its
+    /// exercise, set count, target reps and rest into the flow.
+    pub fn begin_quick_start(&mut self, quick_start: QuickStart) {
+        self.exercise_id = quick_start.exercise();
+        self.flow = Some(FlowMachine::new(FlowConfig::new(
+            quick_start.sets(),
+            quick_start.target_reps(),
+            quick_start.rest_seconds(),
         )));
         self.analyzer = None;
         self.guidance = None;
@@ -334,7 +348,7 @@ impl WorkoutState {
             return;
         }
         self.analyzer = raiden_squat::create_analyzer(
-            ExerciseId::GobletSquat,
+            self.exercise_id,
             SquatConfig::default().with_target_reps(self.target_reps()),
         );
         self.reset_set_view();
@@ -737,20 +751,14 @@ fn prepare_demonstration(session: Res<AppSession>, mut state: ResMut<WorkoutStat
         return;
     }
     if state.flow.is_none() {
-        state.begin_session(
-            session.preferences().target_reps(),
-            session.preferences().rest_seconds(),
-        );
+        state.begin_quick_start(session.quick_start());
         state.mark_session_started(now_unix_seconds());
     }
 }
 
 fn prepare_station(session: Res<AppSession>, mut state: ResMut<WorkoutState>) {
     if state.flow.is_none() {
-        state.begin_session(
-            session.preferences().target_reps(),
-            session.preferences().rest_seconds(),
-        );
+        state.begin_quick_start(session.quick_start());
     }
     // A direct station entry (developer switch or a fresh session) skips the
     // demonstration without touching completed sets.
@@ -762,10 +770,7 @@ fn prepare_station(session: Res<AppSession>, mut state: ResMut<WorkoutState>) {
 
 fn prepare_workout(session: Res<AppSession>, mut state: ResMut<WorkoutState>) {
     if state.flow.is_none() {
-        state.begin_session(
-            session.preferences().target_reps(),
-            session.preferences().rest_seconds(),
-        );
+        state.begin_quick_start(session.quick_start());
     }
     if state.stage() == Some(Stage::Demonstration) {
         state.finish_demonstration();
@@ -1163,6 +1168,22 @@ mod tests {
         assert_eq!(state.target_reps(), 8);
         assert_eq!(state.total_sets(), 3);
         assert_eq!(state.rest_seconds(), 90);
+    }
+
+    #[test]
+    fn quick_start_parameters_reach_the_flow() {
+        let mut state = WorkoutState::default();
+        state.begin_quick_start(QuickStart::new(ExerciseId::GobletSquat, 4, 11, 75));
+        assert_eq!(state.stage(), Some(Stage::Demonstration));
+        state.finish_demonstration();
+        assert_eq!(state.total_sets(), 4);
+        assert_eq!(state.target_reps(), 11);
+        assert_eq!(state.rest_seconds(), 75);
+
+        state.mark_station_ready();
+        state.start_set();
+        assert_eq!(state.stage(), Some(Stage::Training));
+        assert_eq!(state.exercise_id, ExerciseId::GobletSquat);
     }
 
     #[test]

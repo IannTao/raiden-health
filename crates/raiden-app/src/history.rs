@@ -68,19 +68,6 @@ fn format_datetime(time: &DateTime<FixedOffset>) -> String {
 }
 
 /// One line for the home-screen history list.
-pub fn format_record_line(record: &TrainingRecord) -> String {
-    let aggregate = record.aggregate();
-    format!(
-        "{} · {} · 共 {} 次 · 深度充分 {:.0}% · 内扣倾向 {:.0}% · 下放 {:.1} 秒",
-        format_local_timestamp(record.finished_at_unix_seconds()),
-        record.sets_label(),
-        record.total_reps(),
-        aggregate.values[0] * 100.0,
-        aggregate.values[1] * 100.0,
-        aggregate.average_phase_seconds[0]
-    )
-}
-
 /// Appends a record and writes the whole history atomically.
 pub fn save_record(
     history: &mut TrainingHistory,
@@ -178,15 +165,6 @@ mod tests {
         let local = format_local_timestamp(1_800_000_000);
         assert_eq!(local.len(), 16);
         assert!(local.contains('-') && local.contains(':'));
-    }
-
-    #[test]
-    fn the_record_line_contains_the_set_label_and_three_metrics() {
-        let line = format_record_line(&record(1_800_000_000, 2));
-        assert!(line.contains("2/3 组"));
-        assert!(line.contains("深度充分 80%"));
-        assert!(line.contains("内扣倾向 10%"));
-        assert!(line.contains("下放 1.9 秒"));
     }
 
     #[test]

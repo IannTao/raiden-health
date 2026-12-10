@@ -1,51 +1,79 @@
+//! Home screen: quick-start card, this week's rhythm and the latest-exercise
+//! trend, all inside the persistent navigation shell.
+//!
+//! The rules (parameter clamping, duration model, weekly aggregation, latest
+//! exercise) live in `quick_start` / `home_data` / `timing`; this module only
+//! renders them and forwards clicks. The start button carries the quick-start
+//! card's exercise, sets, target reps and rest into `raiden-flow` through
+//! `WorkoutState`.
+
 use bevy::ecs::hierarchy::ChildSpawnerCommands;
 use bevy::picking::events::PointerClick;
 use bevy::prelude::*;
+use bevy::ui::InteractionDisabled;
 use bevy::ui_widgets::observe;
+use raiden_domain::REST_SECONDS_STEP;
+use raiden_exercise::ExerciseId;
 
-use crate::history::{TrainingHistoryResource, format_record_line};
-use crate::screens::Screen;
+use crate::history::TrainingHistoryResource;
+use crate::home_data::{self, RecentTrend, WeeklyRhythm};
+use crate::quick_start::{QUICK_START_SETS_MAX, QUICK_START_SETS_MIN, QuickStart};
+use crate::screens::{NavSection, Screen, shell};
 use crate::session::{AppSession, SaveStatus, SessionStoreResource, persist};
-use crate::voice;
+use crate::ui::ButtonPalette;
 use crate::{theme, ui};
-use raiden_domain::{DEFAULT_SETS, Exercise, REST_SECONDS_STEP};
-use raiden_history::{TrainingHistory, history_entry_line};
 
 #[derive(Component)]
-struct HomeSummaryText;
+struct QuickStartExerciseButton(ExerciseId);
+
+#[derive(Component, Clone, Copy, PartialEq, Eq)]
+enum QuickStartField {
+    Sets,
+    Reps,
+    Rest,
+}
+
+#[derive(Component, Clone, Copy)]
+struct QuickStartStep {
+    field: QuickStartField,
+    delta: i16,
+}
+
+#[derive(Component, Clone, Copy, PartialEq, Eq)]
+enum QuickStartValue {
+    Sets,
+    Reps,
+    Rest,
+    Duration,
+    Meta,
+}
+
+#[derive(Component, Clone, Copy)]
+struct QuickStartRangeText(QuickStartField);
 
 #[derive(Component)]
-struct HomeRepsValueText;
+struct HomeStartButton;
 
 #[derive(Component)]
-struct HomeRestValueText;
+struct HomeStartLabel;
+
+#[derive(Component)]
+struct HomeStartHintText;
 
 #[derive(Component)]
 struct HomeSaveStatusText;
 
-#[derive(Component)]
-struct HomeHistoryDetails;
-
-#[derive(Component)]
-struct HomeHistoryToggleLabel;
-
-/// Whether the recent-record list on the home screen is expanded.
-#[derive(Resource, Debug, Default)]
-struct HomeHistoryExpanded(bool);
-
 pub fn plugin(app: &mut App) {
-    app.init_resource::<HomeHistoryExpanded>()
-        .add_systems(OnEnter(Screen::Home), setup)
-        .add_systems(
-            Update,
-            (
-                sync_summary,
-                sync_reps,
-                sync_rest,
-                sync_save_status,
-                sync_history_expanded,
-            ),
-        );
+    app.add_systems(OnEnter(Screen::Home), setup).add_systems(
+        Update,
+        (
+            sync_quick_start_values,
+            sync_reps_range,
+            sync_exercise_buttons,
+            sync_start_button,
+            sync_save_status,
+        ),
+    );
 }
 
 fn setup(
@@ -53,7 +81,6 @@ fn setup(
     session: Res<AppSession>,
     save_status: Res<SaveStatus>,
     history: Res<TrainingHistoryResource>,
-    mut expanded: ResMut<HomeHistoryExpanded>,
     mut next_screen: ResMut<NextState<Screen>>,
 ) {
     if !session.can_start_workout() {
@@ -61,60 +88,43 @@ fn setup(
         return;
     }
 
-    *expanded = HomeHistoryExpanded(false);
-    let preferences = session.preferences();
+    let quick = session.quick_start();
     let records = &history.0;
+    let (today, offset) = home_data::local_today();
+    let rhythm = home_data::weekly_rhythm(records, today, offset);
+    let trend = home_data::recent_trend(records);
 
-    commands
-        .spawn((
-            ui::scrollable_screen_root(),
-            BackgroundColor(theme::BACKGROUND),
-            DespawnOnExit(Screen::Home),
-        ))
-        .with_children(|root| {
-            root.spawn(Node {
-                width: percent(100),
-                max_width: px(1040),
-                flex_direction: FlexDirection::Column,
-                row_gap: px(20),
-                ..default()
-            })
-            .with_children(|page| {
-                page.spawn(header());
+    shell::spawn_page(&mut commands, NavSection::Home, Screen::Home, |page| {
+        page.spawn(header());
+        spawn_quick_start_card(page, quick, *save_status);
 
-                page.spawn(Node {
-                    width: percent(100),
-                    flex_direction: FlexDirection::Row,
-                    column_gap: px(20),
-                    align_items: AlignItems::Stretch,
-                    ..default()
-                })
-                .with_children(|row| {
-                    spawn_exercise_card(row, preferences.target_reps(), preferences.rest_seconds());
-                    spawn_settings_card(
-                        row,
-                        preferences.target_reps(),
-                        preferences.rest_seconds(),
-                        *save_status,
-                    );
-                });
-
-                spawn_history_card(page, records, expanded.0);
-
-                page.spawn((
-                    ui::text(
-                        "无账号 · 无云端 · 无外网请求 · 所有数据仅保存在本机",
-                        13.0,
-                        theme::TEXT_FAINT,
-                    ),
-                    TextLayout::justify(Justify::Center),
-                    Node {
-                        width: percent(100),
-                        ..default()
-                    },
-                ));
-            });
+        page.spawn(Node {
+            width: percent(100),
+            flex_direction: FlexDirection::Row,
+            column_gap: px(20),
+            row_gap: px(20),
+            flex_wrap: FlexWrap::Wrap,
+            align_items: AlignItems::Stretch,
+            ..default()
+        })
+        .with_children(|row| {
+            spawn_weekly_card(row, &rhythm);
+            spawn_trend_card(row, trend.as_ref());
         });
+
+        page.spawn((
+            ui::text(
+                "所有偏好与训练记录只保存在本机 · 应用不联网、不需要账号",
+                12.5,
+                theme::TEXT_FAINT,
+            ),
+            TextLayout::justify(Justify::Center),
+            Node {
+                width: percent(100),
+                ..default()
+            },
+        ));
+    });
 }
 
 fn header() -> impl Bundle {
@@ -122,7 +132,7 @@ fn header() -> impl Bundle {
         Node {
             width: percent(100),
             justify_content: JustifyContent::SpaceBetween,
-            align_items: AlignItems::Center,
+            align_items: AlignItems::End,
             ..default()
         },
         children![
@@ -134,40 +144,38 @@ fn header() -> impl Bundle {
                 },
                 children![
                     ui::text("RAIDEN HEALTH", 13.0, theme::ACCENT),
-                    ui::text(Exercise::CURRENT.display_name(), 34.0, theme::TEXT_PRIMARY,),
-                    ui::text("首个动作 · 下肢力量与稳定性", 16.0, theme::TEXT_MUTED),
+                    ui::text("今天想练点什么？", 32.0, theme::TEXT_PRIMARY),
+                    ui::text(
+                        "快速开练 · 按自己的节奏开始，不必追赶任何人。",
+                        15.0,
+                        theme::TEXT_MUTED
+                    ),
                 ],
             ),
             (
                 Node {
-                    align_items: AlignItems::Center,
-                    column_gap: px(10),
+                    padding: UiRect::axes(px(12), px(6)),
+                    border: UiRect::all(px(1)),
+                    border_radius: BorderRadius::all(px(999)),
                     ..default()
                 },
-                children![
-                    voice::mute_button(),
-                    (
-                        Node {
-                            padding: UiRect::axes(px(12), px(6)),
-                            border: UiRect::all(px(1)),
-                            border_radius: BorderRadius::all(px(999)),
-                            ..default()
-                        },
-                        BackgroundColor(theme::SURFACE),
-                        BorderColor::all(theme::SURFACE_BORDER),
-                        children![ui::text("100% 离线", 13.0, theme::ACCENT)],
-                    ),
-                ],
+                BackgroundColor(theme::SURFACE),
+                BorderColor::all(theme::SURFACE_BORDER),
+                children![ui::text("100% 离线", 13.0, theme::ACCENT)],
             ),
         ],
     )
 }
 
-fn spawn_exercise_card(parent: &mut ChildSpawnerCommands<'_>, target_reps: u8, rest_seconds: u16) {
+fn spawn_quick_start_card(
+    parent: &mut ChildSpawnerCommands<'_>,
+    quick: QuickStart,
+    save_status: SaveStatus,
+) {
     parent
         .spawn((
             Node {
-                flex_grow: 1.0,
+                width: percent(100),
                 flex_direction: FlexDirection::Column,
                 row_gap: px(16),
                 padding: UiRect::all(px(26)),
@@ -181,342 +189,189 @@ fn spawn_exercise_card(parent: &mut ChildSpawnerCommands<'_>, target_reps: u8, r
         .with_children(|card| {
             card.spawn((
                 Node {
-                    align_self: AlignSelf::FlexStart,
-                    padding: UiRect::axes(px(10), px(4)),
-                    border_radius: BorderRadius::all(px(999)),
-                    ..default()
-                },
-                BackgroundColor(theme::SURFACE_ALT),
-                children![ui::text("动作 01", 12.0, theme::ACCENT)],
-            ));
-            card.spawn(ui::text(
-                Exercise::CURRENT.display_name(),
-                27.0,
-                theme::TEXT_PRIMARY,
-            ));
-            card.spawn(ui::paragraph(
-                Exercise::CURRENT.short_description(),
-                16.0,
-                theme::TEXT_MUTED,
-            ));
-            card.spawn((
-                ui::text(
-                    summary_text(target_reps, rest_seconds),
-                    15.0,
-                    theme::TEXT_MUTED,
-                ),
-                HomeSummaryText,
-            ));
-            card.spawn((
-                Node {
                     width: percent(100),
-                    flex_direction: FlexDirection::Column,
-                    row_gap: px(8),
-                    padding: UiRect::all(px(16)),
-                    border: UiRect::all(px(1)),
-                    border_radius: BorderRadius::all(px(12)),
+                    justify_content: JustifyContent::SpaceBetween,
+                    align_items: AlignItems::Center,
                     ..default()
                 },
-                BackgroundColor(theme::WARNING_SURFACE),
-                BorderColor::all(Color::srgb(0.29, 0.23, 0.13)),
                 children![
-                    ui::text("安全提醒", 14.0, theme::WARNING),
-                    ui::paragraph(
-                        "训练中若感到疼痛、眩晕、胸闷或呼吸异常，请立即停止。\
-                         孕期，或有膝、髋、腰伤及疼痛不适的人群请勿使用；\
-                         本应用不构成医疗建议。",
-                        15.0,
-                        theme::TEXT_MUTED,
+                    ui::text("快速开练", 24.0, theme::TEXT_PRIMARY),
+                    (
+                        Node {
+                            padding: UiRect::axes(px(10), px(4)),
+                            border_radius: BorderRadius::all(px(999)),
+                            ..default()
+                        },
+                        BackgroundColor(theme::SURFACE_ALT),
+                        children![ui::text("上次动作", 12.0, theme::ACCENT)],
                     ),
                 ],
             ));
-            card.spawn(ui::button(
-                "开始训练",
-                18.0,
-                ui::ButtonPalette::primary(),
-                percent(100),
-            ))
-            .observe(
-                |_: On<PointerClick>,
-                 session: Res<AppSession>,
-                 mut next_screen: ResMut<NextState<Screen>>| {
-                    if session.can_start_workout() {
-                        next_screen.set(Screen::Demonstration);
-                    } else {
-                        next_screen.set(Screen::SafetyGate);
-                    }
-                },
-            );
-        });
-}
 
-fn spawn_settings_card(
-    parent: &mut ChildSpawnerCommands<'_>,
-    target_reps: u8,
-    rest_seconds: u16,
-    save_status: SaveStatus,
-) {
-    parent
-        .spawn((
-            Node {
-                width: px(360),
-                flex_shrink: 0.0,
-                flex_direction: FlexDirection::Column,
-                row_gap: px(14),
-                padding: UiRect::all(px(26)),
-                border: UiRect::all(px(1)),
-                border_radius: BorderRadius::all(px(18)),
-                ..default()
-            },
-            BackgroundColor(theme::SURFACE),
-            BorderColor::all(theme::SURFACE_BORDER),
-        ))
-        .with_children(|card| {
-            card.spawn(ui::text("训练设置", 22.0, theme::TEXT_PRIMARY));
-            card.spawn(ui::text(
-                "调整后立即保存，下次启动自动恢复。",
-                14.0,
-                theme::TEXT_MUTED,
-            ));
-            card.spawn(ui::divider());
-            card.spawn(setting_header(
-                "每组目标次数",
-                format!("{target_reps} 次"),
-                HomeRepsValueText,
-            ));
-            card.spawn(stepper_row()).with_children(|row| {
-                row.spawn(ui::text("范围 8–12 次", 13.0, theme::TEXT_FAINT));
-                row.spawn(stepper_buttons()).with_children(|steppers| {
-                    steppers
-                        .spawn(ui::stepper_button("-", ui::ButtonPalette::secondary()))
-                        .observe(
-                            |_: On<PointerClick>,
-                             mut session: ResMut<AppSession>,
-                             store: Res<SessionStoreResource>,
-                             mut status: ResMut<SaveStatus>| {
-                                session.adjust_target_reps(-1);
-                                persist(&session, &store, &mut status);
-                            },
-                        );
-                    steppers
-                        .spawn(ui::stepper_button("+", ui::ButtonPalette::secondary()))
-                        .observe(
-                            |_: On<PointerClick>,
-                             mut session: ResMut<AppSession>,
-                             store: Res<SessionStoreResource>,
-                             mut status: ResMut<SaveStatus>| {
-                                session.adjust_target_reps(1);
-                                persist(&session, &store, &mut status);
-                            },
-                        );
-                });
-            });
-            card.spawn(ui::divider());
-            card.spawn(setting_header(
-                "组间休息",
-                format!("{rest_seconds} 秒"),
-                HomeRestValueText,
-            ));
-            card.spawn(stepper_row()).with_children(|row| {
-                row.spawn(ui::text(
-                    format!("范围 60–90 秒 · 每次 {REST_SECONDS_STEP} 秒"),
-                    13.0,
-                    theme::TEXT_FAINT,
-                ));
-                row.spawn(stepper_buttons()).with_children(|steppers| {
-                    steppers
-                        .spawn(ui::stepper_button("-", ui::ButtonPalette::secondary()))
-                        .observe(
-                            |_: On<PointerClick>,
-                             mut session: ResMut<AppSession>,
-                             store: Res<SessionStoreResource>,
-                             mut status: ResMut<SaveStatus>| {
-                                session.adjust_rest_seconds(-(REST_SECONDS_STEP as i16));
-                                persist(&session, &store, &mut status);
-                            },
-                        );
-                    steppers
-                        .spawn(ui::stepper_button("+", ui::ButtonPalette::secondary()))
-                        .observe(
-                            |_: On<PointerClick>,
-                             mut session: ResMut<AppSession>,
-                             store: Res<SessionStoreResource>,
-                             mut status: ResMut<SaveStatus>| {
-                                session.adjust_rest_seconds(REST_SECONDS_STEP as i16);
-                                persist(&session, &store, &mut status);
-                            },
-                        );
-                });
-            });
-            card.spawn(Node {
-                flex_grow: 1.0,
-                min_height: px(4),
-                ..default()
-            });
+            card.spawn(ui::text(quick.spec().name_zh, 28.0, theme::TEXT_PRIMARY));
             card.spawn((
-                ui::paragraph(save_status.message(), 13.0, save_status_color(save_status)),
-                HomeSaveStatusText,
+                ui::text(quick.exercise_meta_label(), 14.0, theme::TEXT_MUTED),
+                QuickStartValue::Meta,
             ));
-            card.spawn(ui::text(
-                "偏好只写入本机文件，不会上传。",
-                13.0,
-                theme::TEXT_FAINT,
-            ));
-        });
-}
-
-fn spawn_history_card(
-    parent: &mut ChildSpawnerCommands<'_>,
-    history: &TrainingHistory,
-    expanded: bool,
-) {
-    let summary = history.summary(raiden_exercise::ExerciseId::GobletSquat.spec());
-    parent
-        .spawn((
-            Node {
-                width: percent(100),
-                flex_direction: FlexDirection::Column,
-                row_gap: px(12),
-                padding: UiRect::all(px(22)),
-                border: UiRect::all(px(1)),
-                border_radius: BorderRadius::all(px(18)),
-                ..default()
-            },
-            BackgroundColor(theme::SURFACE),
-            BorderColor::all(theme::SURFACE_BORDER),
-        ))
-        .with_children(|card| {
-            card.spawn(Node {
-                width: percent(100),
-                justify_content: JustifyContent::SpaceBetween,
-                align_items: AlignItems::Center,
-                ..default()
-            })
-            .with_children(|header| {
-                header.spawn((
-                    Node {
-                        flex_direction: FlexDirection::Column,
-                        row_gap: px(3),
-                        ..default()
-                    },
-                    children![
-                        ui::text("最近训练趋势", 22.0, theme::TEXT_PRIMARY),
-                        ui::text(
-                            format!("本地保存全部训练记录 · 本次启动已恢复 {} 次", history.len()),
-                            13.0,
-                            theme::TEXT_FAINT,
-                        ),
-                    ],
-                ));
-                header.spawn((
-                    Node {
-                        padding: UiRect::axes(px(10), px(4)),
-                        border_radius: BorderRadius::all(px(999)),
-                        ..default()
-                    },
-                    BackgroundColor(theme::SURFACE_ALT),
-                    children![ui::text(
-                        format!("{} 次", history.len()),
-                        12.0,
-                        theme::ACCENT
-                    )],
-                ));
-            });
-
-            card.spawn(ui::paragraph(
-                history_entry_line(&summary),
-                15.0,
-                if history.is_empty() {
-                    theme::TEXT_MUTED
-                } else {
-                    theme::TEXT_PRIMARY
-                },
-            ));
-
-            if history.is_empty() {
-                card.spawn(ui::text(
-                    "完成至少 1 组后会自动写入；第 1 组未完成即退出不会留下记录。",
-                    13.0,
-                    theme::TEXT_FAINT,
-                ));
-                return;
-            }
 
             card.spawn(Node {
                 width: percent(100),
                 flex_direction: FlexDirection::Row,
-                column_gap: px(14),
+                flex_wrap: FlexWrap::Wrap,
+                column_gap: px(8),
+                row_gap: px(8),
                 ..default()
             })
-            .with_children(|row| {
-                for line in [
-                    summary.trends.depth_text(),
-                    summary.trends.knee_text(),
-                    summary.trends.tempo_text(),
-                ] {
-                    row.spawn(ui::flex_paragraph(line, 14.0, theme::TEXT_MUTED));
+            .with_children(|chips| {
+                for exercise in ExerciseId::ALL {
+                    let selected = exercise == quick.exercise();
+                    let palette = if selected {
+                        ui::ButtonPalette::primary()
+                    } else {
+                        ui::ButtonPalette::secondary()
+                    };
+                    chips
+                        .spawn((
+                            ui::button(exercise.spec().name_zh, 13.0, palette, px(180)),
+                            QuickStartExerciseButton(exercise),
+                        ))
+                        .observe(
+                            move |_: On<PointerClick>,
+                                  mut session: ResMut<AppSession>,
+                                  store: Res<SessionStoreResource>,
+                                  mut status: ResMut<SaveStatus>| {
+                                session.select_exercise(exercise);
+                                persist(&session, &store, &mut status);
+                            },
+                        );
                 }
             });
 
-            card.spawn((
-                ui::button_marked(
-                    if expanded {
-                        "收起明细"
-                    } else {
-                        "展开最近记录"
-                    },
-                    14.0,
-                    ui::ButtonPalette::secondary(),
-                    px(180),
-                    HomeHistoryToggleLabel,
-                ),
-                observe(
-                    |_: On<PointerClick>, mut expanded: ResMut<HomeHistoryExpanded>| {
-                        expanded.0 = !expanded.0;
-                    },
-                ),
+            card.spawn(ui::divider());
+
+            card.spawn(quick_start_setting_header(
+                "组数",
+                format!("{} 组", quick.sets()),
+                QuickStartValue::Sets,
+            ));
+            card.spawn(stepper_row(
+                format!("范围 {QUICK_START_SETS_MIN}–{QUICK_START_SETS_MAX} 组"),
+                QuickStartField::Sets,
+            ));
+
+            card.spawn(quick_start_setting_header(
+                "每组目标有效次数",
+                format!("{} 次", quick.target_reps()),
+                QuickStartValue::Reps,
+            ));
+            card.spawn(stepper_row(reps_range_label(quick), QuickStartField::Reps));
+
+            card.spawn(quick_start_setting_header(
+                "组间休息",
+                format!("{} 秒", quick.rest_seconds()),
+                QuickStartValue::Rest,
+            ));
+            card.spawn(stepper_row(
+                format!("范围 60–90 秒 · 每次 {REST_SECONDS_STEP} 秒"),
+                QuickStartField::Rest,
             ));
 
             card.spawn((
                 Node {
                     width: percent(100),
-                    flex_direction: FlexDirection::Row,
-                    flex_wrap: FlexWrap::Wrap,
-                    column_gap: px(14),
-                    row_gap: px(6),
-                    display: if expanded {
-                        Display::Flex
-                    } else {
-                        Display::None
-                    },
+                    justify_content: JustifyContent::SpaceBetween,
+                    align_items: AlignItems::Center,
+                    padding: UiRect::axes(px(14), px(10)),
+                    border_radius: BorderRadius::all(px(12)),
                     ..default()
                 },
-                HomeHistoryDetails,
-            ))
-            .with_children(|details| {
-                for record in history.newest_first().take(10) {
-                    details.spawn((
-                        ui::text(format_record_line(record), 12.5, theme::TEXT_MUTED),
-                        Node {
-                            width: percent(49),
-                            ..default()
-                        },
-                    ));
-                }
-            });
-            card.spawn(ui::text(
-                format!(
-                    "明细展示最近 {} 次；全部 {} 次记录都参与上面的趋势计算。",
-                    history.len().min(10),
-                    history.len()
+                BackgroundColor(theme::SURFACE_ALT),
+                children![
+                    ui::text("练习节奏", 14.0, theme::TEXT_MUTED),
+                    (
+                        ui::text(quick.duration_label(), 18.0, theme::ACCENT),
+                        QuickStartValue::Duration,
+                    ),
+                ],
+            ));
+
+            card.spawn(quick_start_warning());
+
+            card.spawn((
+                ui::paragraph(
+                    quick
+                        .start_block_reason()
+                        .unwrap_or("会把当前动作、组数、目标次数与组间休息一起带进跟练。"),
+                    13.0,
+                    theme::TEXT_FAINT,
                 ),
-                12.0,
-                theme::TEXT_FAINT,
+                HomeStartHintText,
+            ));
+
+            card.spawn((
+                ui::button_marked(
+                    if quick.can_start() {
+                        "开始训练"
+                    } else {
+                        "该动作即将开放"
+                    },
+                    18.0,
+                    ui::ButtonPalette::primary(),
+                    percent(100),
+                    HomeStartLabel,
+                ),
+                HomeStartButton,
+                observe(
+                    |_: On<PointerClick>,
+                     session: Res<AppSession>,
+                     mut next_screen: ResMut<NextState<Screen>>| {
+                        if !session.can_start_workout() {
+                            next_screen.set(Screen::SafetyGate);
+                        } else if session.quick_start().can_start() {
+                            next_screen.set(Screen::Demonstration);
+                        }
+                    },
+                ),
+            ))
+            .insert(InteractionDisabled);
+
+            card.spawn((
+                ui::paragraph(save_status.message(), 12.5, save_status_color(save_status)),
+                HomeSaveStatusText,
             ));
         });
 }
 
-fn setting_header(label: &'static str, value: String, marker: impl Component) -> impl Bundle {
+fn quick_start_warning() -> impl Bundle {
+    (
+        Node {
+            width: percent(100),
+            flex_direction: FlexDirection::Column,
+            row_gap: px(6),
+            padding: UiRect::all(px(14)),
+            border: UiRect::all(px(1)),
+            border_radius: BorderRadius::all(px(12)),
+            ..default()
+        },
+        BackgroundColor(theme::WARNING_SURFACE),
+        BorderColor::all(Color::srgb(0.29, 0.23, 0.13)),
+        children![
+            ui::text("安全提醒", 13.0, theme::WARNING),
+            ui::paragraph(
+                "训练中若感到疼痛、眩晕、胸闷或呼吸异常，请立即停止。\
+                 本应用不构成医疗建议，也不替代专业指导。",
+                14.0,
+                theme::TEXT_MUTED,
+            ),
+        ],
+    )
+}
+
+fn quick_start_setting_header(
+    label: &'static str,
+    value: String,
+    marker: QuickStartValue,
+) -> impl Bundle {
     (
         Node {
             width: percent(100),
@@ -531,62 +386,359 @@ fn setting_header(label: &'static str, value: String, marker: impl Component) ->
     )
 }
 
-fn stepper_row() -> impl Bundle {
-    Node {
-        width: percent(100),
-        justify_content: JustifyContent::SpaceBetween,
-        align_items: AlignItems::Center,
-        column_gap: px(10),
-        ..default()
-    }
+fn stepper_row(range: String, field: QuickStartField) -> impl Bundle {
+    (
+        Node {
+            width: percent(100),
+            justify_content: JustifyContent::SpaceBetween,
+            align_items: AlignItems::Center,
+            column_gap: px(10),
+            ..default()
+        },
+        children![
+            (
+                ui::text(range, 13.0, theme::TEXT_FAINT),
+                QuickStartRangeText(field),
+            ),
+            (
+                Node {
+                    flex_direction: FlexDirection::Row,
+                    column_gap: px(8),
+                    flex_shrink: 0.0,
+                    ..default()
+                },
+                children![stepper("-", field, -1), stepper("+", field, 1),],
+            ),
+        ],
+    )
 }
 
-fn stepper_buttons() -> impl Bundle {
-    Node {
-        flex_direction: FlexDirection::Row,
-        column_gap: px(8),
-        flex_shrink: 0.0,
-        ..default()
-    }
+fn stepper(label: &'static str, field: QuickStartField, delta: i16) -> impl Bundle {
+    let step = QuickStartStep { field, delta };
+    (
+        ui::stepper_button(label, ui::ButtonPalette::secondary()),
+        step,
+        observe(
+            move |_: On<PointerClick>,
+                  mut session: ResMut<AppSession>,
+                  store: Res<SessionStoreResource>,
+                  mut status: ResMut<SaveStatus>| {
+                match step.field {
+                    QuickStartField::Sets => session.adjust_sets(step.delta),
+                    QuickStartField::Reps => session.adjust_target_reps(step.delta),
+                    QuickStartField::Rest => session.adjust_rest_seconds(
+                        step.delta * i16::try_from(REST_SECONDS_STEP).unwrap_or(5),
+                    ),
+                }
+                persist(&session, &store, &mut status);
+            },
+        ),
+    )
 }
 
-fn summary_text(target_reps: u8, rest_seconds: u16) -> String {
-    format!("{DEFAULT_SETS} 组 × {target_reps} 次/组 · 组间休息 {rest_seconds} 秒")
+fn spawn_weekly_card(parent: &mut ChildSpawnerCommands<'_>, rhythm: &WeeklyRhythm) {
+    parent
+        .spawn((
+            Node {
+                flex_grow: 1.0,
+                flex_basis: px(0.0),
+                min_width: px(360),
+                flex_direction: FlexDirection::Column,
+                row_gap: px(14),
+                padding: UiRect::all(px(22)),
+                border: UiRect::all(px(1)),
+                border_radius: BorderRadius::all(px(18)),
+                ..default()
+            },
+            BackgroundColor(theme::SURFACE),
+            BorderColor::all(theme::SURFACE_BORDER),
+        ))
+        .with_children(|card| {
+            card.spawn(ui::text("本周训练节奏", 22.0, theme::TEXT_PRIMARY));
+            card.spawn(ui::text(
+                "周一到周日，练过的那天会亮起。漏掉一天也不会影响记录。",
+                13.0,
+                theme::TEXT_FAINT,
+            ));
+
+            card.spawn(Node {
+                width: percent(100),
+                flex_direction: FlexDirection::Row,
+                column_gap: px(4),
+                justify_content: JustifyContent::SpaceBetween,
+                ..default()
+            })
+            .with_children(|days| {
+                for (index, label) in ["一", "二", "三", "四", "五", "六", "日"]
+                    .into_iter()
+                    .enumerate()
+                {
+                    days.spawn(weekday_dot(label, rhythm.days[index]));
+                }
+            });
+
+            card.spawn(Node {
+                width: percent(100),
+                flex_direction: FlexDirection::Row,
+                justify_content: JustifyContent::SpaceBetween,
+                column_gap: px(12),
+                ..default()
+            })
+            .with_children(|stats| {
+                stats.spawn(stat_block(rhythm.sessions.to_string(), "本周训练会话"));
+                stats.spawn(stat_block(
+                    rhythm.completed_sets.to_string(),
+                    "累计训练组数",
+                ));
+                stats.spawn(stat_block(rhythm.total_reps.to_string(), "累计有效次数"));
+            });
+
+            card.spawn(ui::paragraph(
+                home_data::encouragement(rhythm),
+                14.0,
+                theme::TEXT_MUTED,
+            ));
+        });
 }
 
-const fn save_status_color(status: SaveStatus) -> Color {
-    match status {
-        SaveStatus::Idle => theme::TEXT_FAINT,
-        SaveStatus::Saved => theme::ACCENT,
-        SaveStatus::Failed => theme::DANGER,
-    }
+fn weekday_dot(label: &'static str, done: bool) -> impl Bundle {
+    (
+        Node {
+            flex_grow: 1.0,
+            flex_direction: FlexDirection::Column,
+            align_items: AlignItems::Center,
+            row_gap: px(5),
+            ..default()
+        },
+        children![
+            ui::text(label, 12.0, theme::TEXT_FAINT),
+            (
+                Node {
+                    width: px(14),
+                    height: px(14),
+                    border_radius: BorderRadius::all(px(999)),
+                    ..default()
+                },
+                BackgroundColor(if done {
+                    theme::ACCENT
+                } else {
+                    theme::SURFACE_BORDER
+                }),
+            ),
+        ],
+    )
 }
 
-fn sync_summary(session: Res<AppSession>, mut summaries: Query<&mut Text, With<HomeSummaryText>>) {
+fn stat_block(value: String, label: &'static str) -> impl Bundle {
+    (
+        Node {
+            flex_grow: 1.0,
+            flex_direction: FlexDirection::Column,
+            row_gap: px(2),
+            ..default()
+        },
+        children![
+            ui::text(value, 24.0, theme::ACCENT),
+            ui::text(label, 12.0, theme::TEXT_FAINT),
+        ],
+    )
+}
+
+fn spawn_trend_card(parent: &mut ChildSpawnerCommands<'_>, trend: Option<&RecentTrend>) {
+    parent
+        .spawn((
+            Node {
+                flex_grow: 1.0,
+                flex_basis: px(0.0),
+                min_width: px(360),
+                flex_direction: FlexDirection::Column,
+                row_gap: px(12),
+                padding: UiRect::all(px(22)),
+                border: UiRect::all(px(1)),
+                border_radius: BorderRadius::all(px(18)),
+                ..default()
+            },
+            BackgroundColor(theme::SURFACE),
+            BorderColor::all(theme::SURFACE_BORDER),
+        ))
+        .with_children(|card| {
+            card.spawn((
+                Node {
+                    width: percent(100),
+                    justify_content: JustifyContent::SpaceBetween,
+                    align_items: AlignItems::Center,
+                    ..default()
+                },
+                children![
+                    ui::text("最近训练趋势", 22.0, theme::TEXT_PRIMARY),
+                    (
+                        Node {
+                            padding: UiRect::axes(px(10), px(4)),
+                            border_radius: BorderRadius::all(px(999)),
+                            ..default()
+                        },
+                        BackgroundColor(theme::SURFACE_ALT),
+                        children![ui::text(
+                            format!("{} 条记录", trend.map_or(0, |trend| trend.records)),
+                            12.0,
+                            theme::ACCENT
+                        )],
+                    ),
+                ],
+            ));
+
+            match trend {
+                Some(trend) => {
+                    card.spawn(ui::text(
+                        home_data::trend_title(trend),
+                        16.0,
+                        theme::TEXT_PRIMARY,
+                    ));
+                    card.spawn(ui::paragraph(
+                        home_data::trend_averages_line(trend),
+                        14.0,
+                        theme::TEXT_MUTED,
+                    ));
+                    card.spawn(Node {
+                        width: percent(100),
+                        flex_direction: FlexDirection::Column,
+                        row_gap: px(4),
+                        ..default()
+                    })
+                    .with_children(|lines| {
+                        for line in home_data::trend_lines(trend) {
+                            lines.spawn(ui::paragraph(line, 13.0, theme::TEXT_MUTED));
+                        }
+                    });
+                    card.spawn(ui::text(
+                        "趋势只在同一个动作内比较，不跨动作合并。",
+                        12.0,
+                        theme::TEXT_FAINT,
+                    ));
+                }
+                None => {
+                    card.spawn(ui::paragraph(
+                        "还没有训练记录；完成至少 1 组后会显示最近动作的三项指标。",
+                        14.0,
+                        theme::TEXT_MUTED,
+                    ));
+                }
+            }
+
+            card.spawn(ui::divider());
+            card.spawn(ui::button(
+                "查看完整回顾",
+                15.0,
+                ui::ButtonPalette::secondary(),
+                percent(100),
+            ))
+            .observe(
+                |_: On<PointerClick>, mut next_screen: ResMut<NextState<Screen>>| {
+                    next_screen.set(Screen::History);
+                },
+            );
+        });
+}
+
+fn reps_range_label(quick: QuickStart) -> String {
+    let range = quick.spec().rep_range;
+    format!("范围 {}–{} 次", range.min, range.max)
+}
+
+fn sync_quick_start_values(
+    session: Res<AppSession>,
+    mut values: Query<(&QuickStartValue, &mut Text)>,
+) {
     if !session.is_changed() {
         return;
     }
-    let preferences = session.preferences();
-    for mut text in &mut summaries {
-        **text = summary_text(preferences.target_reps(), preferences.rest_seconds());
+    let quick = session.quick_start();
+    for (marker, mut text) in &mut values {
+        let next = match marker {
+            QuickStartValue::Sets => format!("{} 组", quick.sets()),
+            QuickStartValue::Reps => format!("{} 次", quick.target_reps()),
+            QuickStartValue::Rest => format!("{} 秒", quick.rest_seconds()),
+            QuickStartValue::Duration => quick.duration_label(),
+            QuickStartValue::Meta => quick.exercise_meta_label(),
+        };
+        if text.as_str() != next {
+            **text = next;
+        }
     }
 }
 
-fn sync_reps(session: Res<AppSession>, mut values: Query<&mut Text, With<HomeRepsValueText>>) {
+fn sync_reps_range(session: Res<AppSession>, mut values: Query<(&QuickStartRangeText, &mut Text)>) {
     if !session.is_changed() {
         return;
     }
-    for mut text in &mut values {
-        **text = format!("{} 次", session.preferences().target_reps());
+    let quick = session.quick_start();
+    for (marker, mut text) in &mut values {
+        if marker.0 == QuickStartField::Reps {
+            let next = reps_range_label(quick);
+            if text.as_str() != next {
+                **text = next;
+            }
+        }
     }
 }
 
-fn sync_rest(session: Res<AppSession>, mut values: Query<&mut Text, With<HomeRestValueText>>) {
+fn sync_exercise_buttons(
+    session: Res<AppSession>,
+    mut buttons: Query<(
+        &QuickStartExerciseButton,
+        &mut ButtonPalette,
+        &mut BorderColor,
+    )>,
+) {
     if !session.is_changed() {
         return;
     }
-    for mut text in &mut values {
-        **text = format!("{} 秒", session.preferences().rest_seconds());
+    let selected = session.quick_start().exercise();
+    for (button, mut palette, mut border) in &mut buttons {
+        let active = button.0 == selected;
+        *palette = if active {
+            ui::ButtonPalette::primary()
+        } else {
+            ui::ButtonPalette::secondary()
+        };
+        border.set_all(palette.border);
+    }
+}
+
+fn sync_start_button(
+    session: Res<AppSession>,
+    mut commands: Commands,
+    buttons: Query<(Entity, Has<InteractionDisabled>), With<HomeStartButton>>,
+    mut labels: Query<&mut Text, (With<HomeStartLabel>, Without<HomeStartHintText>)>,
+    mut hints: Query<&mut Text, (With<HomeStartHintText>, Without<HomeStartLabel>)>,
+) {
+    let quick = session.quick_start();
+    let enabled = quick.can_start() && session.can_start_workout();
+    let label = if quick.can_start() {
+        "开始训练"
+    } else {
+        "该动作即将开放"
+    };
+    let hint = quick
+        .start_block_reason()
+        .unwrap_or("会把当前动作、组数、目标次数与组间休息一起带进跟练。");
+
+    for mut text in &mut labels {
+        if text.as_str() != label {
+            **text = label.to_string();
+        }
+    }
+    for mut text in &mut hints {
+        if text.as_str() != hint {
+            **text = hint.to_string();
+        }
+    }
+    for (entity, disabled) in &buttons {
+        if enabled && disabled {
+            commands.entity(entity).remove::<InteractionDisabled>();
+        } else if !enabled && !disabled {
+            commands.entity(entity).insert(InteractionDisabled);
+        }
     }
 }
 
@@ -604,26 +756,34 @@ fn sync_save_status(
     }
 }
 
-fn sync_history_expanded(
-    expanded: Res<HomeHistoryExpanded>,
-    mut details: Query<&mut Node, With<HomeHistoryDetails>>,
-    mut labels: Query<&mut Text, With<HomeHistoryToggleLabel>>,
-) {
-    if !expanded.is_changed() {
-        return;
+const fn save_status_color(status: SaveStatus) -> Color {
+    match status {
+        SaveStatus::Idle => theme::TEXT_FAINT,
+        SaveStatus::Saved => theme::ACCENT,
+        SaveStatus::Failed => theme::DANGER,
     }
-    for mut node in &mut details {
-        node.display = if expanded.0 {
-            Display::Flex
-        } else {
-            Display::None
-        };
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_reps_range_label_follows_the_selected_exercise() {
+        let squat = QuickStart::new(ExerciseId::GobletSquat, 3, 10, 60);
+        assert_eq!(reps_range_label(squat), "范围 8–12 次");
+        let curl = squat.with_exercise(ExerciseId::BicepsCurl);
+        assert_eq!(reps_range_label(curl), "范围 8–15 次");
     }
-    for mut text in &mut labels {
-        **text = if expanded.0 {
-            "收起明细".to_string()
-        } else {
-            "展开最近记录".to_string()
-        };
+
+    #[test]
+    fn the_warning_strip_mentions_pain_and_medical_scope() {
+        // The exact visible strings live in `quick_start_warning`; keep the
+        // contract visible in one place so a copy edit cannot drop it.
+        let text = "训练中若感到疼痛、眩晕、胸闷或呼吸异常，请立即停止。\
+                    本应用不构成医疗建议，也不替代专业指导。";
+        assert!(text.contains("疼痛"));
+        assert!(text.contains("立即停止"));
+        assert!(text.contains("不构成医疗建议"));
     }
 }

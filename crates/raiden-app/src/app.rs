@@ -13,7 +13,7 @@ pub fn run() {
     let store = SessionStore::open_default();
     let store_path = store.path().display().to_string();
     let outcome = store.load();
-    let app_session = AppSession::from_snapshot(outcome.session.clone());
+    let mut app_session = AppSession::from_snapshot(outcome.session.clone());
     let initial_screen = std::env::var("RAIDEN_START_SCREEN")
         .ok()
         .and_then(|value| match value.as_str() {
@@ -65,6 +65,9 @@ pub fn run() {
     // Load after the default plugins install the tracing subscriber so the
     // restore/fallback reason is visible in the log.
     let training_history = history::load_history(&store);
+    if let Some(record) = training_history.latest() {
+        app_session.remember_last_exercise(record.exercise_id());
+    }
 
     app.insert_resource(ClearColor(theme::BACKGROUND))
         .insert_resource(SessionStoreResource(store))
