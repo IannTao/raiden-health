@@ -31,6 +31,23 @@ fn setup(
         return;
     }
 
+    let stale = session.needs_reacknowledgement();
+    let card_label = if stale {
+        "安全门禁 · 条款已更新"
+    } else {
+        "安全门禁 · 首次使用"
+    };
+    let title = if stale {
+        "安全条款有更新，请重新确认"
+    } else {
+        "开始前，请先了解安全边界"
+    };
+    let intro = if stale {
+        "我们更新了安全条款。请重新阅读下面的说明，勾选确认后才会进入训练首页。"
+    } else {
+        "这是一款居家力量练习辅助工具。请先阅读下面的说明，勾选确认后才会进入训练首页。"
+    };
+
     commands
         .spawn((
             ui::screen_root(),
@@ -62,22 +79,13 @@ fn setup(
                     },
                     children![
                         ui::text("RAIDEN HEALTH", 13.0, theme::ACCENT),
-                        ui::text("安全门禁 · 首次使用", 13.0, theme::TEXT_FAINT),
+                        ui::text(card_label, 13.0, theme::TEXT_FAINT),
                     ],
                 ));
 
-                card.spawn(ui::paragraph(
-                    "开始前，请先了解安全边界",
-                    32.0,
-                    theme::TEXT_PRIMARY,
-                ));
+                card.spawn(ui::paragraph(title, 32.0, theme::TEXT_PRIMARY));
 
-                card.spawn(ui::paragraph(
-                    "这是一款居家力量练习辅助工具。请先阅读下面的说明，\
-                     勾选确认后才会进入训练首页。",
-                    17.0,
-                    theme::TEXT_MUTED,
-                ));
+                card.spawn(ui::paragraph(intro, 17.0, theme::TEXT_MUTED));
 
                 card.spawn(ui::divider());
 

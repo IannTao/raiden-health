@@ -47,11 +47,17 @@ impl SessionSnapshot {
     /// acknowledgement plus the two training preferences). Unspecified
     /// partitions take their defaults.
     pub fn new(safety_acknowledged: bool, preferences: WorkoutPreferences) -> Self {
-        Self {
-            safety: SafetySettings {
-                acknowledged: safety_acknowledged,
+        let safety = if safety_acknowledged {
+            SafetySettings {
+                acknowledged: true,
+                acknowledged_version: SAFETY_POLICY_VERSION,
                 ..SafetySettings::default()
-            },
+            }
+        } else {
+            SafetySettings::default()
+        };
+        Self {
+            safety,
             training: TrainingSettings {
                 target_reps: preferences.target_reps(),
                 rest_seconds: preferences.rest_seconds(),
@@ -98,15 +104,18 @@ impl Default for SafetySettings {
 
 impl SafetySettings {
     /// `true` when the stored acknowledgement covers the published policy.
-    /// Persisted only in #23; requiring re-acknowledgement on mismatch is
-    /// issue #25's job.
+    /// A mismatch (`acknowledged_version < policy_version`) forces the safety
+    /// gate again; `raiden-app` owns the screen routing (#25).
     pub const fn covers_current_policy(self) -> bool {
         self.acknowledged && self.acknowledged_version >= self.policy_version
     }
 
     pub(crate) fn sanitized(self) -> Self {
+        // The build, not the file, decides which policy is currently
+        // published. Keeping an older file's number would silently let a
+        // pre-upgrade acknowledgement through.
         Self {
-            policy_version: self.policy_version.max(1),
+            policy_version: SAFETY_POLICY_VERSION,
             ..self
         }
     }

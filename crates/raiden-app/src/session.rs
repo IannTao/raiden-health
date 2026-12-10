@@ -1,7 +1,9 @@
 use bevy::prelude::*;
-use raiden_domain::{GateError, SafetyGate, WorkoutPreferences};
-use raiden_store::{SessionSnapshot, SessionStore};
+use raiden_domain::{GateError, SafetyGate};
+use raiden_exercise::ExerciseId;
+use raiden_store::{SAFETY_POLICY_VERSION, SessionSnapshot, SessionStore};
 
+use crate::quick_start::QuickStart;
 use crate::screens::Screen;
 
 /// Bevy resource wrapper around the UI-independent store.
@@ -10,32 +12,39 @@ pub struct SessionStoreResource(pub SessionStore);
 
 /// Runtime view of everything restored from and written to the local store.
 ///
-/// The gate and the two currently wired preferences are edited live; the
-/// rest of the v2 partitions (camera/voice/avatar/ui and the remaining
-/// training switches) are carried through untouched so saving never resets
-/// settings this build does not edit yet. Requiring re-acknowledgement when
-/// `acknowledged_version < policy_version` is issue #25, not this wiring.
+/// The gate and the quick-start parameters are edited live; the rest of the v2
+/// partitions (camera/voice/avatar/ui and the remaining training switches) are
+/// carried through untouched so saving never resets settings this build does
+/// not edit yet.
 #[derive(Resource)]
 pub struct AppSession {
     gate: SafetyGate,
-    preferences: WorkoutPreferences,
+    quick_start: QuickStart,
     partitions: SessionSnapshot,
 }
 
 impl AppSession {
-    pub fn from_snapshot(snapshot: SessionSnapshot) -> Self {
+    pub fn from_snapshot(mut snapshot: SessionSnapshot) -> Self {
+        // The running build publishes its own policy version; a file written
+        // by an older build must not keep its old number and skip the gate.
+        snapshot.safety.policy_version = SAFETY_POLICY_VERSION;
+        let acknowledged = snapshot.safety.covers_current_policy();
+        let quick_start = QuickStart::from_training(ExerciseId::GobletSquat, snapshot.training);
         Self {
-            gate: SafetyGate::restored(snapshot.safety.acknowledged),
-            preferences: snapshot.training.preferences(),
+            gate: SafetyGate::restored(acknowledged),
+            quick_start,
             partitions: snapshot,
         }
     }
 
     pub fn snapshot(&self) -> SessionSnapshot {
         let mut snapshot = self.partitions.clone();
-        snapshot.safety.acknowledged = self.gate.is_acknowledged();
-        snapshot.training.target_reps = self.preferences.target_reps();
-        snapshot.training.rest_seconds = self.preferences.rest_seconds();
+        snapshot.safety.policy_version = SAFETY_POLICY_VERSION;
+        snapshot.safety.acknowledged =
+            self.gate.is_acknowledged() && self.partitions.safety.covers_current_policy();
+        snapshot.training.sets = self.quick_start.sets();
+        snapshot.training.target_reps = self.quick_start.target_reps();
+        snapshot.training.rest_seconds = self.quick_start.rest_seconds();
         snapshot
     }
 
@@ -43,8 +52,18 @@ impl AppSession {
         self.gate
     }
 
-    pub fn preferences(&self) -> WorkoutPreferences {
-        self.preferences
+    pub fn quick_start(&self) -> QuickStart {
+        self.quick_start
+    }
+
+    /// The most recently practiced exercise becomes the quick-start default.
+    /// The target is reclamped into that exercise's safe range.
+    pub fn remember_last_exercise(&mut self, exercise: ExerciseId) {
+        self.quick_start = self.quick_start.with_exercise(exercise);
+    }
+
+    pub fn select_exercise(&mut self, exercise: ExerciseId) {
+        self.quick_start = self.quick_start.with_exercise(exercise);
     }
 
     pub fn toggle_confirmation(&mut self) {
@@ -55,20 +74,32 @@ impl AppSession {
     pub fn confirm_safety_gate(&mut self) -> Result<(), GateError> {
         self.gate.confirm()?;
         // The user just acknowledged the currently published policy.
-        self.partitions.safety.acknowledged_version = self.partitions.safety.policy_version.max(1);
+        self.partitions.safety.acknowledged = true;
+        self.partitions.safety.policy_version = SAFETY_POLICY_VERSION;
+        self.partitions.safety.acknowledged_version = SAFETY_POLICY_VERSION;
         Ok(())
     }
 
+    pub fn adjust_sets(&mut self, delta: i16) {
+        self.quick_start = self.quick_start.adjust_sets(delta);
+    }
+
     pub fn adjust_target_reps(&mut self, delta: i16) {
-        self.preferences = self.preferences.adjust_target_reps(delta);
+        self.quick_start = self.quick_start.adjust_target_reps(delta);
     }
 
     pub fn adjust_rest_seconds(&mut self, delta: i16) {
-        self.preferences = self.preferences.adjust_rest_seconds(delta);
+        self.quick_start = self.quick_start.adjust_rest_seconds(delta);
+    }
+
+    /// Whether the previous acknowledgement is behind the current policy and
+    /// the gate must be shown again.
+    pub fn needs_reacknowledgement(&self) -> bool {
+        self.partitions.safety.acknowledged && !self.partitions.safety.covers_current_policy()
     }
 
     pub fn can_start_workout(&self) -> bool {
-        self.gate.can_start_workout()
+        self.gate.can_start_workout() && self.partitions.safety.covers_current_policy()
     }
 }
 
@@ -117,13 +148,26 @@ pub fn initial_screen(session: &AppSession) -> Screen {
 mod tests {
     use super::*;
     use raiden_domain::WorkoutPreferences;
+    use raiden_store::SafetySettings;
     use tempfile::tempdir;
+
+    fn snapshot_with_version(acknowledged_version: u32) -> SessionSnapshot {
+        SessionSnapshot {
+            safety: SafetySettings {
+                acknowledged: true,
+                acknowledged_version,
+                policy_version: SAFETY_POLICY_VERSION,
+            },
+            ..SessionSnapshot::default()
+        }
+    }
 
     #[test]
     fn a_fresh_snapshot_opens_the_safety_gate() {
         let session = AppSession::from_snapshot(SessionSnapshot::default());
         assert_eq!(initial_screen(&session), Screen::SafetyGate);
         assert!(!session.can_start_workout());
+        assert!(!session.needs_reacknowledgement());
     }
 
     #[test]
@@ -132,10 +176,48 @@ mod tests {
             AppSession::from_snapshot(SessionSnapshot::new(true, WorkoutPreferences::default()));
         assert_eq!(initial_screen(&session), Screen::Home);
         assert!(session.can_start_workout());
+        assert!(!session.needs_reacknowledgement());
     }
 
     #[test]
-    fn acknowledgement_and_adjusted_preferences_survive_a_restart() {
+    fn an_acknowledgement_behind_the_policy_requires_the_gate_again() {
+        let session = AppSession::from_snapshot(snapshot_with_version(0));
+        assert_eq!(initial_screen(&session), Screen::SafetyGate);
+        assert!(!session.can_start_workout());
+        assert!(session.needs_reacknowledgement());
+    }
+
+    #[test]
+    fn reacknowledging_records_the_current_version_and_opens_the_home_screen() {
+        let directory = tempdir().unwrap();
+        let path = directory.path().join("session.json");
+        let store = SessionStore::new(&path);
+        store.save(&snapshot_with_version(0)).unwrap();
+
+        let mut session = AppSession::from_snapshot(store.load().session);
+        assert!(session.needs_reacknowledgement());
+
+        session.toggle_confirmation();
+        session.confirm_safety_gate().unwrap();
+        let mut status = SaveStatus::Idle;
+        persist(&session, &SessionStoreResource(store.clone()), &mut status);
+        assert_eq!(status, SaveStatus::Saved);
+        assert_eq!(initial_screen(&session), Screen::Home);
+
+        let restarted = AppSession::from_snapshot(SessionStore::new(&path).load().session);
+        assert_eq!(initial_screen(&restarted), Screen::Home);
+        assert!(!restarted.needs_reacknowledgement());
+    }
+
+    #[test]
+    fn acknowledging_without_ticking_the_box_is_refused() {
+        let mut session = AppSession::from_snapshot(snapshot_with_version(0));
+        assert!(session.confirm_safety_gate().is_err());
+        assert_eq!(initial_screen(&session), Screen::SafetyGate);
+    }
+
+    #[test]
+    fn acknowledgement_and_adjusted_quick_start_survive_a_restart() {
         let directory = tempdir().unwrap();
         let path = directory.path().join("raiden-health/session.json");
 
@@ -145,6 +227,7 @@ mod tests {
 
             session.toggle_confirmation();
             session.confirm_safety_gate().unwrap();
+            session.adjust_sets(1);
             session.adjust_target_reps(2);
             session.adjust_rest_seconds(30);
 
@@ -157,14 +240,24 @@ mod tests {
 
         assert_eq!(initial_screen(&restarted), Screen::Home);
         assert!(restarted.can_start_workout());
-        assert_eq!(restarted.preferences().target_reps(), 12);
-        assert_eq!(restarted.preferences().rest_seconds(), 90);
+        assert_eq!(restarted.quick_start().sets(), 4);
+        assert_eq!(restarted.quick_start().target_reps(), 12);
+        assert_eq!(restarted.quick_start().rest_seconds(), 90);
         assert!(restarted_snapshot.safety.acknowledged);
         assert_eq!(
-            restarted_snapshot.safety.acknowledged_version,
-            restarted_snapshot.safety.policy_version,
+            restarted_snapshot.safety.acknowledged_version, SAFETY_POLICY_VERSION,
             "confirming records the published policy version"
         );
+    }
+
+    #[test]
+    fn the_last_practiced_exercise_becomes_the_quick_start_default() {
+        let mut session =
+            AppSession::from_snapshot(SessionSnapshot::new(true, WorkoutPreferences::default()));
+        assert_eq!(session.quick_start().exercise(), ExerciseId::GobletSquat);
+        session.remember_last_exercise(ExerciseId::BicepsCurl);
+        assert_eq!(session.quick_start().exercise(), ExerciseId::BicepsCurl);
+        assert_eq!(session.quick_start().target_reps(), 10);
     }
 
     #[test]
