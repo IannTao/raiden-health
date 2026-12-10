@@ -11,6 +11,7 @@ use crate::avatar::{
 use crate::screens::Screen;
 use crate::session::AppSession;
 use crate::voice::{self, VoiceRuntime};
+use crate::workout::WorkoutState;
 use crate::{theme, ui};
 use raiden_voice::StopReason;
 
@@ -291,10 +292,12 @@ fn skip_button() -> impl Bundle {
              mut status: ResMut<DemoStatus>,
              mut voice: ResMut<VoiceRuntime>,
              mut commands: Commands,
+             mut workout: ResMut<WorkoutState>,
              mut next_screen: ResMut<NextState<Screen>>| {
                 voice.stop(StopReason::Skipped);
                 voice.stop_playback(&mut commands);
                 status.0 = DemoOutcome::Skipped;
+                workout.skip_demonstration();
                 next_screen.set(Screen::StationCheck);
             },
         ),
@@ -428,12 +431,14 @@ fn skip_with_keyboard(
     mut status: ResMut<DemoStatus>,
     mut voice: ResMut<VoiceRuntime>,
     mut commands: Commands,
+    mut workout: ResMut<WorkoutState>,
     mut next_screen: ResMut<NextState<Screen>>,
 ) {
     if keys.just_pressed(KeyCode::Escape) {
         voice.stop(StopReason::Skipped);
         voice.stop_playback(&mut commands);
         status.0 = DemoOutcome::Skipped;
+        workout.skip_demonstration();
         next_screen.set(Screen::StationCheck);
     }
 }

@@ -5182,6 +5182,7 @@ dependencies = [
  "raiden-cue",
  "raiden-domain",
  "raiden-exercise",
+ "raiden-flow",
  "raiden-history",
  "raiden-pose",
  "raiden-squat",
@@ -5216,6 +5217,15 @@ name = "raiden-exercise"
 version = "0.1.0"
 dependencies = [
  "raiden-pose",
+]
+
+[[package]]
+name = "raiden-flow"
+version = "0.1.0"
+dependencies = [
+ "raiden-domain",
+ "raiden-exercise",
+ "raiden-history",
 ]
 
 [[package]]

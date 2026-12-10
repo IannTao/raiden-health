@@ -1,0 +1,15 @@
+[package]
+name = "raiden-flow"
+description = "Pure workout-sequence state machine for raiden-health immersive sessions"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[dependencies]
+raiden-domain = { workspace = true }
+raiden-exercise = { workspace = true }
+raiden-history = { workspace = true }
+
+[lints]
+workspace = true

@@ -16,7 +16,7 @@ use crate::pose::{CameraState, PoseRuntime, PreviewFrame};
 use crate::screens::Screen;
 use crate::session::AppSession;
 use crate::voice::{self, VoiceRuntime};
-use crate::workout::{Interrupt, SessionEndRequest, WorkoutState, interrupt_training};
+use crate::workout::{Interrupt, WorkoutState, interrupt_training};
 use crate::{theme, ui};
 use raiden_pose::keypoint::KeypointKind;
 
@@ -321,13 +321,11 @@ fn spawn_live_panel(parent: &mut ChildSpawnerCommands<'_>) {
                             |_: On<PointerClick>,
                              mut state: ResMut<WorkoutState>,
                              mut voice: ResMut<VoiceRuntime>,
-                             mut commands: Commands,
-                             mut request: ResMut<SessionEndRequest>| {
+                             mut commands: Commands| {
                                 interrupt_training(
                                     &mut state,
                                     &mut voice,
                                     &mut commands,
-                                    &mut request,
                                     Interrupt::Pause,
                                 );
                             },
@@ -344,13 +342,11 @@ fn spawn_live_panel(parent: &mut ChildSpawnerCommands<'_>) {
                             |_: On<PointerClick>,
                              mut state: ResMut<WorkoutState>,
                              mut voice: ResMut<VoiceRuntime>,
-                             mut commands: Commands,
-                             mut request: ResMut<SessionEndRequest>| {
+                             mut commands: Commands| {
                                 interrupt_training(
                                     &mut state,
                                     &mut voice,
                                     &mut commands,
-                                    &mut request,
                                     Interrupt::End,
                                 );
                             },
@@ -440,17 +436,26 @@ fn spawn_pause_overlay(parent: &mut ChildSpawnerCommands<'_>) {
                             |_: On<PointerClick>,
                              mut state: ResMut<WorkoutState>,
                              mut voice: ResMut<VoiceRuntime>,
-                             mut commands: Commands,
-                             mut request: ResMut<SessionEndRequest>| {
+                             mut commands: Commands| {
                                 interrupt_training(
                                     &mut state,
                                     &mut voice,
                                     &mut commands,
-                                    &mut request,
                                     Interrupt::Pause,
                                 );
                             },
                         ),
+                    ));
+                    card.spawn((
+                        ui::button(
+                            "重做本组",
+                            17.0,
+                            ui::ButtonPalette::secondary(),
+                            percent(100),
+                        ),
+                        observe(|_: On<PointerClick>, mut state: ResMut<WorkoutState>| {
+                            state.redo_set();
+                        }),
                     ));
                     card.spawn((
                         ui::button(
@@ -463,13 +468,11 @@ fn spawn_pause_overlay(parent: &mut ChildSpawnerCommands<'_>) {
                             |_: On<PointerClick>,
                              mut state: ResMut<WorkoutState>,
                              mut voice: ResMut<VoiceRuntime>,
-                             mut commands: Commands,
-                             mut request: ResMut<SessionEndRequest>| {
+                             mut commands: Commands| {
                                 interrupt_training(
                                     &mut state,
                                     &mut voice,
                                     &mut commands,
-                                    &mut request,
                                     Interrupt::End,
                                 );
                             },
