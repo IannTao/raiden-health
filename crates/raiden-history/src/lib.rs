@@ -415,6 +415,14 @@ impl TrainingRecord {
         self.sets.iter().map(|set| u32::from(set.reps)).sum()
     }
 
+    /// Wall-clock duration of the practice in seconds, clamped at zero so a
+    /// corrupted finish-before-start stamp never produces a negative total.
+    pub fn duration_seconds(&self) -> i64 {
+        self.finished_at_unix_seconds
+            .saturating_sub(self.started_at_unix_seconds)
+            .max(0)
+    }
+
     /// The `2/3 组` label shared by the summary page and history rows.
     pub fn sets_label(&self) -> String {
         format!("{}/{} 组", self.completed_sets(), self.total_sets)
@@ -897,6 +905,33 @@ mod tests {
         assert!(history.push(record));
         assert_eq!(history.len(), 1);
         assert_eq!(history.latest().unwrap().sets_label(), "1/3 组");
+    }
+
+    #[test]
+    fn practice_duration_is_clamped_at_zero() {
+        let record = TrainingRecord::from_summaries(
+            7,
+            90,
+            700,
+            None,
+            RecordMode::Assessed,
+            3,
+            &[summary(0.6, 1, 2)],
+        )
+        .unwrap();
+        assert_eq!(record.duration_seconds(), 610);
+        let inverted = TrainingRecord::new(
+            8,
+            700,
+            90,
+            ExerciseId::GobletSquat,
+            None,
+            RecordMode::Assessed,
+            1,
+            vec![metrics(0.6, 0.1, 0.1, 1.0, 1.0)],
+        )
+        .unwrap();
+        assert_eq!(inverted.duration_seconds(), 0);
     }
 
     #[test]
