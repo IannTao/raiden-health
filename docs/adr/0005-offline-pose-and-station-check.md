@@ -75,6 +75,14 @@ MVP-4 要在完全断网的 Windows 桌面上，从 USB/内置摄像头采集画
 - 视角：用肩宽 / 肩踝身高估计偏航角。正面成人该比例约 0.30；`yaw = acos(ratio / 0.30)`，接受 0°–45°，超过 45° 判为侧身。该启发式不追求 3D 精度，只用于拒绝完全侧身；文案引导「正面或前斜 30°–45°」。
 - 计时：首个合格帧记录起始时间戳；`timestamp - start >= 1500 ms` 解锁。任一帧缺失/低置信/出框/顺序错误/过远/侧身 → 立即清空起始时间并回到等待，必须重新连续满 1.5 秒。恰好 1.5 秒解锁、1.4 秒不解锁、中途丢 1 帧重置、缺膝/踝不计数均有单测（`crates/raiden-pose/tests/station.rs`）。
 
+### V1 #26：镜像、参考框与取消倒数后的重新累计
+
+阈值与判定规则不变；只增加三个界面/管线能力：
+
+- **默认左右镜像**：`PoseRuntime::set_mirror(true)` 在采集线程的降采样同一趟里翻转 x，并在发布观察前把关键点 `x → 1 - x`。站位自检仍在未镜像坐标上运行（阈值、边距、身高、yaw 都是左右对称或只依赖宽度，因此结论一致），界面上的预览与关键点则始终对齐。设置来源是 `session.json` 的 `camera.mirror`，默认 `true`；开关 UI 属 #34。
+- **半透明人形参考框**：站位页在预览上叠加头部、躯干、双臂、双腿的轮廓；未入框为暖色、`Holding/Ready` 后变为强调色。它只是可视参考，不参与判定，也不改变 8 点、0.45 身高、1.5 秒等阈值。
+- **重新累计**：`PoseRuntime::reset_station()` 通过原子标志让推理线程对 `StationCheck` 调用 `reset()`，并清掉主线程最近一帧快照。取消 3 秒倒数（`Space` / 出框）后调用它，因此即使人没有离开画面，也必须重新连续满 1.5 秒才能再次解锁。对应测试在 `crates/raiden-pose/tests/station.rs`。
+
 ## 降级路径
 
 `CameraError` 有 `NoCamera`、`PermissionDenied`、`DeviceBusy`、`Disconnected`、`OpenFailed`、`UnsupportedPlatform`、`VideoFile`、`EndOfStream`。前五类带上中文 `message_zh` 与 `guidance_zh`，其中权限被拒明确指向：

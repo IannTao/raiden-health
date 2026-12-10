@@ -26,4 +26,5 @@ mod recording;
 pub use arbiter::{CueArbiter, DropReason, StopReason, SubmitOutcome};
 pub use coach::{CueId, CuePriority, SpeechCue, VoiceCoach};
 pub use narration::{DEMO_NARRATION, NarrationCursor, NarrationLine};
+pub use raiden_cue::SpeechPriority;
 pub use recording::{CoachCall, RecordingCoach};

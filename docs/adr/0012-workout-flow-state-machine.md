@@ -91,7 +91,7 @@ Demonstration ──► StationCheck ──► Countdown ──► Training ─�
 
 - `current_set()`：跟练/站位/倒数期间是「已完成组数 + 1」并钳到总组数；休息、待保存、总结期间是「刚完成的组号」。
 - 休息倒计时使用 `RestTimer`：60 秒默认、构造时钳到 60–90、超时钳到 0、`+15` 秒叠加、暂停不走表。
-- 自动倒数（#21 的 3 秒语音+视觉倒数）已经建模为 `Countdown` 阶段，但本期 app 以 `countdown = 0` 配置，保持抽取前的行为：站位解锁后直接开练。后续接线只改配置，不改状态机。
+- 自动倒数（#21 的 3 秒语音+视觉倒数）建模为 `Countdown` 阶段。#26 起默认配置为 `with_auto_countdown()`（3 秒），站位解锁后进入倒数；手动模式仍用 `countdown = 0`，解锁后直接开练。
 - `mode: demo_only` 是 #30 的入口：`FlowConfig::demo_only()` 只改变写入记录的 `mode`，record 转成零评估指标；本期不实现对应 UI。
 
 ## 暂停语义
@@ -168,10 +168,19 @@ Demonstration ──► StationCheck ──► Countdown ──► Training ─�
 
 `raiden-app` 既有集成测试 `session_timing`、`squat_benchmarks` 不改断言，接线后继续通过。
 
+## V1 #26 自动倒数接线
+
+- `FlowConfig::with_auto_countdown()` 固定 3 秒；`WorkoutState::begin_quick_start_with(quick_start, auto_countdown)` 从本地训练设置读取开关。关闭时 `countdown = 0`，`StationLocked` 直接进入 `Training`，站位页保留可点击的「开始跟练」。
+- `Countdown` 阶段的页面仍是**站位自检页**：预览、人形参考框、4 秒站位引导和出框检测都还在同一块画面上。`drive_flow_screen` 把 `StationCheck | Countdown` 都映射到 `Screen::StationCheck`；倒数归零进入 `Training` 后才切到跟练页。
+- `CountdownTick` 的 delta 来自采集帧时间戳；`CountdownStarted { seconds }` 与逐秒的 `CountdownSecond { remaining_seconds }` 是纯提示事件，站位页把它们交给语音仲裁（`StationGuidance`），画面显示同一秒数。
+- 取消有两条入口，最终都发 `CountdownCancelled` / `StationLost`：`Space` 或「取消倒数」按钮，和倒数期间任一必需关键点离开画面/摄像头不可用。取消后回到 `StationCheck`、清空剩余倒数，并且 `PoseRuntime::reset_station()` 丢弃已累计的 1.5 秒，下一次必须是新的连续 1.5 秒。
+- 取消的语音走 `CueArbiter::stop(Skipped)`；`pending_voice` 清空，被取消的数字不会补播。
+- 设置读取只做行为：`AppSession::auto_countdown()` 来自 `session.json` 的 `training.auto_countdown`，`AppSession::camera_mirror()` 来自 `camera.mirror`。设置中心 UI 属 #34。
+
 ## Consequences
 
 - `raiden-app` 不再持有阶段规则；屏幕路由由 `Stage` 映射，写盘由 `AwaitingSave` 驱动，`Space`/`Esc` 仍走唯一入口 `interrupt_training`。
 - 阶段推进、暂停、重做、保存顺序都可以用一条事件序列回归；新增动作只接分析器，不复制训练流。
-- 自动倒数已建模但配置为零，因此本期行为与抽取前一致；#21 的自动开练接线是配置变更。
+- 自动倒数在 #26 接线为默认 3 秒；手动开始只是把配置切回 `countdown = 0`，阶段规则没有分叉。
 - 保存失败从「静默」变成「明确可见」，这是本期有意收紧的唯一用户可见行为。
 - 多动作训练日的动作间 90 秒过渡、跳过动作、无识别伴练 UI 仍属于 #45 / #30，不在本 ADR 范围。

@@ -198,7 +198,7 @@ mod tests {
     use crate::recording::{CoachCall, RecordingCoach};
 
     fn low(text: &str) -> (&str, CuePriority) {
-        (text, CuePriority::Low)
+        (text, CuePriority::Narration)
     }
 
     #[test]
@@ -240,7 +240,7 @@ mod tests {
             vec![CoachCall::Speak {
                 id: CueId::new(1),
                 text: "第一句".to_string(),
-                priority: CuePriority::Low,
+                priority: CuePriority::Narration,
             }]
         );
     }
@@ -251,16 +251,16 @@ mod tests {
         let recorder = coach.clone();
         let mut arbiter = CueArbiter::new(coach);
 
-        arbiter.submit("普通提示", CuePriority::Low);
+        arbiter.submit("普通提示", CuePriority::Narration);
         assert_eq!(
-            arbiter.submit("安全提示", CuePriority::Critical),
+            arbiter.submit("安全提示", CuePriority::Emergency),
             SubmitOutcome::Preempted {
                 started: CueId::new(2),
                 stopped: CueId::new(1),
             }
         );
         assert_eq!(
-            arbiter.submit("再来一条", CuePriority::Normal),
+            arbiter.submit("再来一条", CuePriority::Correction),
             SubmitOutcome::Dropped(DropReason::Busy)
         );
 
@@ -270,13 +270,13 @@ mod tests {
                 CoachCall::Speak {
                     id: CueId::new(1),
                     text: "普通提示".to_string(),
-                    priority: CuePriority::Low,
+                    priority: CuePriority::Narration,
                 },
                 CoachCall::Stop,
                 CoachCall::Speak {
                     id: CueId::new(2),
                     text: "安全提示".to_string(),
-                    priority: CuePriority::Critical,
+                    priority: CuePriority::Emergency,
                 },
             ]
         );
@@ -292,7 +292,7 @@ mod tests {
         let recorder = coach.clone();
         let mut arbiter = CueArbiter::new(coach);
 
-        arbiter.submit("正在播报", CuePriority::Low);
+        arbiter.submit("正在播报", CuePriority::Narration);
         assert_eq!(arbiter.set_muted(true), Some(CueId::new(1)));
         assert!(arbiter.is_muted());
         assert!(!arbiter.is_speaking());
@@ -300,7 +300,7 @@ mod tests {
 
         for _ in 0..5 {
             assert_eq!(
-                arbiter.submit("静音期间", CuePriority::Critical),
+                arbiter.submit("静音期间", CuePriority::Emergency),
                 SubmitOutcome::Dropped(DropReason::Muted)
             );
         }
@@ -313,7 +313,7 @@ mod tests {
 
         assert!(!arbiter.toggle_muted());
         assert!(matches!(
-            arbiter.submit("恢复后的新提示", CuePriority::Low),
+            arbiter.submit("恢复后的新提示", CuePriority::Narration),
             SubmitOutcome::Started(_)
         ));
         assert_eq!(recorder.speak_count(), 2);
@@ -329,7 +329,7 @@ mod tests {
         assert_eq!(arbiter.set_muted(true), None);
         assert_eq!(recorder.calls(), vec![]);
         assert_eq!(
-            arbiter.submit("提示", CuePriority::Low),
+            arbiter.submit("提示", CuePriority::Narration),
             SubmitOutcome::Dropped(DropReason::Muted)
         );
     }
@@ -340,7 +340,7 @@ mod tests {
         let recorder = coach.clone();
         let mut arbiter = CueArbiter::new(coach);
 
-        arbiter.submit("讲解", CuePriority::Low);
+        arbiter.submit("讲解", CuePriority::Narration);
         assert_eq!(arbiter.stop(StopReason::Skipped), Some(CueId::new(1)));
         assert!(!arbiter.is_speaking());
         assert_eq!(arbiter.stop(StopReason::Skipped), None);
@@ -352,19 +352,80 @@ mod tests {
         let coach = RecordingCoach::default();
         let mut arbiter = CueArbiter::new(coach);
 
-        let first = match arbiter.submit("第一句", CuePriority::Low) {
+        let first = match arbiter.submit("第一句", CuePriority::Narration) {
             SubmitOutcome::Started(id) => id,
             other => panic!("expected start, got {other:?}"),
         };
         assert!(arbiter.finish(first));
         assert!(!arbiter.is_speaking());
 
-        let second = match arbiter.submit("第二句", CuePriority::Low) {
+        let second = match arbiter.submit("第二句", CuePriority::Narration) {
             SubmitOutcome::Started(id) => id,
             other => panic!("expected start, got {other:?}"),
         };
         assert!(!arbiter.finish(first), "stale id must be ignored");
         assert_eq!(arbiter.current_id(), Some(second));
+    }
+
+    #[test]
+    fn the_total_order_drops_same_or_lower_and_preempts_strictly_higher() {
+        for speaking in CuePriority::ALL {
+            for arriving in CuePriority::ALL {
+                let coach = RecordingCoach::default();
+                let recorder = coach.clone();
+                let mut arbiter = CueArbiter::new(coach);
+                assert!(matches!(
+                    arbiter.submit("正在播报", speaking),
+                    SubmitOutcome::Started(_)
+                ));
+
+                let outcome = arbiter.submit("新提示", arriving);
+                if arriving > speaking {
+                    assert!(
+                        matches!(outcome, SubmitOutcome::Preempted { .. }),
+                        "{arriving:?} should preempt {speaking:?}, got {outcome:?}"
+                    );
+                    assert_eq!(recorder.stop_count(), 1);
+                    assert_eq!(recorder.active_utterances(), 1);
+                } else {
+                    assert_eq!(
+                        outcome,
+                        SubmitOutcome::Dropped(DropReason::Busy),
+                        "{arriving:?} must yield to {speaking:?}"
+                    );
+                    assert_eq!(recorder.stop_count(), 0);
+                    assert_eq!(recorder.active_utterances(), 1);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_preempted_sentence_is_discarded_and_never_replayed() {
+        let coach = RecordingCoach::default();
+        let recorder = coach.clone();
+        let mut arbiter = CueArbiter::new(coach);
+
+        // Narration is speaking; a station guidance sentence preempts it.
+        let narration = match arbiter.submit("开场讲解", CuePriority::Narration) {
+            SubmitOutcome::Started(id) => id,
+            other => panic!("expected start, got {other:?}"),
+        };
+        assert!(matches!(
+            arbiter.submit("请后退半步", CuePriority::StationGuidance),
+            SubmitOutcome::Preempted { stopped, .. } if stopped == narration
+        ));
+        assert_eq!(recorder.speak_count(), 2);
+
+        // Finishing the new sentence leaves the arbiter idle; the narrating
+        // sentence is not resumed or re-queued.
+        assert!(arbiter.finish(arbiter.current_id().expect("station cue id")));
+        assert!(!arbiter.is_speaking());
+        assert_eq!(
+            recorder.speak_count(),
+            2,
+            "the preempted narration must not be replayed"
+        );
     }
 
     #[test]
@@ -374,7 +435,7 @@ mod tests {
         let mut arbiter = CueArbiter::new(coach);
 
         assert_eq!(
-            arbiter.submit("   ", CuePriority::Low),
+            arbiter.submit("   ", CuePriority::Narration),
             SubmitOutcome::Dropped(DropReason::EmptyText)
         );
         assert_eq!(recorder.calls(), vec![]);

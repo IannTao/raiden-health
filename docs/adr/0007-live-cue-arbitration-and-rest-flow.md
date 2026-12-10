@@ -131,6 +131,33 @@ Set 3 结束 ─► Complete（本轮不做历史/趋势结束页）
 - 日志格式：`实时提示端到端延迟：{issue} 检测到播报开始 {x} ms`；跟练页指标行也会显示最近一次延迟。
 - 开发机实测（bundled VITS，debug）：`153.3 ms`（检测 → WAV 就绪），小于 500 ms；详见 `docs/validation/mvp-6/README.md`。
 
+## V1 声音全序（#26）
+
+V1 的语音不再只有跟练轻提示一种来源。站位引导、自动倒数、休息收尾提醒与里程碑报数都要经过同一个 `raiden_voice::CueArbiter`，所以优先级必须是**全序**，而不是“轻提示内部再排一次”。唯一来源是 `raiden_cue::SpeechPriority::ALL`：
+
+```text
+急停 / 失框 > 动作纠偏 > 站位引导 > 休息收尾提醒 > 报数 > 开场讲解
+```
+
+| 档位 | 典型来源 | 映射 |
+| --- | --- | --- |
+| `Emergency` | 急停、全身失框 | `LiveIssue::FullBodyLost` |
+| `Correction` | 下放过快、膝盖内扣、深度不足 | 其余 `LiveIssue` |
+| `StationGuidance` | 4 秒未入框引导、3 秒自动倒数 | `PendingVoice` / 站位页 |
+| `RestReminder` | 休息剩 10 / 5 秒（#28 接线） | `FlowPrompt::RestTenSeconds` / `RestFiveSeconds` |
+| `RepCount` | 第 3/5/8 次与最后两次报数（#28 接线） | `FlowPrompt::RepCounted` |
+| `Narration` | 开场示范讲解 | `DEMO_NARRATION` |
+
+不变量（与 MVP-6 相同，只是比较范围扩到全部音源）：
+
+- 同一时刻最多一句；正在播报时，同档或更低档的新内容直接丢弃。
+- 严格更高档可抢占：先 `stop` 当前句，再开始新句；被抢占内容**丢弃、不补播**，后端也没有队列。
+- 静音、急停、跳过仍走立即停止路径；解除静音不会回放旧句。
+
+实现上 `raiden-voice` 不再自己定义优先级，而是 `pub use raiden_cue::SpeechPriority as CuePriority`，这样界面轻提示表与语音仲裁表不会各写一份。`raiden-cue` 的 `LiveIssue::ALL` 仍只负责**同帧多问题**选一条显示；全序负责**跨来源**的语音让路。
+
+站位引导额外受时间约束：连续未入框满 **4 秒**才说一句，之后同一段未入框至少间隔 **20 秒**；一旦重新入框，4 秒计时清零。自动倒数使用同一档位，按 `准备，三 → 二 → 一` 逐秒提交，来不及播出的数字同样丢弃而不排队。
+
 ## 验收与默认值来源
 
 | 项 | 值 | 依据 |

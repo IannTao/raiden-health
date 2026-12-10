@@ -19,19 +19,15 @@ impl CueId {
 
 /// How important a cue is relative to the one already speaking.
 ///
-/// The opening demonstration only submits [`CuePriority::Low`] tips. Safety
-/// messages from later milestones can use [`CuePriority::Critical`] to
-/// interrupt a low-priority tip, but nothing is ever queued.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Default)]
-pub enum CuePriority {
-    /// Optional coaching tip. Dropped while anything else is speaking.
-    #[default]
-    Low,
-    /// Useful correction. Preempts a low-priority tip.
-    Normal,
-    /// Safety-relevant message. Preempts anything less important.
-    Critical,
-}
+/// The order is owned by `raiden-cue` so the on-screen live-cue table and the
+/// voice arbiter can never drift apart. It is total, from the most to the
+/// least important source:
+///
+/// `Emergency > Correction > StationGuidance > RestReminder > RepCount >
+/// Narration`. A cue is dropped while a same-or-higher-priority one speaks; a
+/// strictly higher one stops the current sentence and starts immediately.
+/// Nothing is ever queued or replayed.
+pub use raiden_cue::SpeechPriority as CuePriority;
 
 /// One piece of text the coach may speak.
 #[derive(Debug, Clone, PartialEq, Eq)]
