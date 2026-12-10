@@ -471,6 +471,29 @@ impl TrainingHistory {
         true
     }
 
+    /// Replaces the stored record with the same identity (session group,
+    /// exercise and finish time) and returns whether it was found.
+    ///
+    /// The summary page uses this after the one-tap feel or note edit: the
+    /// record was just pushed, so the whole history only needs one in-place
+    /// update followed by the normal atomic save. Matching the newest such
+    /// record keeps the same exercise trained twice in one session honest.
+    pub fn replace(&mut self, record: TrainingRecord) -> bool {
+        if record.completed_sets() == 0 || record.session_group() == 0 {
+            return false;
+        }
+        let found = self.records.iter().rposition(|existing| {
+            existing.session_group() == record.session_group()
+                && existing.exercise_id() == record.exercise_id()
+                && existing.finished_at_unix_seconds() == record.finished_at_unix_seconds()
+        });
+        if let Some(index) = found {
+            self.records[index] = record;
+            return true;
+        }
+        false
+    }
+
     /// Next caller-allocated `session_group`: one more than the largest
     /// group present, or `1` for an empty history. The app/flow layer takes
     /// this once at the start of a training day and reuses it for every
@@ -1184,6 +1207,32 @@ mod tests {
             assert_eq!(feel.as_str(), value);
         }
         assert_eq!(Feel::parse("meh"), None);
+    }
+
+    #[test]
+    fn a_feel_and_note_edit_replaces_the_matching_record_in_place() {
+        let mut history = TrainingHistory::new();
+        let first = record(10).with_note(Some("4 kg".to_string()));
+        let same_second = record(2_000).with_feel(Some(Feel::Good));
+        history.push(first.clone());
+        history.push(same_second.clone());
+
+        let mut edited = same_second;
+        edited.set_feel(Some(Feel::Hard));
+        edited.set_note(Some("今天 6 kg".to_string()));
+        assert!(history.replace(edited.clone()));
+
+        assert_eq!(history.len(), 2, "replace never appends");
+        assert_eq!(history.records().next(), Some(&first));
+        let stored = history.latest().unwrap();
+        assert_eq!(stored.feel(), Some(Feel::Hard));
+        assert_eq!(stored.note(), Some("今天 6 kg"));
+
+        // Same exercise and group but a different finish time is a different
+        // practice, so nothing matches and the original stays untouched.
+        let missing = record(3_000);
+        assert!(!history.replace(missing));
+        assert_eq!(history.len(), 2);
     }
 
     #[test]

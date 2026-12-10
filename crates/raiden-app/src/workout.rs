@@ -1,11 +1,13 @@
-//! Three-set workout state: the deterministic analyzer, live-cue arbitration,
-//! rest countdown and the single pause/stop entry point.
+//! Three-set workout runtime: the pure `raiden-flow` sequence, the deterministic
+//! analyzer, live-cue arbitration and the single pause/stop entry point.
 //!
-//! Pure rules stay in `raiden-squat`, `raiden-cue` and `raiden-domain`. This
-//! module only sequences them and exposes snapshots for the screens. It never
-//! reads the system clock for gameplay decisions; the analyzer and cue
-//! arbitrator receive capture/replay frame timestamps. `Instant` is used only
-//! to measure the live-cue delivery latency reported in the logs.
+//! Stage rules (demonstration → station → training → rest → save gate →
+//! summary), pause, redo-set, feel/note edits and the 0-set/≥1-set split live in
+//! `raiden-flow`. This module only feeds it analyzer events and frame
+//! timestamps, owns the Bevy resources the screens render, and maps the
+//! resulting stage to a screen. It never reads the system clock for gameplay
+//! decisions; `Instant` is used only to measure the live-cue delivery latency
+//! reported in the logs.
 
 use std::time::{Duration, Instant};
 
@@ -13,9 +15,10 @@ use bevy::prelude::*;
 use raiden_cue::{
     CueDecision, CueDisplay, CueObservation, IssueFlags, LiveCue, LiveCueArbitrator, LiveIssue,
 };
-use raiden_domain::{DEFAULT_SETS, RestTimer};
+use raiden_domain::{DEFAULT_SETS, REST_SECONDS_DEFAULT};
 use raiden_exercise::{AttemptRecord, ExerciseAnalyzer, ExerciseEvent, ExerciseId, SetSummary};
-use raiden_history::{RecordMode, TrainingRecord};
+use raiden_flow::{FlowConfig, FlowEvent, FlowMachine, FlowPrompt, SaveStatus, Stage};
+use raiden_history::{Feel, TrainingRecord};
 use raiden_pose::Pose;
 use raiden_squat::SquatConfig;
 use raiden_voice::CuePriority;
@@ -50,42 +53,6 @@ pub struct PendingLiveCue {
     pub issue: LiveIssue,
     pub priority: CuePriority,
     pub detected_at: Instant,
-}
-
-/// Screens consume this when a set ends.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum WorkoutTransition {
-    /// Sets 1 and 2 ended; show the rest screen with the finished summary.
-    ToRest,
-    /// Set 3 ended; the session is complete and the summary page takes over.
-    ToComplete,
-}
-
-/// Set when a screen or shortcut wants to leave training and show the summary
-/// (or go home when no set was finished). A single system consumes it so the
-/// record is written exactly once.
-#[derive(Resource, Debug, Default)]
-pub struct SessionEndRequest {
-    pending: bool,
-}
-
-impl SessionEndRequest {
-    pub fn request_end(&mut self) {
-        self.pending = true;
-    }
-
-    pub fn take(&mut self) -> bool {
-        std::mem::take(&mut self.pending)
-    }
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Stage {
-    Idle,
-    Active,
-    Resting,
-    Complete,
-    Stopped,
 }
 
 #[derive(Debug, Default)]
@@ -171,26 +138,19 @@ impl LiveCueRuntime {
 /// Shared live-workout state for the workout and rest screens.
 #[derive(Resource)]
 pub struct WorkoutState {
+    flow: Option<FlowMachine>,
     analyzer: Option<Box<dyn ExerciseAnalyzer>>,
-    target_reps: u8,
-    rest_seconds: u16,
     last_timestamp: Option<Duration>,
-    summary: Option<SetSummary>,
-    summaries: Vec<SetSummary>,
     guidance: Option<String>,
-    paused: bool,
     reps: u8,
     depth: f32,
-    stage: Stage,
-    completed_sets: u8,
-    total_sets: u8,
-    rest: Option<RestTimer>,
     live: LiveCueRuntime,
     pending_cue: Option<PendingLiveCue>,
-    transition: Option<WorkoutTransition>,
     /// Wall-clock start of the current session, stamped by the app layer
     /// (gameplay never reads it); `None` until the first workout screen.
     started_at_unix_seconds: Option<i64>,
+    /// Whether the terminal stage has already written the record/routed away.
+    finalized: bool,
 }
 
 // Manual Debug: the trait-object analyzer has no Debug impl, and the full
@@ -200,9 +160,9 @@ impl std::fmt::Debug for WorkoutState {
         formatter
             .debug_struct("WorkoutState")
             .field("has_analyzer", &self.analyzer.is_some())
-            .field("stage", &self.stage)
+            .field("stage", &self.stage())
             .field("reps", &self.reps)
-            .field("completed_sets", &self.completed_sets)
+            .field("completed_sets", &self.completed_sets())
             .finish_non_exhaustive()
     }
 }
@@ -210,49 +170,35 @@ impl std::fmt::Debug for WorkoutState {
 impl Default for WorkoutState {
     fn default() -> Self {
         Self {
+            flow: None,
             analyzer: None,
-            target_reps: raiden_squat::DEFAULT_TARGET_REPS,
-            rest_seconds: raiden_domain::REST_SECONDS_DEFAULT,
             last_timestamp: None,
-            summary: None,
-            summaries: Vec::new(),
             guidance: None,
-            paused: false,
             reps: 0,
             depth: 0.0,
-            stage: Stage::Idle,
-            completed_sets: 0,
-            total_sets: DEFAULT_SETS,
-            rest: None,
             live: LiveCueRuntime::default(),
             pending_cue: None,
-            transition: None,
             started_at_unix_seconds: None,
+            finalized: false,
         }
     }
 }
 
 impl WorkoutState {
-    /// Starts a fresh three-set session. The first set's analyzer is created
-    /// when the workout screen is entered.
+    /// Starts a fresh practice at the opening demonstration. The first set's
+    /// analyzer is created when the workout screen is entered.
     pub fn begin_session(&mut self, target_reps: u8, rest_seconds: u16) {
-        self.target_reps =
+        let target_reps =
             target_reps.clamp(raiden_squat::MIN_TARGET_REPS, raiden_squat::MAX_TARGET_REPS);
-        self.rest_seconds = rest_seconds.clamp(
-            raiden_domain::REST_SECONDS_MIN,
-            raiden_domain::REST_SECONDS_MAX,
-        );
-        self.summaries.clear();
-        self.completed_sets = 0;
-        self.total_sets = DEFAULT_SETS;
-        self.stage = Stage::Active;
-        self.paused = false;
-        self.summary = None;
-        self.guidance = None;
-        self.rest = None;
+        self.flow = Some(FlowMachine::new(FlowConfig::new(
+            DEFAULT_SETS,
+            target_reps,
+            rest_seconds,
+        )));
         self.analyzer = None;
-        self.transition = None;
+        self.guidance = None;
         self.started_at_unix_seconds = None;
+        self.finalized = false;
         self.reset_set_view();
     }
 
@@ -274,38 +220,129 @@ impl WorkoutState {
         *self = Self::default();
     }
 
-    /// Enters the station-check screen. A brand-new session starts there; a
-    /// rest flow keeps its completed-set progress.
-    pub fn prepare_station(&mut self, target_reps: u8, rest_seconds: u16) {
-        if matches!(self.stage, Stage::Idle | Stage::Complete | Stage::Stopped) {
-            self.begin_session(target_reps, rest_seconds);
+    /// Current stage, or `None` before a session starts.
+    pub fn stage(&self) -> Option<Stage> {
+        self.flow.as_ref().map(FlowMachine::stage)
+    }
+
+    /// Whether the record is waiting for this module's write.
+    pub fn is_awaiting_save(&self) -> bool {
+        self.stage() == Some(Stage::AwaitingSave)
+    }
+
+    /// Whether the write outcome is known and the summary page can render it.
+    pub fn save_status(&self) -> Option<SaveStatus> {
+        self.flow
+            .as_ref()
+            .map(FlowMachine::save_status)
+            .filter(|status| !matches!(status, SaveStatus::NotRequested))
+    }
+
+    /// Timestamp of the latest forwarded frame, or zero before the first one.
+    fn event_time(&self) -> Duration {
+        self.last_timestamp.unwrap_or_default()
+    }
+
+    fn send(&mut self, event: FlowEvent) -> Vec<FlowPrompt> {
+        let at = self.event_time();
+        let prompts = self
+            .flow
+            .as_mut()
+            .map_or_else(Vec::new, |flow| flow.handle(at, event));
+        self.log_prompts(&prompts);
+        prompts
+    }
+
+    /// Maps the machine's voice/prompt events onto the existing log lines.
+    /// The current UI renders stage state directly, so this is the only
+    /// consumer of the prompt stream; a later voice issue can forward the
+    /// rest reminders and rep milestones without touching the flow.
+    fn log_prompts(&self, prompts: &[FlowPrompt]) {
+        for prompt in prompts {
+            match prompt {
+                FlowPrompt::DemonstrationFinished | FlowPrompt::RepCounted { .. } => {}
+                FlowPrompt::CountdownStarted { seconds } => {
+                    info!("站位已锁定：{seconds} 秒后自动开始跟练");
+                }
+                FlowPrompt::CountdownCancelled => info!("倒数已取消，回到站位自检"),
+                FlowPrompt::TrainingStarted { set, target_reps } => info!(
+                    "开始第 {set} / {} 组：目标 {target_reps} 次",
+                    self.total_sets()
+                ),
+                FlowPrompt::SetFinished {
+                    set, reps, reason, ..
+                } => info!("第 {set} 组结束：{reps} 次（{reason:?}）"),
+                FlowPrompt::RestStarted { seconds } => info!(
+                    "进入组间休息：第 {} 组已完成，倒计时 {} 秒",
+                    self.completed_sets(),
+                    seconds
+                ),
+                FlowPrompt::RestExtended { remaining_seconds } => {
+                    info!("组间休息延长 15 秒，剩余 {remaining_seconds} 秒")
+                }
+                FlowPrompt::RestSkipped => {
+                    info!("提前开始下一组：进入第 {} 组站位准备", self.current_set())
+                }
+                FlowPrompt::RestTenSeconds => debug!("组间休息剩余 10 秒"),
+                FlowPrompt::RestFiveSeconds => debug!("组间休息剩余 5 秒"),
+                FlowPrompt::RestFinished => {
+                    info!("组间休息结束，进入第 {} 组站位准备", self.current_set())
+                }
+                FlowPrompt::Paused => info!("训练已暂停：计次、倒计时与语音立即停止"),
+                FlowPrompt::Resumed { paused_for } => info!(
+                    "训练继续：计次与倒计时从当前状态恢复，不补算暂停期间动作（暂停 {paused_for:?}）"
+                ),
+                FlowPrompt::SetDiscarded { set } => {
+                    info!("重做本组：已清空第 {set} 组未完成计数，回到站位自检")
+                }
+                FlowPrompt::RecordReady => info!(
+                    "本次训练结束：完成 {}，写入本地训练记录",
+                    self.completed_sets()
+                ),
+                FlowPrompt::RecordSaved
+                | FlowPrompt::RecordSaveFailed
+                | FlowPrompt::SummaryEdited { .. } => {}
+                FlowPrompt::SessionDiscarded => info!("本次训练未完成任何组，不写入本地训练记录"),
+            }
         }
+    }
+
+    /// The opening demonstration played to the end.
+    pub fn finish_demonstration(&mut self) {
+        self.send(FlowEvent::DemonstrationFinished);
+    }
+
+    /// The user skipped the opening demonstration.
+    pub fn skip_demonstration(&mut self) {
+        self.send(FlowEvent::DemonstrationSkipped);
+    }
+
+    /// "重新观看开场示范": keep completed sets, show the demo again.
+    pub fn review_demonstration(&mut self) {
+        self.send(FlowEvent::ReviewDemonstration);
+    }
+
+    /// The station check unlocked and the user started the current set.
+    pub fn mark_station_ready(&mut self) {
+        self.send(FlowEvent::StationLocked);
     }
 
     /// Creates the analyzer for the current set. Safe to call every time the
     /// workout screen is entered.
     pub fn start_set(&mut self) {
-        if self.stage != Stage::Active {
+        if !self.stage_is_active() {
             return;
         }
         self.analyzer = raiden_squat::create_analyzer(
             ExerciseId::GobletSquat,
-            SquatConfig::default().with_target_reps(self.target_reps),
+            SquatConfig::default().with_target_reps(self.target_reps()),
         );
         self.reset_set_view();
-        info!(
-            "开始第 {} / {} 组：目标 {} 次",
-            self.current_set(),
-            self.total_sets,
-            self.target_reps
-        );
     }
 
     fn reset_set_view(&mut self) {
         self.last_timestamp = None;
-        self.summary = None;
         self.guidance = None;
-        self.paused = false;
         self.reps = 0;
         self.depth = 0.0;
         self.pending_cue = None;
@@ -313,19 +350,24 @@ impl WorkoutState {
     }
 
     pub fn stage_is_active(&self) -> bool {
-        self.stage == Stage::Active
+        self.flow.as_ref().is_some_and(FlowMachine::is_training)
     }
 
     pub fn is_resting(&self) -> bool {
-        self.stage == Stage::Resting
+        self.flow.as_ref().is_some_and(FlowMachine::is_resting)
     }
 
     pub fn is_complete(&self) -> bool {
-        self.stage == Stage::Complete
+        self.stage() == Some(Stage::Summary)
+    }
+
+    /// Terminal 0-set exit; the app goes home without writing a record.
+    pub fn is_ended(&self) -> bool {
+        self.stage() == Some(Stage::Ended)
     }
 
     pub fn is_paused(&self) -> bool {
-        self.paused
+        self.flow.as_ref().is_some_and(FlowMachine::is_paused)
     }
 
     pub fn reps(&self) -> u8 {
@@ -333,7 +375,9 @@ impl WorkoutState {
     }
 
     pub fn target_reps(&self) -> u8 {
-        self.target_reps
+        self.flow
+            .as_ref()
+            .map_or(raiden_squat::DEFAULT_TARGET_REPS, FlowMachine::target_reps)
     }
 
     pub fn depth(&self) -> f32 {
@@ -345,21 +389,24 @@ impl WorkoutState {
     }
 
     pub fn last_summary(&self) -> Option<&SetSummary> {
-        self.summary.as_ref().or_else(|| self.summaries.last())
+        self.flow.as_ref().and_then(|flow| flow.summaries().last())
     }
 
     pub fn completed_sets(&self) -> u8 {
-        self.completed_sets
+        self.flow.as_ref().map_or(0, FlowMachine::completed_sets)
     }
 
     pub fn total_sets(&self) -> u8 {
-        self.total_sets
+        self.flow
+            .as_ref()
+            .map_or(DEFAULT_SETS, FlowMachine::total_sets)
     }
 
     /// Snapshot of the finished session for the local history. Returns `None`
-    /// when no set was completed, which is exactly the no-write contract for a
-    /// first-set abort. `session_group` is allocated by the caller (the app
-    /// takes `history.next_session_group()` once per training session/day);
+    /// until the flow reaches its save gate with at least one finished set,
+    /// which is exactly the no-write contract for a first-set abort.
+    /// `session_group` is allocated by the caller (the app takes
+    /// `history.next_session_group()` once per training session/day);
     /// `started_at`/`finished_at` are wall-clock stamps supplied by the app.
     pub fn training_record(
         &self,
@@ -367,41 +414,35 @@ impl WorkoutState {
         started_at_unix_seconds: i64,
         finished_at_unix_seconds: i64,
     ) -> Option<TrainingRecord> {
-        TrainingRecord::from_summaries(
+        self.flow.as_ref()?.pending_record()?.to_training_record(
             session_group,
             started_at_unix_seconds,
             finished_at_unix_seconds,
             None,
-            RecordMode::Assessed,
-            self.total_sets,
-            &self.summaries,
         )
     }
 
     /// 1-based number shown while a set is active; during rest this is the set
     /// that just finished.
     pub fn current_set(&self) -> u8 {
-        match self.stage {
-            Stage::Resting => self.completed_sets.max(1),
-            Stage::Complete => self.total_sets,
-            _ => self.completed_sets.saturating_add(1).min(self.total_sets),
-        }
+        self.flow.as_ref().map_or(1, FlowMachine::current_set)
     }
 
     pub fn rest_remaining_seconds(&self) -> u64 {
-        self.rest
+        self.flow
             .as_ref()
-            .map(RestTimer::remaining_seconds)
-            .unwrap_or(0)
+            .map_or(0, FlowMachine::rest_remaining_seconds)
     }
 
     pub fn rest_seconds(&self) -> u16 {
-        self.rest_seconds
+        self.flow
+            .as_ref()
+            .map_or(REST_SECONDS_DEFAULT, FlowMachine::rest_seconds)
     }
 
     /// The cue that should currently be visible, if any.
     pub fn live_cue(&self) -> Option<LiveCue> {
-        if self.paused || self.stage != Stage::Active {
+        if self.is_paused() || !self.stage_is_active() {
             return None;
         }
         let timestamp = self.last_timestamp.unwrap_or_default();
@@ -412,10 +453,6 @@ impl WorkoutState {
         self.pending_cue.take()
     }
 
-    pub fn take_transition(&mut self) -> Option<WorkoutTransition> {
-        self.transition.take()
-    }
-
     /// Feeds one observation. `muted` only affects speech; the arbiter still
     /// applies the same display/cycle/cooldown rules.
     pub fn advance(
@@ -424,7 +461,7 @@ impl WorkoutState {
         pose: Option<&Pose>,
         muted: bool,
     ) -> Vec<ExerciseEvent> {
-        if self.stage != Stage::Active || self.paused {
+        if !self.stage_is_active() || self.is_paused() {
             return Vec::new();
         }
         if self.last_timestamp == Some(timestamp) {
@@ -459,7 +496,9 @@ impl WorkoutState {
                         self.observe_attempt(timestamp, attempt, muted);
                     }
                 }
-                ExerciseEvent::Rep(_) => {}
+                ExerciseEvent::Rep(_) => {
+                    self.send(FlowEvent::RepCompleted);
+                }
                 ExerciseEvent::Paused { guidance } => {
                     self.guidance = Some(guidance.clone());
                 }
@@ -467,11 +506,20 @@ impl WorkoutState {
                     self.guidance = None;
                     self.live.interrupt();
                 }
-                ExerciseEvent::SetEnded(summary) => self.apply_set_end(summary.clone()),
+                ExerciseEvent::SetEnded(summary) => {
+                    self.send(FlowEvent::SetFinished(summary.clone()));
+                }
             }
         }
 
-        if !set_ends_now && body_lost {
+        if set_ends_now {
+            // The flow left Training; the next set gets a fresh analyzer when
+            // its workout screen is entered.
+            self.analyzer = None;
+            self.guidance = None;
+            self.live.clear();
+            self.pending_cue = None;
+        } else if body_lost && self.stage_is_active() {
             let mut issues = IssueFlags::empty();
             issues.insert(LiveIssue::FullBodyLost);
             let cycle = self.live.cycle_between_attempts(attempts);
@@ -510,114 +558,79 @@ impl WorkoutState {
 
     /// Ends the current set early (the "结束本组" button).
     pub fn end_set(&mut self) -> Option<SetSummary> {
-        if self.stage != Stage::Active || self.paused {
+        if !self.stage_is_active() || self.is_paused() {
             return None;
         }
         let summary = self.analyzer.as_mut()?.finish_set();
-        self.apply_set_end(summary.clone());
+        self.send(FlowEvent::SetFinished(summary.clone()));
+        self.analyzer = None;
+        self.guidance = None;
+        self.live.clear();
+        self.pending_cue = None;
         Some(summary)
     }
 
-    fn apply_set_end(&mut self, summary: SetSummary) {
-        self.summary = Some(summary.clone());
-        self.summaries.push(summary);
-        self.analyzer = None;
-        self.completed_sets = self.summaries.len().min(u8::MAX as usize) as u8;
-        self.reps = self
-            .summary
-            .as_ref()
-            .map(|summary| summary.reps)
-            .unwrap_or(0);
-        info!(
-            "第 {} 组结束：{} 次（{:?}）",
-            self.completed_sets,
-            self.reps,
-            self.summary.as_ref().map(|summary| summary.reason)
-        );
-        self.guidance = None;
-        self.paused = false;
-        self.live.clear();
-        self.pending_cue = None;
-        if self.completed_sets >= self.total_sets {
-            self.stage = Stage::Complete;
-            self.rest = None;
-            self.transition = Some(WorkoutTransition::ToComplete);
-            info!("三组训练全部完成");
-        } else {
-            self.stage = Stage::Resting;
-            self.rest = Some(RestTimer::new(self.rest_seconds));
-            self.transition = Some(WorkoutTransition::ToRest);
-            info!(
-                "进入组间休息：第 {} 组已完成，倒计时 {} 秒",
-                self.completed_sets, self.rest_seconds
-            );
-        }
-    }
-
     /// Advances the rest countdown. Returns `true` when it just reached zero;
-    /// the stage then becomes active for the next station check.
+    /// the stage then becomes the next station check.
     pub fn tick_rest(&mut self, delta: Duration) -> bool {
-        if self.stage != Stage::Resting || self.paused {
+        if !self.is_resting() {
             return false;
         }
-        let Some(rest) = self.rest.as_mut() else {
-            return false;
-        };
-        if rest.tick(delta) {
-            self.stage = Stage::Active;
-            self.rest = None;
-            info!("组间休息结束，进入第 {} 组站位准备", self.current_set());
-            true
-        } else {
-            false
-        }
+        self.send(FlowEvent::RestTick(delta));
+        !self.is_resting()
     }
 
     /// "+15 秒".
     pub fn extend_rest(&mut self) {
-        if let Some(rest) = self.rest.as_mut() {
-            rest.extend();
-            info!("组间休息延长 15 秒，剩余 {} 秒", rest.remaining_seconds());
+        if !self.is_resting() {
+            return;
         }
+        self.send(FlowEvent::RestExtended);
     }
 
     /// "提前开始下一组": ends the countdown and unlocks the station check.
     pub fn skip_rest(&mut self) {
-        if self.stage != Stage::Resting {
+        if !self.is_resting() {
             return;
         }
-        if let Some(rest) = self.rest.as_mut() {
-            rest.finish_early();
+        self.send(FlowEvent::RestSkipped);
+    }
+
+    /// "重做本组": discard the in-progress set and return to the station check.
+    /// Completed sets are kept; the set index does not advance.
+    pub fn redo_set(&mut self) -> bool {
+        if !self.stage_is_active() {
+            return false;
         }
-        self.stage = Stage::Active;
-        self.rest = None;
-        info!("提前开始下一组：进入第 {} 组站位准备", self.current_set());
+        self.send(FlowEvent::RedoSet);
+        self.analyzer = None;
+        self.reset_set_view();
+        true
     }
 
     /// Freezes counting, the rest countdown and the live cue; the current
     /// in-progress rep is discarded so the paused interval is never counted.
     pub fn pause(&mut self) {
-        if self.paused || matches!(self.stage, Stage::Idle | Stage::Complete | Stage::Stopped) {
+        if self.is_paused() {
             return;
         }
-        self.paused = true;
-        if let Some(rest) = self.rest.as_mut() {
-            rest.pause();
+        if !matches!(
+            self.stage(),
+            Some(Stage::Training | Stage::Rest | Stage::Countdown)
+        ) {
+            return;
         }
+        self.send(FlowEvent::Pause);
         self.pending_cue = None;
-        self.transition = None;
         self.live.clear();
     }
 
     /// Resumes after a pause without backfilling the paused interval.
     pub fn resume(&mut self) {
-        if !self.paused {
+        if !self.is_paused() {
             return;
         }
-        self.paused = false;
-        if let Some(rest) = self.rest.as_mut() {
-            rest.resume();
-        }
+        self.send(FlowEvent::Resume);
         if let Some(analyzer) = self.analyzer.as_mut() {
             analyzer.interrupt();
         }
@@ -626,16 +639,46 @@ impl WorkoutState {
         self.pending_cue = None;
     }
 
-    /// Stops counting and rest for good.
+    /// Stops counting and rest for good. The terminal stage is either the save
+    /// gate (≥ 1 finished set) or the 0-set home exit.
     pub fn stop(&mut self) {
-        self.paused = false;
-        self.stage = Stage::Stopped;
-        self.rest = None;
+        self.send(FlowEvent::EndSession);
         self.pending_cue = None;
         self.live.clear();
         self.analyzer = None;
         self.guidance = None;
-        self.transition = None;
+    }
+
+    /// Reports the caller's record write back to the flow. The summary page is
+    /// entered either way; only the rendered status differs.
+    pub fn report_save(&mut self, write: crate::history::HistoryWrite) {
+        let event = if write.is_failure() {
+            FlowEvent::RecordSaveFailed
+        } else {
+            FlowEvent::RecordSaved
+        };
+        self.send(event);
+    }
+
+    /// One-tap feel on the summary page. The app then applies
+    /// [`Self::feel`] to the record it just wrote.
+    pub fn select_feel(&mut self, feel: Feel) {
+        self.send(FlowEvent::FeelSelected(feel));
+    }
+
+    /// Optional note on the summary page. Blank clears it.
+    pub fn edit_note(&mut self, note: impl Into<String>) {
+        self.send(FlowEvent::NoteEdited(note.into()));
+    }
+
+    /// Latest feel selected through the flow.
+    pub fn feel(&self) -> Option<Feel> {
+        self.flow.as_ref().and_then(FlowMachine::feel)
+    }
+
+    /// Latest note edited through the flow.
+    pub fn note(&self) -> Option<&str> {
+        self.flow.as_ref().and_then(FlowMachine::note)
     }
 }
 
@@ -644,26 +687,22 @@ pub fn interrupt_training(
     state: &mut WorkoutState,
     voice: &mut VoiceRuntime,
     commands: &mut Commands,
-    request: &mut SessionEndRequest,
     interrupt: Interrupt,
 ) {
     match interrupt {
         Interrupt::Pause => {
             if state.is_paused() {
                 state.resume();
-                info!("训练继续：计次与倒计时从当前状态恢复，不补算暂停期间动作");
             } else {
                 state.pause();
                 voice.stop(raiden_voice::StopReason::Skipped);
                 voice.stop_playback(commands);
-                info!("训练已暂停：计次、倒计时与语音立即停止");
             }
         }
         Interrupt::End => {
             state.stop();
             voice.stop(raiden_voice::StopReason::Skipped);
             voice.stop_playback(commands);
-            request.request_end();
             info!("训练已结束：计次、倒计时与语音立即停止");
         }
     }
@@ -674,11 +713,11 @@ pub struct WorkoutPlugin;
 impl Plugin for WorkoutPlugin {
     fn build(&self, app: &mut App) {
         app.init_resource::<WorkoutState>()
-            .init_resource::<SessionEndRequest>()
-            .add_systems(OnEnter(Screen::WorkoutPreview), prepare_workout)
+            .add_systems(OnEnter(Screen::Demonstration), prepare_demonstration)
             .add_systems(OnEnter(Screen::StationCheck), prepare_station)
+            .add_systems(OnEnter(Screen::WorkoutPreview), prepare_workout)
             .add_systems(OnEnter(Screen::Home), reset_session)
-            .add_systems(Update, (drive_transitions, finalize_session).chain())
+            .add_systems(Update, (finalize_flow, drive_flow_screen).chain())
             .add_systems(
                 Update,
                 (advance_workout, forward_live_cue)
@@ -693,85 +732,133 @@ impl Plugin for WorkoutPlugin {
     }
 }
 
-fn prepare_workout(session: Res<AppSession>, mut state: ResMut<WorkoutState>) {
+fn prepare_demonstration(session: Res<AppSession>, mut state: ResMut<WorkoutState>) {
     if !session.can_start_workout() {
         return;
     }
-    if state.stage == Stage::Idle {
+    if state.flow.is_none() {
+        state.begin_session(
+            session.preferences().target_reps(),
+            session.preferences().rest_seconds(),
+        );
+        state.mark_session_started(now_unix_seconds());
+    }
+}
+
+fn prepare_station(session: Res<AppSession>, mut state: ResMut<WorkoutState>) {
+    if state.flow.is_none() {
         state.begin_session(
             session.preferences().target_reps(),
             session.preferences().rest_seconds(),
         );
     }
-    state.mark_session_started(now_unix_seconds());
-    if state.stage == Stage::Active && state.analyzer.is_none() {
-        state.start_set();
+    // A direct station entry (developer switch or a fresh session) skips the
+    // demonstration without touching completed sets.
+    if state.stage() == Some(Stage::Demonstration) {
+        state.finish_demonstration();
     }
+    state.mark_session_started(now_unix_seconds());
 }
 
-fn prepare_station(session: Res<AppSession>, mut state: ResMut<WorkoutState>) {
-    state.prepare_station(
-        session.preferences().target_reps(),
-        session.preferences().rest_seconds(),
-    );
+fn prepare_workout(session: Res<AppSession>, mut state: ResMut<WorkoutState>) {
+    if state.flow.is_none() {
+        state.begin_session(
+            session.preferences().target_reps(),
+            session.preferences().rest_seconds(),
+        );
+    }
+    if state.stage() == Some(Stage::Demonstration) {
+        state.finish_demonstration();
+    }
+    if state.stage() == Some(Stage::StationCheck) {
+        state.mark_station_ready();
+    }
     state.mark_session_started(now_unix_seconds());
+    if state.stage_is_active() && state.analyzer.is_none() {
+        state.start_set();
+    }
 }
 
 fn reset_session(mut state: ResMut<WorkoutState>) {
     state.reset_session();
 }
 
-fn drive_transitions(
-    mut state: ResMut<WorkoutState>,
-    mut request: ResMut<SessionEndRequest>,
-    mut next_screen: ResMut<NextState<Screen>>,
-) {
-    match state.take_transition() {
-        Some(WorkoutTransition::ToRest) => next_screen.set(Screen::Rest),
-        // The summary page replaces the old in-workout completion panel; the
-        // single finalize system writes the record and changes the screen.
-        Some(WorkoutTransition::ToComplete) => request.request_end(),
-        None => {}
-    }
-}
-
-/// Writes the finished session (if it has at least one completed set) and
-/// routes to the summary page. A zero-set abort goes home without touching the
-/// stored history.
-fn finalize_session(
-    mut request: ResMut<SessionEndRequest>,
+/// Writes the finished practice once it reaches the flow's save gate, then
+/// reports the outcome back. A zero-set abort is routed home without touching
+/// the stored history.
+fn finalize_flow(
     mut state: ResMut<WorkoutState>,
     mut history: ResMut<TrainingHistoryResource>,
     mut summary: ResMut<SummaryState>,
     store: Res<SessionStoreResource>,
     mut next_screen: ResMut<NextState<Screen>>,
 ) {
-    if !request.take() {
+    if state.finalized {
         return;
-    };
-    let finished_at = now_unix_seconds();
-    let started_at = state.started_at_unix_seconds().unwrap_or(finished_at);
-    // One group per training session today; a multi-exercise training day
-    // (#45) takes this once at day start and reuses it for every exercise.
-    let session_group = history.0.next_session_group();
-    let Some(record) = state.training_record(session_group, started_at, finished_at) else {
-        info!("本次训练未完成任何组，不写入本地训练记录");
-        state.reset_session();
-        next_screen.set(Screen::Home);
-        return;
-    };
-    info!(
-        "本次训练结束：完成 {}，共 {} 次有效次数，写入本地训练记录",
-        record.sets_label(),
-        record.total_reps()
-    );
-    let write = save_record(&mut history.0, &store, record.clone());
-    if write.is_failure() {
-        warn!("训练记录未写入磁盘，仅当前运行可见");
     }
-    summary.record = Some(record);
-    summary.write = Some(write);
-    next_screen.set(Screen::Summary);
+    if state.is_awaiting_save() {
+        let finished_at = now_unix_seconds();
+        let started_at = state.started_at_unix_seconds().unwrap_or(finished_at);
+        // One group per training session today; a multi-exercise training
+        // day (#45) takes this once at day start and reuses it for every
+        // exercise.
+        let session_group = history.0.next_session_group();
+        let Some(record) = state.training_record(session_group, started_at, finished_at) else {
+            error!("训练流到达保存门但没有可写记录，按未写入处理");
+            state.finalized = true;
+            state.reset_session();
+            next_screen.set(Screen::Home);
+            return;
+        };
+        info!(
+            "本次训练结束：完成 {}，共 {} 次有效次数，写入本地训练记录",
+            record.sets_label(),
+            record.total_reps()
+        );
+        let write = save_record(&mut history.0, &store, record.clone());
+        summary.record = Some(record);
+        summary.write = Some(write);
+        state.report_save(write);
+        match state.save_status() {
+            Some(SaveStatus::Saved) => info!("训练记录已保存到本机"),
+            Some(SaveStatus::Failed) => warn!("训练记录未写入磁盘，仅当前运行可见"),
+            _ => {}
+        }
+    } else if state.is_ended() {
+        state.finalized = true;
+        next_screen.set(Screen::Home);
+    }
+}
+
+/// Keeps the visible screen on the stage the pure flow reports. The save gate
+/// is not a page: the write happens in the same frame, so the user stays on
+/// the workout/rest screen until the summary is actually ready.
+fn drive_flow_screen(
+    state: Res<WorkoutState>,
+    current: Res<State<Screen>>,
+    mut next_screen: ResMut<NextState<Screen>>,
+) {
+    let Some(stage) = state.stage() else {
+        return;
+    };
+    if !matches!(
+        current.get(),
+        Screen::Demonstration | Screen::StationCheck | Screen::WorkoutPreview | Screen::Rest
+    ) {
+        return;
+    }
+    let target = match stage {
+        Stage::Demonstration => Screen::Demonstration,
+        Stage::StationCheck => Screen::StationCheck,
+        Stage::Countdown | Stage::Training => Screen::WorkoutPreview,
+        Stage::Rest => Screen::Rest,
+        Stage::AwaitingSave => return,
+        Stage::Summary => Screen::Summary,
+        Stage::Ended => Screen::Home,
+    };
+    if *current.get() != target {
+        next_screen.set(target);
+    }
 }
 
 fn advance_workout(
@@ -799,26 +886,13 @@ fn handle_shortcuts(
     mut state: ResMut<WorkoutState>,
     mut voice: ResMut<VoiceRuntime>,
     mut commands: Commands,
-    mut request: ResMut<SessionEndRequest>,
 ) {
     match shortcut_interrupt(&keys) {
         Some(Interrupt::End) => {
-            interrupt_training(
-                &mut state,
-                &mut voice,
-                &mut commands,
-                &mut request,
-                Interrupt::End,
-            );
+            interrupt_training(&mut state, &mut voice, &mut commands, Interrupt::End);
         }
         Some(Interrupt::Pause) => {
-            interrupt_training(
-                &mut state,
-                &mut voice,
-                &mut commands,
-                &mut request,
-                Interrupt::Pause,
-            );
+            interrupt_training(&mut state, &mut voice, &mut commands, Interrupt::Pause);
         }
         None => {}
     }
@@ -839,8 +913,13 @@ fn shortcut_interrupt(keys: &ButtonInput<KeyCode>) -> Option<Interrupt> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::history::{HistoryWrite, load_history, save_record, update_record};
+    use crate::session::SessionStoreResource;
     use raiden_exercise::SetEndReason;
+    use raiden_history::TrainingHistory;
     use raiden_pose::{Keypoint, KeypointKind};
+    use raiden_store::SessionStore;
+    use tempfile::tempdir;
 
     fn standing() -> Pose {
         let mut keypoints = [Keypoint::missing(); 17];
@@ -861,8 +940,15 @@ mod tests {
     fn active_state() -> WorkoutState {
         let mut state = WorkoutState::default();
         state.begin_session(10, 60);
+        state.finish_demonstration();
+        state.mark_station_ready();
         state.start_set();
         state
+    }
+
+    fn next_set(state: &mut WorkoutState) {
+        state.mark_station_ready();
+        state.start_set();
     }
 
     #[test]
@@ -874,26 +960,26 @@ mod tests {
         assert_eq!(state.completed_sets(), 1);
         assert_eq!(state.current_set(), 1);
         assert_eq!(state.rest_remaining_seconds(), 60);
-        assert_eq!(state.take_transition(), Some(WorkoutTransition::ToRest));
 
         assert!(!state.tick_rest(Duration::from_secs(59)));
         assert!(state.tick_rest(Duration::from_secs(1)));
-        assert!(state.stage_is_active());
+        assert_eq!(state.stage(), Some(Stage::StationCheck));
         assert_eq!(state.current_set(), 2);
-
-        state.start_set();
+        next_set(&mut state);
         assert_eq!(state.reps(), 0);
         state.end_set().expect("second set ends");
         assert!(state.is_resting());
         assert_eq!(state.completed_sets(), 2);
-        assert_eq!(state.take_transition(), Some(WorkoutTransition::ToRest));
 
         state.skip_rest();
-        state.start_set();
+        assert_eq!(state.stage(), Some(Stage::StationCheck));
+        next_set(&mut state);
         state.end_set().expect("third set ends");
-        assert!(state.is_complete());
+        assert!(state.is_awaiting_save());
         assert_eq!(state.completed_sets(), 3);
-        assert_eq!(state.take_transition(), Some(WorkoutTransition::ToComplete));
+        state.report_save(HistoryWrite::Saved);
+        assert!(state.is_complete());
+        assert_eq!(state.stage(), Some(Stage::Summary));
     }
 
     #[test]
@@ -907,7 +993,7 @@ mod tests {
         assert!(!state.tick_rest(Duration::from_secs(10)));
         assert_eq!(state.rest_remaining_seconds(), 80);
         state.skip_rest();
-        assert!(state.stage_is_active());
+        assert_eq!(state.stage(), Some(Stage::StationCheck));
         assert_eq!(state.rest_remaining_seconds(), 0);
     }
 
@@ -950,7 +1036,7 @@ mod tests {
         let pose = standing();
         state.advance(Duration::ZERO, Some(&pose), false);
         state.stop();
-        assert_eq!(state.stage, Stage::Stopped);
+        assert!(state.is_ended());
         assert!(
             state
                 .advance(Duration::from_secs(1), Some(&pose), false)
@@ -958,6 +1044,34 @@ mod tests {
         );
         assert!(state.end_set().is_none());
         assert_eq!(state.rest_remaining_seconds(), 0);
+    }
+
+    #[test]
+    fn redoing_a_set_clears_counting_and_returns_to_the_station() {
+        let mut state = active_state();
+        let pose = standing();
+        state.advance(Duration::ZERO, Some(&pose), false);
+        state.pause();
+        assert!(state.redo_set());
+        assert_eq!(state.stage(), Some(Stage::StationCheck));
+        assert_eq!(state.completed_sets(), 0);
+        assert_eq!(state.reps(), 0);
+        assert!(!state.is_paused());
+        assert_eq!(state.current_set(), 1);
+
+        next_set(&mut state);
+        assert!(state.stage_is_active());
+        state.end_set().expect("the redone set ends");
+        assert_eq!(state.completed_sets(), 1);
+    }
+
+    #[test]
+    fn a_completed_set_cannot_be_redone_from_rest() {
+        let mut state = active_state();
+        state.end_set().expect("set ends");
+        assert!(!state.redo_set());
+        assert_eq!(state.stage(), Some(Stage::Rest));
+        assert_eq!(state.completed_sets(), 1);
     }
 
     #[test]
@@ -1039,14 +1153,16 @@ mod tests {
     fn a_new_session_resets_completed_sets_and_the_target() {
         let mut state = active_state();
         state.end_set().expect("set ends");
-        state.prepare_station(8, 90);
-        assert!(state.is_resting(), "an ongoing rest flow is preserved");
+        assert!(state.is_resting());
         state.reset_session();
-        state.prepare_station(8, 90);
-        assert!(state.stage_is_active());
+        assert!(state.stage().is_none());
+        state.begin_session(8, 90);
+        state.finish_demonstration();
+        assert_eq!(state.stage(), Some(Stage::StationCheck));
         assert_eq!(state.completed_sets(), 0);
         assert_eq!(state.target_reps(), 8);
         assert_eq!(state.total_sets(), 3);
+        assert_eq!(state.rest_seconds(), 90);
     }
 
     #[test]
@@ -1060,6 +1176,7 @@ mod tests {
         let mut state = active_state();
         state.end_set().expect("set ends");
         state.stop();
+        assert!(state.is_awaiting_save());
         let record = state
             .training_record(4, 900, 1_000)
             .expect("one completed set must be recorded");
@@ -1070,6 +1187,8 @@ mod tests {
         assert_eq!(record.total_sets(), 3);
         assert_eq!(record.sets().len(), 1);
         assert_eq!(record.finished_at_unix_seconds(), 1_000);
+        state.report_save(HistoryWrite::Saved);
+        assert!(state.is_complete());
     }
 
     #[test]
@@ -1079,9 +1198,10 @@ mod tests {
             state.end_set().expect("set ends");
             if state.is_resting() {
                 state.skip_rest();
-                state.start_set();
+                next_set(&mut state);
             }
         }
+        assert!(state.is_awaiting_save());
         let record = state.training_record(2, 1_900, 2_000).expect("record");
         assert_eq!(record.sets_label(), "3/3 组");
         assert_eq!(record.sets().len(), 3);
@@ -1089,6 +1209,67 @@ mod tests {
         assert_eq!(
             record.trend(ExerciseId::GobletSquat.spec()).trends[0],
             raiden_history::Trend::Stable
+        );
+    }
+
+    #[test]
+    fn the_flow_feel_and_note_edits_update_the_record_that_was_just_written() {
+        let directory = tempdir().unwrap();
+        let store = SessionStoreResource(SessionStore::new(directory.path().join("session.json")));
+        let mut history = TrainingHistory::new();
+        let mut state = active_state();
+        state.end_set().expect("one set finishes");
+        state.stop();
+        let record = state.training_record(7, 1_000, 1_100).expect("record");
+        assert_eq!(
+            save_record(&mut history, &store, record.clone()),
+            HistoryWrite::Saved
+        );
+        state.report_save(HistoryWrite::Saved);
+        assert!(state.is_complete());
+
+        state.select_feel(raiden_history::Feel::Hard);
+        state.edit_note("  今天 6 kg  ");
+        let mut edited = record;
+        edited.set_feel(state.feel());
+        edited.set_note(state.note().map(str::to_string));
+        assert_eq!(
+            update_record(&mut history, &store, &edited),
+            HistoryWrite::Saved
+        );
+
+        let restarted = load_history(&store.0);
+        let stored = restarted.latest().expect("the record survives restart");
+        assert_eq!(stored.feel(), Some(raiden_history::Feel::Hard));
+        assert_eq!(stored.note(), Some("今天 6 kg"));
+        assert_eq!(restarted.len(), 1, "the edit never appends a record");
+    }
+
+    #[test]
+    fn a_failed_write_still_shows_the_summary_with_a_failure_status() {
+        let directory = tempdir().unwrap();
+        // A file where the store's parent directory should be makes the write
+        // fail deterministically on every platform.
+        let blocker = directory.path().join("blocker");
+        std::fs::write(&blocker, b"x").unwrap();
+        let store = SessionStoreResource(SessionStore::new(blocker.join("session.json")));
+        let mut history = TrainingHistory::new();
+        let mut state = active_state();
+        state.end_set().expect("one set finishes");
+        state.stop();
+        let record = state.training_record(1, 10, 20).expect("record");
+
+        let write = save_record(&mut history, &store, record);
+        assert!(write.is_failure(), "the write must fail for this test");
+        state.report_save(write);
+        assert!(
+            state.is_complete(),
+            "a failed write still reaches the summary page"
+        );
+        assert_eq!(state.save_status(), Some(SaveStatus::Failed));
+        assert!(
+            state.training_record(1, 10, 20).is_some(),
+            "the in-memory record stays available for this run"
         );
     }
 
@@ -1122,6 +1303,8 @@ mod tests {
 
         let mut state = WorkoutState::default();
         state.begin_session(10, 60);
+        state.finish_demonstration();
+        state.mark_station_ready();
         state.start_set();
         let pose = standing();
         state.advance(Duration::ZERO, Some(&pose), false);

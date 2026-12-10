@@ -22,6 +22,7 @@ use raiden_avatar::{
 };
 
 use crate::screens::Screen;
+use crate::workout::WorkoutState;
 pub use assets::AvatarAssetCache;
 pub use camera::{CameraPreset, OrbitCamera};
 use demo::{DemoOutcome, DemoTimeline};
@@ -567,6 +568,7 @@ fn tick_demo(
     time: Res<Time>,
     mut timeline: ResMut<DemoClock>,
     mut outcome: ResMut<DemoStatus>,
+    mut state: ResMut<WorkoutState>,
     mut next_screen: ResMut<NextState<Screen>>,
 ) {
     if outcome.0 != DemoOutcome::Playing {
@@ -574,6 +576,7 @@ fn tick_demo(
     }
     if timeline.0.tick(time.delta()) {
         *outcome = DemoStatus(DemoOutcome::Completed);
+        state.finish_demonstration();
         next_screen.set(Screen::StationCheck);
     }
 }

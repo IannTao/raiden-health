@@ -1,0 +1,825 @@
+//! Pure single-exercise workout-sequence state machine.
+//!
+//! The immersive workout pages used to own their stage rules in
+//! `raiden-app::workout` next to Bevy resources. This crate carries those rules
+//! without Bevy, rendering, file I/O, audio or a system clock:
+//!
+//! ```text
+//! Demonstration ─► StationCheck ─► [Countdown] ─► Training ─► Rest ─┐
+//!                        │              │            │              │
+//!                        │              │            │              │
+//!                        │              │            └──► AwaitingSave ─► Summary
+//!                        │              └──► StationCheck            (≥ 1 set)
+//!                        └──────────────────────────────────────────► Ended
+//!                                                                     (0 sets)
+//! ```
+//!
+//! The caller forwards user/analyzer events together with the event timestamp
+//! (a capture timestamp or a Bevy frame delta). Every decision — which stage
+//! comes next, how much countdown is left, whether a rep counts, what the
+//! summary page must show — is made here; the machine never asks for the
+//! clock, the file system or a window.
+//!
+//! # Save before summary
+//!
+//! A finished practice with at least one set stops in [`Stage::AwaitingSave`]
+//! and exposes a [`PendingRecord`]. The caller writes it, then reports
+//! [`FlowEvent::RecordSaved`] or [`FlowEvent::RecordSaveFailed`]. Only then
+//! does the machine enter [`Stage::Summary`], carrying the
+//! [`SaveStatus`] the page must render. A practice that never finishes a set
+//! goes to [`Stage::Ended`] and never produces a record.
+
+use std::time::Duration;
+
+use raiden_domain::{REST_EXTEND_SECONDS, REST_SECONDS_MAX, REST_SECONDS_MIN, RestTimer};
+use raiden_exercise::{ExerciseId, SetEndReason, SetSummary};
+use raiden_history::{Feel, PlanSnapshot, RecordMode, TrainingRecord};
+
+/// Upper bound accepted for the configured set count. The UI only offers 1–5,
+/// but the record schema already allows up to 12 sets.
+pub const MAX_TOTAL_SETS: u8 = 12;
+
+/// One stage of a single exercise practice.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum Stage {
+    /// Opening 3D demonstration and narration.
+    Demonstration,
+    /// Framing self-check before the next set unlocks.
+    StationCheck,
+    /// Optional automatic countdown between the locked station and training.
+    /// The current app configures a zero-length countdown, so it behaves
+    /// exactly like entering [`Self::Training`] directly (issue #24 keeps the
+    /// pre-extraction behaviour). A non-zero countdown is fully supported.
+    Countdown,
+    /// Live counting for the current set.
+    Training,
+    /// Between-set rest countdown showing the finished set's summary.
+    Rest,
+    /// The practice finished with at least one set; the pending record must be
+    /// written before the summary page can be shown.
+    AwaitingSave,
+    /// The record write was attempted; the page renders [`SaveStatus`].
+    Summary,
+    /// The user left before finishing a single set; nothing is written.
+    Ended,
+}
+
+impl Stage {
+    /// Whether the practice can no longer advance without a new session.
+    pub const fn is_terminal(self) -> bool {
+        matches!(self, Self::Summary | Self::Ended)
+    }
+
+    /// Whether the stage is one of the workout pages that can be left by
+    /// routing to another stage's screen.
+    pub const fn is_workout(self) -> bool {
+        matches!(
+            self,
+            Self::Demonstration
+                | Self::StationCheck
+                | Self::Countdown
+                | Self::Training
+                | Self::Rest
+        )
+    }
+}
+
+/// Whether the finished record reached the disk in this run.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum SaveStatus {
+    /// No write was requested yet (the practice is still running, or has no
+    /// completed set).
+    #[default]
+    NotRequested,
+    /// The caller must write [`PendingRecord`] and report the outcome.
+    Pending,
+    /// The record was written and survives a restart.
+    Saved,
+    /// The write failed; the summary page shows the inline failure message.
+    Failed,
+}
+
+/// Configuration for one single-exercise practice.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FlowConfig {
+    /// Assessed practice or the no-recognition companion mode (#30). The flow
+    /// only records the mode; the UI entry for `demo_only` is out of scope.
+    pub mode: RecordMode,
+    /// Requested set count, clamped to 1–[`MAX_TOTAL_SETS`].
+    pub total_sets: u8,
+    /// Target effective reps per set (the analyzer enforces its own range).
+    pub target_reps: u8,
+    /// Between-set rest in seconds, clamped to 60–90.
+    pub rest_seconds: u16,
+    /// Automatic countdown after the station locks. Zero means "start the set
+    /// immediately", which is the behaviour issue #24 must preserve.
+    pub countdown: Duration,
+    /// Extra rest added by "+15 秒"; defaults to the shared 15 seconds.
+    pub rest_extend: Duration,
+}
+
+impl FlowConfig {
+    /// Assessed practice with no automatic countdown.
+    pub fn new(total_sets: u8, target_reps: u8, rest_seconds: u16) -> Self {
+        Self {
+            mode: RecordMode::Assessed,
+            total_sets,
+            target_reps,
+            rest_seconds,
+            countdown: Duration::ZERO,
+            rest_extend: Duration::from_secs(REST_EXTEND_SECONDS),
+        }
+    }
+
+    /// No-recognition companion mode entry (#30). Only the record mode
+    /// changes; the UI for it is out of scope.
+    pub fn demo_only(mut self) -> Self {
+        self.mode = RecordMode::DemoOnly;
+        self
+    }
+
+    /// Enables the automatic countdown (3 seconds in the #21 product spec).
+    pub fn with_countdown(mut self, countdown: Duration) -> Self {
+        self.countdown = countdown;
+        self
+    }
+}
+
+/// Everything the sequence reacts to. Every call to [`FlowMachine::handle`]
+/// carries the event timestamp separately, so the machine can express "how
+/// long the pause lasted" without reading a clock.
+#[derive(Debug, Clone, PartialEq)]
+pub enum FlowEvent {
+    /// The opening demonstration played to the end.
+    DemonstrationFinished,
+    /// The user skipped the opening demonstration.
+    DemonstrationSkipped,
+    /// "重新观看开场示范" from the station check.
+    ReviewDemonstration,
+    /// The framing check unlocked: start the countdown or the set.
+    StationLocked,
+    /// Required keypoints left the frame while the countdown was running.
+    StationLost,
+    /// Advance the automatic countdown by the carried delta.
+    CountdownTick(Duration),
+    /// `Space` or an out-of-frame event cancelled the countdown.
+    CountdownCancelled,
+    /// One effective rep was counted by the analyzer.
+    RepCompleted,
+    /// The current set ended, at the target or manually. The analyzer's
+    /// summary rides on the event so the flow owns the pending record.
+    SetFinished(SetSummary),
+    /// Advance the between-set rest countdown by the carried delta.
+    RestTick(Duration),
+    /// "+15 秒".
+    RestExtended,
+    /// "提前开始下一组".
+    RestSkipped,
+    /// Freeze counting, the countdown and voice.
+    Pause,
+    /// Continue without backfilling the paused interval.
+    Resume,
+    /// Stop for good: save + summary when at least one set finished,
+    /// otherwise home.
+    EndSession,
+    /// "重做本组": discard the in-progress set and go back to the station
+    /// check with the same set number.
+    RedoSet,
+    /// One-tap feel on the summary page.
+    FeelSelected(Feel),
+    /// Optional note on the summary page.
+    NoteEdited(String),
+    /// The caller wrote [`PendingRecord`] successfully.
+    RecordSaved,
+    /// The caller could not write [`PendingRecord`].
+    RecordSaveFailed,
+}
+
+/// A voice or on-screen prompt the caller should emit. Prompts are pure data:
+/// the machine never touches the voice backend.
+#[derive(Debug, Clone, PartialEq)]
+pub enum FlowPrompt {
+    /// The demonstration finished or was skipped.
+    DemonstrationFinished,
+    /// The automatic countdown started.
+    CountdownStarted {
+        /// Whole seconds requested by the configuration.
+        seconds: u8,
+    },
+    /// The countdown was cancelled; the station check is required again.
+    CountdownCancelled,
+    /// The set started.
+    TrainingStarted {
+        /// 1-based set number.
+        set: u8,
+        /// Target reps for this set.
+        target_reps: u8,
+    },
+    /// One effective rep was counted.
+    RepCounted {
+        /// Reps counted so far in the set.
+        reps: u8,
+        /// Target reps for this set.
+        target_reps: u8,
+    },
+    /// A set finished and was added to the pending record.
+    SetFinished {
+        /// 1-based set number.
+        set: u8,
+        /// Counted effective reps.
+        reps: u8,
+        /// Target reps for this set.
+        target_reps: u8,
+        /// Whether the target or the user ended the set.
+        reason: SetEndReason,
+    },
+    /// The rest countdown started.
+    RestStarted {
+        /// Configured rest seconds.
+        seconds: u16,
+    },
+    /// The rest countdown was extended.
+    RestExtended {
+        /// Whole seconds left after the extension.
+        remaining_seconds: u64,
+    },
+    /// The rest countdown was skipped.
+    RestSkipped,
+    /// Ten seconds of rest remain (voice reminder).
+    RestTenSeconds,
+    /// Five seconds of rest remain (voice reminder).
+    RestFiveSeconds,
+    /// The rest countdown reached zero.
+    RestFinished,
+    /// Counting, countdown and voice must stop.
+    Paused,
+    /// Counting and countdown continue; the partial rep was discarded.
+    Resumed {
+        /// How long the practice was paused.
+        paused_for: Duration,
+    },
+    /// The in-progress set was discarded and the station check is required.
+    SetDiscarded {
+        /// 1-based set number, unchanged.
+        set: u8,
+    },
+    /// The record is ready to be written.
+    RecordReady,
+    /// The record was written.
+    RecordSaved,
+    /// The record could not be written; the summary shows the failure.
+    RecordSaveFailed,
+    /// The summary page's feel/note changed; apply it to the written record.
+    SummaryEdited {
+        /// Latest one-tap feel.
+        feel: Option<Feel>,
+        /// Latest optional note.
+        note: Option<String>,
+    },
+    /// The practice ended without a single completed set.
+    SessionDiscarded,
+}
+
+/// The record content the flow produces before the app stamps wall-clock
+/// identity and writes it.
+#[derive(Debug, Clone, PartialEq)]
+pub struct PendingRecord {
+    /// Exercise of every set in [`Self::sets`].
+    pub exercise_id: ExerciseId,
+    /// Assessed or no-recognition companion mode.
+    pub mode: RecordMode,
+    /// Configured set count.
+    pub total_sets: u8,
+    /// Finished sets in order.
+    pub sets: Vec<SetSummary>,
+}
+
+impl PendingRecord {
+    /// Builds the persisted record. `session_group`, the unix timestamps and
+    /// the optional plan snapshot are wall-clock/identity data the app owns;
+    /// the flow never reads a clock.
+    pub fn to_training_record(
+        &self,
+        session_group: u64,
+        started_at_unix_seconds: i64,
+        finished_at_unix_seconds: i64,
+        plan: Option<PlanSnapshot>,
+    ) -> Option<TrainingRecord> {
+        TrainingRecord::from_summaries(
+            session_group,
+            started_at_unix_seconds,
+            finished_at_unix_seconds,
+            plan,
+            self.mode,
+            self.total_sets,
+            &self.sets,
+        )
+    }
+}
+
+/// Deterministic stage, pause, rest and save-gate state for one practice.
+#[derive(Debug, Clone)]
+pub struct FlowMachine {
+    config: FlowConfig,
+    stage: Stage,
+    paused: bool,
+    pause_started_at: Option<Duration>,
+    current_reps: u8,
+    sets: Vec<SetSummary>,
+    rest: Option<RestTimer>,
+    rest_ten_announced: bool,
+    rest_five_announced: bool,
+    countdown: Duration,
+    save: SaveStatus,
+    feel: Option<Feel>,
+    note: Option<String>,
+}
+
+impl FlowMachine {
+    /// Starts a fresh practice at the opening demonstration.
+    ///
+    /// `config.total_sets` is clamped to 1–[`MAX_TOTAL_SETS`] and
+    /// `config.rest_seconds` to the shared 60–90 second range.
+    pub fn new(config: FlowConfig) -> Self {
+        Self {
+            config: FlowConfig {
+                total_sets: config.total_sets.clamp(1, MAX_TOTAL_SETS),
+                rest_seconds: config
+                    .rest_seconds
+                    .clamp(REST_SECONDS_MIN, REST_SECONDS_MAX),
+                ..config
+            },
+            stage: Stage::Demonstration,
+            paused: false,
+            pause_started_at: None,
+            current_reps: 0,
+            sets: Vec::new(),
+            rest: None,
+            rest_ten_announced: false,
+            rest_five_announced: false,
+            countdown: Duration::ZERO,
+            save: SaveStatus::NotRequested,
+            feel: None,
+            note: None,
+        }
+    }
+
+    /// Applies one timestamped event.
+    ///
+    /// Events that do not belong to the current stage are ignored, so the app
+    /// can forward every button press and shortcut without guarding each one.
+    /// `at` is the event timestamp from the capture/frame stream; the machine
+    /// only uses it to measure pause time.
+    pub fn handle(&mut self, at: Duration, event: FlowEvent) -> Vec<FlowPrompt> {
+        let mut prompts = Vec::new();
+        match event {
+            FlowEvent::DemonstrationFinished | FlowEvent::DemonstrationSkipped => {
+                if self.stage == Stage::Demonstration {
+                    self.stage = Stage::StationCheck;
+                    prompts.push(FlowPrompt::DemonstrationFinished);
+                }
+            }
+            FlowEvent::ReviewDemonstration => {
+                if self.stage == Stage::StationCheck {
+                    self.stage = Stage::Demonstration;
+                }
+            }
+            FlowEvent::StationLocked => {
+                if self.stage == Stage::StationCheck {
+                    self.start_set(&mut prompts);
+                }
+            }
+            FlowEvent::StationLost | FlowEvent::CountdownCancelled => {
+                if self.stage == Stage::Countdown {
+                    self.stage = Stage::StationCheck;
+                    self.countdown = Duration::ZERO;
+                    prompts.push(FlowPrompt::CountdownCancelled);
+                }
+            }
+            FlowEvent::CountdownTick(delta) => {
+                if self.stage == Stage::Countdown {
+                    self.tick_countdown(delta, &mut prompts);
+                }
+            }
+            FlowEvent::RepCompleted => {
+                if self.stage == Stage::Training && !self.paused {
+                    self.current_reps = self.current_reps.saturating_add(1);
+                    prompts.push(FlowPrompt::RepCounted {
+                        reps: self.current_reps,
+                        target_reps: self.config.target_reps,
+                    });
+                }
+            }
+            FlowEvent::SetFinished(summary) => {
+                self.finish_set(summary, &mut prompts);
+            }
+            FlowEvent::RestTick(delta) => {
+                if self.stage == Stage::Rest {
+                    self.tick_rest(delta, &mut prompts);
+                }
+            }
+            FlowEvent::RestExtended => {
+                if self.stage == Stage::Rest {
+                    if let Some(rest) = self.rest.as_mut() {
+                        rest.add(self.config.rest_extend);
+                    }
+                    let remaining = self.rest_remaining_seconds();
+                    // New time beyond a threshold means the reminder may play
+                    // again when the countdown reaches it once more.
+                    if remaining > 10 {
+                        self.rest_ten_announced = false;
+                    }
+                    if remaining > 5 {
+                        self.rest_five_announced = false;
+                    }
+                    prompts.push(FlowPrompt::RestExtended {
+                        remaining_seconds: remaining,
+                    });
+                }
+            }
+            FlowEvent::RestSkipped => {
+                if self.stage == Stage::Rest {
+                    if let Some(rest) = self.rest.as_mut() {
+                        rest.finish_early();
+                    }
+                    self.leave_rest();
+                    prompts.push(FlowPrompt::RestSkipped);
+                }
+            }
+            FlowEvent::Pause => {
+                self.pause(at, &mut prompts);
+            }
+            FlowEvent::Resume => {
+                self.resume(at, &mut prompts);
+            }
+            FlowEvent::EndSession => {
+                self.end_session(&mut prompts);
+            }
+            FlowEvent::RedoSet => {
+                self.redo_set(&mut prompts);
+            }
+            FlowEvent::FeelSelected(feel) => {
+                if matches!(self.stage, Stage::AwaitingSave | Stage::Summary) {
+                    self.feel = Some(feel);
+                    prompts.push(self.summary_edited());
+                }
+            }
+            FlowEvent::NoteEdited(note) => {
+                if matches!(self.stage, Stage::AwaitingSave | Stage::Summary) {
+                    let trimmed = note.trim();
+                    self.note = if trimmed.is_empty() {
+                        None
+                    } else {
+                        Some(trimmed.to_string())
+                    };
+                    prompts.push(self.summary_edited());
+                }
+            }
+            FlowEvent::RecordSaved => {
+                if self.stage == Stage::AwaitingSave {
+                    self.stage = Stage::Summary;
+                    self.save = SaveStatus::Saved;
+                    prompts.push(FlowPrompt::RecordSaved);
+                }
+            }
+            FlowEvent::RecordSaveFailed => {
+                if self.stage == Stage::AwaitingSave {
+                    self.stage = Stage::Summary;
+                    self.save = SaveStatus::Failed;
+                    prompts.push(FlowPrompt::RecordSaveFailed);
+                }
+            }
+        }
+        prompts
+    }
+
+    fn start_set(&mut self, prompts: &mut Vec<FlowPrompt>) {
+        self.current_reps = 0;
+        if self.config.countdown.is_zero() {
+            self.stage = Stage::Training;
+            prompts.push(FlowPrompt::TrainingStarted {
+                set: self.current_set(),
+                target_reps: self.config.target_reps,
+            });
+        } else {
+            self.stage = Stage::Countdown;
+            self.countdown = self.config.countdown;
+            prompts.push(FlowPrompt::CountdownStarted {
+                seconds: self.countdown.as_secs().min(u64::from(u8::MAX)) as u8,
+            });
+        }
+    }
+
+    fn tick_countdown(&mut self, delta: Duration, prompts: &mut Vec<FlowPrompt>) {
+        if self.paused {
+            return;
+        }
+        self.countdown = self.countdown.saturating_sub(delta);
+        if self.countdown.is_zero() {
+            self.stage = Stage::Training;
+            prompts.push(FlowPrompt::TrainingStarted {
+                set: self.current_set(),
+                target_reps: self.config.target_reps,
+            });
+        }
+    }
+
+    fn finish_set(&mut self, summary: SetSummary, prompts: &mut Vec<FlowPrompt>) {
+        if self.stage != Stage::Training || self.paused {
+            return;
+        }
+        self.current_reps = summary.reps;
+        prompts.push(FlowPrompt::SetFinished {
+            set: self.completed_sets().saturating_add(1),
+            reps: summary.reps,
+            target_reps: summary.target_reps,
+            reason: summary.reason,
+        });
+        self.sets.push(summary);
+        if self.completed_sets() >= self.config.total_sets {
+            self.begin_save(prompts);
+        } else {
+            self.stage = Stage::Rest;
+            self.rest = Some(RestTimer::new(self.config.rest_seconds));
+            self.rest_ten_announced = false;
+            self.rest_five_announced = false;
+            prompts.push(FlowPrompt::RestStarted {
+                seconds: self.config.rest_seconds,
+            });
+        }
+    }
+
+    fn tick_rest(&mut self, delta: Duration, prompts: &mut Vec<FlowPrompt>) {
+        if self.paused {
+            return;
+        }
+        let finished = self.rest.as_mut().is_some_and(|rest| rest.tick(delta));
+        if finished {
+            self.leave_rest();
+            prompts.push(FlowPrompt::RestFinished);
+            return;
+        }
+        let remaining = self.rest_remaining_seconds();
+        if !self.rest_ten_announced && remaining <= 10 {
+            self.rest_ten_announced = true;
+            prompts.push(FlowPrompt::RestTenSeconds);
+        }
+        if !self.rest_five_announced && remaining <= 5 {
+            self.rest_five_announced = true;
+            prompts.push(FlowPrompt::RestFiveSeconds);
+        }
+    }
+
+    fn leave_rest(&mut self) {
+        self.stage = Stage::StationCheck;
+        self.rest = None;
+        self.paused = false;
+        self.pause_started_at = None;
+    }
+
+    fn pause(&mut self, at: Duration, prompts: &mut Vec<FlowPrompt>) {
+        if self.paused || !matches!(self.stage, Stage::Training | Stage::Rest | Stage::Countdown) {
+            return;
+        }
+        self.paused = true;
+        self.pause_started_at = Some(at);
+        if let Some(rest) = self.rest.as_mut() {
+            rest.pause();
+        }
+        prompts.push(FlowPrompt::Paused);
+    }
+
+    fn resume(&mut self, at: Duration, prompts: &mut Vec<FlowPrompt>) {
+        if !self.paused {
+            return;
+        }
+        let paused_for = self
+            .pause_started_at
+            .map_or(Duration::ZERO, |started| at.saturating_sub(started));
+        self.paused = false;
+        self.pause_started_at = None;
+        // The in-progress rep is discarded by the caller (analyzer interrupt);
+        // the pause interval is never backfilled.
+        if let Some(rest) = self.rest.as_mut() {
+            rest.resume();
+        }
+        prompts.push(FlowPrompt::Resumed { paused_for });
+    }
+
+    fn redo_set(&mut self, prompts: &mut Vec<FlowPrompt>) {
+        if self.stage != Stage::Training {
+            return;
+        }
+        self.current_reps = 0;
+        self.paused = false;
+        self.pause_started_at = None;
+        self.rest = None;
+        self.stage = Stage::StationCheck;
+        prompts.push(FlowPrompt::SetDiscarded {
+            set: self.current_set(),
+        });
+    }
+
+    fn end_session(&mut self, prompts: &mut Vec<FlowPrompt>) {
+        if !self.stage.is_workout() {
+            return;
+        }
+        self.paused = false;
+        self.pause_started_at = None;
+        self.rest = None;
+        self.countdown = Duration::ZERO;
+        // The half-finished set is discarded, exactly like a redo.
+        self.current_reps = 0;
+        if self.sets.is_empty() {
+            self.stage = Stage::Ended;
+            prompts.push(FlowPrompt::SessionDiscarded);
+        } else {
+            self.begin_save(prompts);
+        }
+    }
+
+    fn begin_save(&mut self, prompts: &mut Vec<FlowPrompt>) {
+        if self.sets.is_empty() {
+            self.stage = Stage::Ended;
+            prompts.push(FlowPrompt::SessionDiscarded);
+            return;
+        }
+        self.stage = Stage::AwaitingSave;
+        self.save = SaveStatus::Pending;
+        self.rest = None;
+        self.paused = false;
+        self.pause_started_at = None;
+        prompts.push(FlowPrompt::RecordReady);
+    }
+
+    fn summary_edited(&self) -> FlowPrompt {
+        FlowPrompt::SummaryEdited {
+            feel: self.feel,
+            note: self.note.clone(),
+        }
+    }
+
+    /// Current stage.
+    pub fn stage(&self) -> Stage {
+        self.stage
+    }
+
+    /// Whether the practice reached a terminal stage.
+    pub fn is_terminal(&self) -> bool {
+        self.stage.is_terminal()
+    }
+
+    /// Whether the stage machine is paused. Counting, the countdown, rest and
+    /// voice are frozen until [`FlowEvent::Resume`].
+    pub fn is_paused(&self) -> bool {
+        self.paused
+    }
+
+    /// Whether the live counting stage currently accepts reps.
+    pub fn is_training(&self) -> bool {
+        self.stage == Stage::Training
+    }
+
+    /// Whether the between-set rest timer is running.
+    pub fn is_resting(&self) -> bool {
+        self.stage == Stage::Rest
+    }
+
+    /// Whether the record is waiting for the caller's write.
+    pub fn is_awaiting_save(&self) -> bool {
+        self.stage == Stage::AwaitingSave
+    }
+
+    /// Reps counted in the current (or just-finished) set.
+    pub fn current_reps(&self) -> u8 {
+        self.current_reps
+    }
+
+    /// Sets that finished, regardless of whether they hit the target.
+    pub fn completed_sets(&self) -> u8 {
+        self.sets.len().min(usize::from(u8::MAX)) as u8
+    }
+
+    /// Finished set summaries in order.
+    pub fn summaries(&self) -> &[SetSummary] {
+        &self.sets
+    }
+
+    /// Record content waiting for the caller's write. Available only once the
+    /// practice reached the save gate or the summary, and only with at least
+    /// one finished set.
+    pub fn pending_record(&self) -> Option<PendingRecord> {
+        if self.sets.is_empty() || !matches!(self.stage, Stage::AwaitingSave | Stage::Summary) {
+            return None;
+        }
+        Some(PendingRecord {
+            exercise_id: self.sets[0].exercise_id,
+            mode: self.config.mode,
+            total_sets: self.config.total_sets,
+            sets: self.sets.clone(),
+        })
+    }
+
+    /// Write outcome the summary page must render.
+    pub fn save_status(&self) -> SaveStatus {
+        self.save
+    }
+
+    /// Latest one-tap feel selected on the summary page.
+    pub fn feel(&self) -> Option<Feel> {
+        self.feel
+    }
+
+    /// Latest note edited on the summary page.
+    pub fn note(&self) -> Option<&str> {
+        self.note.as_deref()
+    }
+
+    /// Configured set count for this practice.
+    pub fn total_sets(&self) -> u8 {
+        self.config.total_sets
+    }
+
+    /// Requested effective reps per set.
+    pub fn target_reps(&self) -> u8 {
+        self.config.target_reps
+    }
+
+    /// Whether the practice records assessed metrics or the companion mode.
+    pub fn mode(&self) -> RecordMode {
+        self.config.mode
+    }
+
+    /// Configured between-set rest in seconds, clamped to 60–90.
+    pub fn rest_seconds(&self) -> u16 {
+        self.config.rest_seconds
+    }
+
+    /// Whole seconds left on the rest countdown; `0` outside a rest stage.
+    pub fn rest_remaining_seconds(&self) -> u64 {
+        self.rest
+            .as_ref()
+            .map(RestTimer::remaining_seconds)
+            .unwrap_or(0)
+    }
+
+    /// Countdown left before the set starts; `0` outside the countdown stage.
+    pub fn countdown_remaining(&self) -> Duration {
+        if self.stage == Stage::Countdown {
+            self.countdown
+        } else {
+            Duration::ZERO
+        }
+    }
+
+    /// 1-based set number shown while training or resting. During rest it is
+    /// the set that just finished; after the last set it is the total.
+    pub fn current_set(&self) -> u8 {
+        match self.stage {
+            Stage::Rest | Stage::AwaitingSave | Stage::Summary | Stage::Ended => {
+                self.completed_sets().max(1)
+            }
+            _ => self
+                .completed_sets()
+                .saturating_add(1)
+                .min(self.config.total_sets.max(1)),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn construction_clamps_sets_and_rest() {
+        let flow = FlowMachine::new(FlowConfig::new(0, 10, 5));
+        assert_eq!(flow.stage(), Stage::Demonstration);
+        assert_eq!(flow.total_sets(), 1);
+        assert_eq!(flow.rest_seconds(), 60);
+        assert_eq!(flow.mode(), RecordMode::Assessed);
+        assert_eq!(flow.save_status(), SaveStatus::NotRequested);
+
+        let flow = FlowMachine::new(FlowConfig::new(200, 10, 500));
+        assert_eq!(flow.total_sets(), MAX_TOTAL_SETS);
+        assert_eq!(flow.rest_seconds(), 90);
+        assert_eq!(flow.current_set(), 1);
+    }
+
+    #[test]
+    fn demo_only_is_an_entry_point_only() {
+        let flow = FlowMachine::new(FlowConfig::new(3, 10, 60).demo_only());
+        assert_eq!(flow.mode(), RecordMode::DemoOnly);
+    }
+
+    #[test]
+    fn a_configured_countdown_can_be_cancelled() {
+        let mut flow =
+            FlowMachine::new(FlowConfig::new(1, 10, 60).with_countdown(Duration::from_secs(3)));
+        flow.handle(Duration::ZERO, FlowEvent::DemonstrationFinished);
+        flow.handle(Duration::ZERO, FlowEvent::StationLocked);
+        assert_eq!(flow.stage(), Stage::Countdown);
+        flow.handle(Duration::ZERO, FlowEvent::CountdownCancelled);
+        assert_eq!(flow.stage(), Stage::StationCheck);
+    }
+}

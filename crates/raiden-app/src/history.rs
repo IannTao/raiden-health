@@ -89,6 +89,26 @@ pub fn save_record(
 ) -> HistoryWrite {
     let pushed = history.push(record);
     debug_assert!(pushed, "the caller must only pass records with >= 1 set");
+    persist_history(history, store)
+}
+
+/// Replaces the stored copy of the just-finished record after its one-tap feel
+/// or note was edited, then writes the whole history atomically so the change
+/// survives a restart.
+pub fn update_record(
+    history: &mut TrainingHistory,
+    store: &SessionStoreResource,
+    record: &TrainingRecord,
+) -> HistoryWrite {
+    let replaced = history.replace(record.clone());
+    debug_assert!(
+        replaced,
+        "the summary page only edits the record it just wrote"
+    );
+    persist_history(history, store)
+}
+
+fn persist_history(history: &TrainingHistory, store: &SessionStoreResource) -> HistoryWrite {
     match store.0.save_history(history) {
         Ok(()) => HistoryWrite::Saved,
         Err(error) => {
@@ -183,6 +203,28 @@ mod tests {
 
         assert_eq!(restarted.len(), 1);
         assert_eq!(restarted.latest().unwrap().sets_label(), "2/3 组");
+    }
+
+    #[test]
+    fn a_feel_and_note_edit_survives_a_restart() {
+        let directory = tempdir().unwrap();
+        let store = SessionStoreResource(SessionStore::new(directory.path().join("session.json")));
+        let mut history = TrainingHistory::new();
+        let mut original = record(10, 2);
+        save_record(&mut history, &store, original.clone());
+
+        original.set_feel(Some(raiden_history::Feel::Hard));
+        original.set_note(Some("今天 6 kg".to_string()));
+        assert_eq!(
+            update_record(&mut history, &store, &original),
+            HistoryWrite::Saved
+        );
+
+        let restarted = load_history(&store.0);
+        let stored = restarted.latest().unwrap();
+        assert_eq!(stored.feel(), Some(raiden_history::Feel::Hard));
+        assert_eq!(stored.note(), Some("今天 6 kg"));
+        assert_eq!(restarted.len(), 1, "editing must not append a record");
     }
 
     #[test]

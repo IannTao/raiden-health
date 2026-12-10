@@ -10,7 +10,7 @@ use bevy::ui_widgets::observe;
 
 use crate::screens::Screen;
 use crate::voice::{self, VoiceRuntime};
-use crate::workout::{Interrupt, SessionEndRequest, WorkoutState, interrupt_training};
+use crate::workout::{Interrupt, WorkoutState, interrupt_training};
 use crate::{theme, ui};
 use raiden_exercise::SetSummary;
 
@@ -178,14 +178,9 @@ fn spawn_countdown(parent: &mut ChildSpawnerCommands<'_>) {
                     ui::ButtonPalette::primary(),
                     percent(100),
                 ),
-                observe(
-                    |_: On<PointerClick>,
-                     mut state: ResMut<WorkoutState>,
-                     mut next_screen: ResMut<NextState<Screen>>| {
-                        state.skip_rest();
-                        next_screen.set(Screen::StationCheck);
-                    },
-                ),
+                observe(|_: On<PointerClick>, mut state: ResMut<WorkoutState>| {
+                    state.skip_rest();
+                }),
             ));
             panel.spawn((
                 ui::button_marked(
@@ -199,15 +194,8 @@ fn spawn_countdown(parent: &mut ChildSpawnerCommands<'_>) {
                     |_: On<PointerClick>,
                      mut state: ResMut<WorkoutState>,
                      mut voice: ResMut<VoiceRuntime>,
-                     mut commands: Commands,
-                     mut request: ResMut<SessionEndRequest>| {
-                        interrupt_training(
-                            &mut state,
-                            &mut voice,
-                            &mut commands,
-                            &mut request,
-                            Interrupt::Pause,
-                        );
+                     mut commands: Commands| {
+                        interrupt_training(&mut state, &mut voice, &mut commands, Interrupt::Pause);
                     },
                 ),
             ));
@@ -222,15 +210,8 @@ fn spawn_countdown(parent: &mut ChildSpawnerCommands<'_>) {
                     |_: On<PointerClick>,
                      mut state: ResMut<WorkoutState>,
                      mut voice: ResMut<VoiceRuntime>,
-                     mut commands: Commands,
-                     mut request: ResMut<SessionEndRequest>| {
-                        interrupt_training(
-                            &mut state,
-                            &mut voice,
-                            &mut commands,
-                            &mut request,
-                            Interrupt::End,
-                        );
+                     mut commands: Commands| {
+                        interrupt_training(&mut state, &mut voice, &mut commands, Interrupt::End);
                     },
                 ),
             ));
@@ -327,13 +308,11 @@ fn spawn_pause_overlay(parent: &mut ChildSpawnerCommands<'_>) {
                             |_: On<PointerClick>,
                              mut state: ResMut<WorkoutState>,
                              mut voice: ResMut<VoiceRuntime>,
-                             mut commands: Commands,
-                             mut request: ResMut<SessionEndRequest>| {
+                             mut commands: Commands| {
                                 interrupt_training(
                                     &mut state,
                                     &mut voice,
                                     &mut commands,
-                                    &mut request,
                                     Interrupt::Pause,
                                 );
                             },
@@ -350,13 +329,11 @@ fn spawn_pause_overlay(parent: &mut ChildSpawnerCommands<'_>) {
                             |_: On<PointerClick>,
                              mut state: ResMut<WorkoutState>,
                              mut voice: ResMut<VoiceRuntime>,
-                             mut commands: Commands,
-                             mut request: ResMut<SessionEndRequest>| {
+                             mut commands: Commands| {
                                 interrupt_training(
                                     &mut state,
                                     &mut voice,
                                     &mut commands,
-                                    &mut request,
                                     Interrupt::End,
                                 );
                             },
@@ -366,14 +343,8 @@ fn spawn_pause_overlay(parent: &mut ChildSpawnerCommands<'_>) {
         });
 }
 
-fn tick_rest(
-    time: Res<Time>,
-    mut state: ResMut<WorkoutState>,
-    mut next_screen: ResMut<NextState<Screen>>,
-) {
-    if state.tick_rest(time.delta()) {
-        next_screen.set(Screen::StationCheck);
-    }
+fn tick_rest(time: Res<Time>, mut state: ResMut<WorkoutState>) {
+    state.tick_rest(time.delta());
 }
 
 #[allow(

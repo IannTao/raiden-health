@@ -278,8 +278,10 @@ fn spawn_panel(parent: &mut ChildSpawnerCommands<'_>) {
                     observe(
                         |_: On<PointerClick>,
                          runtime: Res<PoseRuntime>,
+                         mut state: ResMut<WorkoutState>,
                          mut next_screen: ResMut<NextState<Screen>>| {
                             if runtime.is_unlocked() {
+                                state.mark_station_ready();
                                 next_screen.set(Screen::WorkoutPreview);
                             }
                         },
@@ -305,7 +307,10 @@ fn spawn_panel(parent: &mut ChildSpawnerCommands<'_>) {
                     percent(100),
                 ),
                 observe(
-                    |_: On<PointerClick>, mut next_screen: ResMut<NextState<Screen>>| {
+                    |_: On<PointerClick>,
+                     mut state: ResMut<WorkoutState>,
+                     mut next_screen: ResMut<NextState<Screen>>| {
+                        state.review_demonstration();
                         next_screen.set(Screen::Demonstration);
                     },
                 ),
@@ -317,11 +322,9 @@ fn spawn_panel(parent: &mut ChildSpawnerCommands<'_>) {
                     ui::ButtonPalette::secondary(),
                     percent(100),
                 ),
-                observe(
-                    |_: On<PointerClick>, mut next_screen: ResMut<NextState<Screen>>| {
-                        next_screen.set(Screen::Home);
-                    },
-                ),
+                observe(|_: On<PointerClick>, mut state: ResMut<WorkoutState>| {
+                    state.stop();
+                }),
             ));
         });
 }

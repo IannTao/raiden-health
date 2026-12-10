@@ -5,18 +5,40 @@
 use bevy::ecs::hierarchy::ChildSpawnerCommands;
 use bevy::picking::events::PointerClick;
 use bevy::prelude::*;
-use bevy::ui_widgets::observe;
-use raiden_history::{TrainingHistory, TrainingRecord, TrendReport, session_advice};
+use bevy::text::EditableText;
+use bevy::ui_widgets::{TextInput, observe};
+use raiden_history::{Feel, TrainingHistory, TrainingRecord, TrendReport, session_advice};
 
-use crate::history::{HistoryWrite, SummaryState, TrainingHistoryResource, format_local_timestamp};
+use crate::history::{
+    HistoryWrite, SummaryState, TrainingHistoryResource, format_local_timestamp, update_record,
+};
 use crate::screens::Screen;
-use crate::{theme, ui};
+use crate::session::SessionStoreResource;
+use crate::workout::WorkoutState;
+use crate::{font, theme, ui};
 
 #[derive(Component)]
 struct SummaryBody;
 
+/// One of the three one-tap feel choices on the summary page.
+#[derive(Component, Clone, Copy, PartialEq, Eq)]
+struct FeelChoice(Feel);
+
+/// The optional free-text note input on the summary page.
+#[derive(Component)]
+struct NoteInput;
+
+/// Mirrors the latest local save result, including feel/note edits made after
+/// the initial record was written.
+#[derive(Component)]
+struct SummarySaveText;
+
 pub fn plugin(app: &mut App) {
-    app.add_systems(OnEnter(Screen::Summary), setup);
+    app.add_systems(OnEnter(Screen::Summary), setup)
+        .add_systems(
+            Update,
+            (sync_feel_buttons, sync_save_text, save_note).run_if(in_state(Screen::Summary)),
+        );
 }
 
 fn setup(
@@ -65,6 +87,7 @@ fn setup(
                     spawn_history_card(row, &history.0, history_summary.sessions, write);
                 });
                 spawn_metric_row(page, record, session_trend);
+                spawn_feel_card(page, record);
                 page.spawn(ui::paragraph(
                     session_advice(record.completed_sets(), record.total_sets()),
                     16.0,
@@ -192,14 +215,17 @@ fn spawn_history_card(
                 theme::TEXT_MUTED,
             ));
             card.spawn(ui::divider());
-            card.spawn(ui::text(
-                write.message(),
-                14.0,
-                if write.is_failure() {
-                    theme::DANGER
-                } else {
-                    theme::ACCENT
-                },
+            card.spawn((
+                ui::text(
+                    write.message(),
+                    14.0,
+                    if write.is_failure() {
+                        theme::DANGER
+                    } else {
+                        theme::ACCENT
+                    },
+                ),
+                SummarySaveText,
             ));
             card.spawn(ui::text(
                 format!(
@@ -213,6 +239,198 @@ fn spawn_history_card(
                 theme::TEXT_FAINT,
             ));
         });
+}
+
+fn spawn_feel_card(parent: &mut ChildSpawnerCommands<'_>, record: &TrainingRecord) {
+    parent
+        .spawn((
+            Node {
+                width: percent(100),
+                flex_direction: FlexDirection::Column,
+                row_gap: px(10),
+                padding: UiRect::all(px(22)),
+                border: UiRect::all(px(1)),
+                border_radius: BorderRadius::all(px(18)),
+                ..default()
+            },
+            BackgroundColor(theme::SURFACE),
+            BorderColor::all(theme::SURFACE_BORDER),
+        ))
+        .with_children(|card| {
+            card.spawn(ui::text(
+                "这次练得怎么样？（可选）",
+                20.0,
+                theme::TEXT_PRIMARY,
+            ));
+            card.spawn(ui::paragraph(
+                "点一下体感，会写进刚保存的本机记录；备注可以写今天的重量或状态。\
+                 不填也能正常结束。",
+                14.0,
+                theme::TEXT_MUTED,
+            ));
+            card.spawn(Node {
+                width: percent(100),
+                flex_direction: FlexDirection::Row,
+                column_gap: px(10),
+                flex_wrap: FlexWrap::Wrap,
+                row_gap: px(8),
+                ..default()
+            })
+            .with_children(|row| {
+                for (feel, label) in [
+                    (Feel::Easy, "较轻松"),
+                    (Feel::Good, "刚刚好"),
+                    (Feel::Hard, "略吃力"),
+                ] {
+                    row.spawn((
+                        ui::button(
+                            label,
+                            16.0,
+                            feel_palette(record.feel() == Some(feel)),
+                            percent(32),
+                        ),
+                        FeelChoice(feel),
+                        observe(
+                            move |_: On<PointerClick>,
+                                  mut summary: ResMut<SummaryState>,
+                                  mut history: ResMut<TrainingHistoryResource>,
+                                  mut workout: ResMut<WorkoutState>,
+                                  store: Res<SessionStoreResource>| {
+                                persist_feel(
+                                    feel,
+                                    &mut summary,
+                                    &mut history.0,
+                                    &mut workout,
+                                    &store,
+                                );
+                            },
+                        ),
+                    ));
+                }
+            });
+            card.spawn(ui::text(
+                "备注（可选，例如：今天用 4 kg）",
+                13.0,
+                theme::TEXT_MUTED,
+            ));
+            card.spawn((
+                Node {
+                    width: percent(100),
+                    min_height: px(52),
+                    padding: UiRect::axes(px(14), px(12)),
+                    border: UiRect::all(px(1)),
+                    border_radius: BorderRadius::all(px(12)),
+                    ..default()
+                },
+                BackgroundColor(theme::SURFACE_ALT),
+                BorderColor::all(theme::SURFACE_BORDER),
+                TextInput,
+                EditableText::new(record.note().unwrap_or("")),
+                TextFont {
+                    font: font::ui_font(),
+                    font_size: FontSize::Px(16.0),
+                    ..default()
+                },
+                TextColor(theme::TEXT_PRIMARY),
+                TextLayout::new(Justify::Left, LineBreak::AnyCharacter),
+                NoteInput,
+            ));
+            card.spawn((
+                ui::text("编辑会自动保存到本机", 13.0, theme::TEXT_FAINT),
+                SummarySaveText,
+            ));
+        });
+}
+
+fn feel_palette(selected: bool) -> ui::ButtonPalette {
+    if selected {
+        ui::ButtonPalette::primary()
+    } else {
+        ui::ButtonPalette::secondary()
+    }
+}
+
+fn persist_feel(
+    feel: Feel,
+    summary: &mut SummaryState,
+    history: &mut TrainingHistory,
+    workout: &mut WorkoutState,
+    store: &SessionStoreResource,
+) {
+    // The feel goes through the pure flow so the edit is part of the same
+    // event sequence tests as the rest of the training session.
+    workout.select_feel(feel);
+    let Some(record) = summary.record.as_mut() else {
+        return;
+    };
+    record.set_feel(workout.feel());
+    let write = update_record(history, store, record);
+    summary.write = Some(write);
+}
+
+fn sync_feel_buttons(
+    summary: Res<SummaryState>,
+    mut buttons: Query<(&FeelChoice, &mut ui::ButtonPalette)>,
+) {
+    let selected = summary.record.as_ref().and_then(TrainingRecord::feel);
+    for (choice, mut palette) in &mut buttons {
+        *palette = feel_palette(selected == Some(choice.0));
+    }
+}
+
+fn sync_save_text(
+    summary: Res<SummaryState>,
+    mut texts: Query<(&mut Text, &mut TextColor), With<SummarySaveText>>,
+) {
+    let write = summary.write.unwrap_or(HistoryWrite::Failed);
+    let message = write.message();
+    let color = if write.is_failure() {
+        theme::DANGER
+    } else {
+        theme::ACCENT
+    };
+    for (mut text, mut text_color) in &mut texts {
+        if text.as_str() != message {
+            **text = message.to_string();
+        }
+        text_color.0 = color;
+    }
+}
+
+/// Persists the note after a short idle pause instead of on every keystroke.
+fn save_note(
+    time: Res<Time>,
+    mut summary: ResMut<SummaryState>,
+    mut history: ResMut<TrainingHistoryResource>,
+    mut workout: ResMut<WorkoutState>,
+    store: Res<SessionStoreResource>,
+    input: Query<&EditableText, With<NoteInput>>,
+    mut pending: Local<(String, f32)>,
+) {
+    let Ok(editable) = input.single() else {
+        return;
+    };
+    let text = editable.value().to_string();
+    let Some(record) = summary.record.as_mut() else {
+        return;
+    };
+    if record.note().unwrap_or("") == text.trim() {
+        pending.1 = 0.0;
+        return;
+    }
+    if pending.0 != text {
+        pending.0 = text.clone();
+        pending.1 = 0.0;
+    }
+    pending.1 += time.delta_secs();
+    if pending.1 < 0.6 {
+        return;
+    }
+    workout.edit_note(text);
+    record.set_note(workout.note().map(str::to_string));
+    let write = update_record(&mut history.0, &store, record);
+    summary.write = Some(write);
+    pending.1 = 0.0;
 }
 
 fn spawn_metric_row(
