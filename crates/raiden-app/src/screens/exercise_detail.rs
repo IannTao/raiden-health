@@ -1,0 +1,891 @@
+//! Full-page 3D exercise detail (#31), delivered for the goblet squat.
+//!
+//! The 3D stage is the *same* `avatar` stage used by the opening
+//! demonstration: the same character, orbit camera, drag/zoom handling and
+//! [`DemoClock`] pause / 0.75x controls. This page only loops the clock and
+//! adds the reading panel. The right panel renders the guide copy and the
+//! per-item 「不评估」 list from [`ExerciseSpec`], so the page never claims the
+//! analyser judges something it does not.
+//!
+//! 「直接开始单次训练」 hands the selected [`QuickStart`] to
+//! [`WorkoutLaunch`]; the normal demonstration/station entry consumes it, so
+//! the detail page never duplicates flow rules.
+
+use bevy::ecs::spawn::SpawnIter;
+use bevy::picking::events::PointerClick;
+use bevy::prelude::*;
+use bevy::ui::ScrollPosition;
+use bevy::ui_widgets::observe;
+
+use crate::avatar::{CameraPreset, DemoClock, OrbitCamera, demo::SLOW_MOTION_RATE};
+use crate::exercise_catalog;
+use crate::history::TrainingHistoryResource;
+use crate::quick_start::QuickStart;
+use crate::screens::Screen;
+use crate::session::AppSession;
+use crate::workout::WorkoutLaunch;
+use crate::{theme, ui};
+use raiden_exercise::{ExerciseId, ExerciseSpec};
+
+const PANEL: Color = Color::srgba(0.043, 0.055, 0.071, 0.9);
+const PANEL_BORDER: Color = Color::srgba(0.29, 0.34, 0.40, 0.7);
+
+/// Back to the action list.
+pub const LABEL_BACK: &str = "← 返回动作清单";
+/// Secondary exit: stay on the page.
+pub const LABEL_WATCH_ONLY: &str = "仅观看示范";
+/// Primary exit: carry the chosen parameters into a single practice.
+pub const LABEL_START: &str = "直接开始单次训练";
+/// Static hint under the 3D viewport.
+pub const VIEW_HINT: &str = "鼠标左键拖动旋转视角 · 滚轮缩放 · 数字键或下方按钮切换预设机位。";
+/// Confirmation shown after 「仅观看示范」.
+pub const WATCH_ONLY_NOTICE: &str =
+    "就留在这里慢慢看。想开始的时候，点右下角的「直接开始单次训练」即可。";
+
+const LABEL_PAUSE: &str = "暂停";
+const LABEL_PLAY: &str = "播放";
+const LABEL_SLOW: &str = "0.75x 慢放";
+const LABEL_NORMAL_RATE: &str = "回到 1x";
+const LABEL_RESET_VIEW: &str = "视角复位";
+const DEFAULT_NOTICE: &str = "准备好了就开始；只想看看也没关系。";
+
+/// Pointer of the goblet squat guide.
+pub const KEY_POINTS: [&str; 3] = [
+    "双脚约与肩同宽，脚尖自然向外，脚掌踩稳。",
+    "双手捧住一只哑铃贴在胸前，肘部自然向下。",
+    "吸气时髋部向后向下坐，呼气时脚掌踩稳起身。",
+];
+/// Gentle cautions, never absolute verdicts.
+pub const CAUTIONS: [&str; 2] = [
+    "蹲到自己觉得舒服、动作仍然稳定的位置就可以，不必刻意追最低点。",
+    "如果膝盖或腰部出现不适，先停下来休息，不必勉强继续。",
+];
+/// Recommended station / camera placement.
+pub const STANCE_HINTS: [&str; 2] = [
+    "把摄像头放在正前方，高度大致与胸口齐平。",
+    "退后 2–3 米，确认从脚踝到头部都在画面里；前斜 30°–45° 也能看清轨迹。",
+];
+
+/// Runtime selection for the detail page.
+#[derive(Resource, Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ExerciseDetailState {
+    /// Exercise currently shown.
+    pub exercise: ExerciseId,
+    /// Sets / target reps / rest chosen on this page.
+    pub quick_start: QuickStart,
+    /// Whether the user pressed 「仅观看示范」 on this visit.
+    pub watching_only: bool,
+}
+
+impl Default for ExerciseDetailState {
+    fn default() -> Self {
+        Self {
+            exercise: ExerciseId::GobletSquat,
+            quick_start: QuickStart::new(ExerciseId::GobletSquat, 3, 10, 60),
+            watching_only: false,
+        }
+    }
+}
+
+impl ExerciseDetailState {
+    /// Selects the exercise opened from the action list.
+    pub fn select(&mut self, exercise: ExerciseId) {
+        self.exercise = exercise;
+        self.quick_start = self.quick_start.with_exercise(exercise);
+        self.watching_only = false;
+    }
+
+    /// Moves the set count within the quick-start range.
+    pub fn adjust_sets(&mut self, delta: i16) {
+        self.quick_start = self.quick_start.adjust_sets(delta);
+    }
+
+    /// Moves the target reps within the exercise's safe range.
+    pub fn adjust_target_reps(&mut self, delta: i16) {
+        self.quick_start = self.quick_start.adjust_target_reps(delta);
+    }
+
+    /// Moves the between-set rest on the 5-second grid.
+    pub fn adjust_rest_seconds(&mut self, delta: i16) {
+        self.quick_start = self.quick_start.adjust_rest_seconds(delta);
+    }
+}
+
+#[derive(Component)]
+struct DetailStatusText;
+
+#[derive(Component)]
+struct DetailPlayLabel;
+
+#[derive(Component)]
+struct DetailRateLabel;
+
+#[derive(Component)]
+struct DetailPresetButton(CameraPreset);
+
+#[derive(Clone, Copy)]
+enum DetailParam {
+    Sets,
+    Reps,
+    Rest,
+    Summary,
+}
+
+#[derive(Component, Clone, Copy)]
+struct DetailParamValue(DetailParam);
+
+#[derive(Clone, Copy)]
+enum DetailField {
+    Sets,
+    Reps,
+    Rest,
+}
+
+pub fn plugin(app: &mut App) {
+    app.init_resource::<ExerciseDetailState>()
+        .init_resource::<DetailNotice>()
+        .add_systems(
+            OnEnter(Screen::ExerciseDetail),
+            (prepare_detail, setup).chain(),
+        )
+        .add_systems(
+            Update,
+            (
+                sync_param_texts,
+                sync_status_text,
+                sync_play_label,
+                sync_rate_label,
+                sync_preset_borders,
+                number_presets,
+            )
+                .run_if(in_state(Screen::ExerciseDetail)),
+        );
+}
+
+fn prepare_detail(session: Res<AppSession>, mut detail: ResMut<ExerciseDetailState>) {
+    let exercise = detail.exercise;
+    detail.quick_start = session.quick_start().with_exercise(exercise);
+    detail.watching_only = false;
+}
+
+fn setup(
+    mut commands: Commands,
+    detail: Res<ExerciseDetailState>,
+    session: Res<AppSession>,
+    history: Res<TrainingHistoryResource>,
+    mut next_screen: ResMut<NextState<Screen>>,
+) {
+    if !session.can_start_workout() {
+        next_screen.set(Screen::SafetyGate);
+        return;
+    }
+
+    let quick = detail.quick_start;
+    let spec = quick.spec();
+    let completed_runs = history.0.completed_runs(quick.exercise());
+
+    commands
+        .spawn((
+            Node {
+                width: percent(100),
+                height: percent(100),
+                flex_direction: FlexDirection::Column,
+                row_gap: px(12),
+                padding: UiRect::all(px(18)),
+                ..default()
+            },
+            DespawnOnExit(Screen::ExerciseDetail),
+        ))
+        .with_children(|root| {
+            root.spawn(top_bar(spec));
+            root.spawn(Node {
+                width: percent(100),
+                flex_grow: 1.0,
+                min_height: px(0),
+                flex_direction: FlexDirection::Row,
+                column_gap: px(16),
+                ..default()
+            })
+            .with_children(|row| {
+                row.spawn(left_stage_column());
+                row.spawn(read_panel(detail.quick_start, completed_runs));
+            });
+        });
+}
+
+fn top_bar(spec: &'static ExerciseSpec) -> impl Bundle {
+    (
+        Node {
+            width: percent(100),
+            flex_direction: FlexDirection::Row,
+            align_items: AlignItems::Center,
+            column_gap: px(14),
+            padding: UiRect::axes(px(18), px(10)),
+            border: UiRect::all(px(1)),
+            border_radius: BorderRadius::all(px(16)),
+            flex_shrink: 0.0,
+            ..default()
+        },
+        BackgroundColor(PANEL),
+        BorderColor::all(PANEL_BORDER),
+        children![
+            (
+                ui::button(LABEL_BACK, 15.0, ui::ButtonPalette::secondary(), px(168)),
+                observe(
+                    |_: On<PointerClick>, mut next_screen: ResMut<NextState<Screen>>| {
+                        next_screen.set(Screen::Plan);
+                    },
+                ),
+            ),
+            (
+                Node {
+                    flex_grow: 1.0,
+                    flex_direction: FlexDirection::Column,
+                    row_gap: px(2),
+                    ..default()
+                },
+                children![
+                    ui::text("RAIDEN HEALTH · 3D 动作详情", 12.0, theme::ACCENT),
+                    ui::text(spec.name_zh, 26.0, theme::TEXT_PRIMARY),
+                    ui::text(
+                        format!(
+                            "{} · {} · 推荐机位 {}",
+                            spec.muscle_group_zh,
+                            spec.equipment.label_zh(),
+                            spec.camera_position.label_zh()
+                        ),
+                        14.0,
+                        theme::TEXT_MUTED
+                    ),
+                ],
+            ),
+            (
+                Node {
+                    flex_direction: FlexDirection::Column,
+                    align_items: AlignItems::End,
+                    row_gap: px(3),
+                    ..default()
+                },
+                children![
+                    ui::text(
+                        format!("单次预计时长 约 {} 分钟", spec.typical_duration_minutes),
+                        13.0,
+                        theme::TEXT_MUTED
+                    ),
+                    ui::text("循环示范 · 可暂停观察", 13.0, theme::ACCENT),
+                ],
+            ),
+        ],
+    )
+}
+
+fn left_stage_column() -> impl Bundle {
+    (
+        Node {
+            flex_grow: 1.0,
+            height: percent(100),
+            flex_direction: FlexDirection::Column,
+            justify_content: JustifyContent::SpaceBetween,
+            align_items: AlignItems::FlexStart,
+            ..default()
+        },
+        children![
+            (
+                Node {
+                    max_width: px(340),
+                    padding: UiRect::axes(px(12), px(7)),
+                    border: UiRect::all(px(1)),
+                    border_radius: BorderRadius::all(px(999)),
+                    ..default()
+                },
+                BackgroundColor(PANEL),
+                BorderColor::all(PANEL_BORDER),
+                children![ui::text(VIEW_HINT, 12.0, theme::TEXT_FAINT)],
+            ),
+            controls_panel(),
+        ],
+    )
+}
+
+fn controls_panel() -> impl Bundle {
+    (
+        Node {
+            flex_direction: FlexDirection::Column,
+            row_gap: px(8),
+            padding: UiRect::all(px(12)),
+            border: UiRect::all(px(1)),
+            border_radius: BorderRadius::all(px(14)),
+            max_width: px(560),
+            ..default()
+        },
+        BackgroundColor(PANEL),
+        BorderColor::all(PANEL_BORDER),
+        children![
+            (
+                Node {
+                    flex_direction: FlexDirection::Row,
+                    column_gap: px(8),
+                    flex_wrap: FlexWrap::Wrap,
+                    row_gap: px(8),
+                    ..default()
+                },
+                children![
+                    (
+                        ui::button_marked(
+                            LABEL_PAUSE,
+                            15.0,
+                            ui::ButtonPalette::secondary(),
+                            px(104),
+                            DetailPlayLabel
+                        ),
+                        observe(|_: On<PointerClick>, mut timeline: ResMut<DemoClock>| {
+                            timeline.0.toggle_playing();
+                        },),
+                    ),
+                    (
+                        ui::button_marked(
+                            LABEL_SLOW,
+                            15.0,
+                            ui::ButtonPalette::secondary(),
+                            px(128),
+                            DetailRateLabel
+                        ),
+                        observe(|_: On<PointerClick>, mut timeline: ResMut<DemoClock>| {
+                            let next = if timeline.0.rate() < 0.999 {
+                                1.0
+                            } else {
+                                SLOW_MOTION_RATE
+                            };
+                            timeline.0.set_rate(next);
+                        },),
+                    ),
+                    preset_button("正面视角", CameraPreset::Front),
+                    preset_button("侧面视角", CameraPreset::Side),
+                    preset_button("前斜 45°", CameraPreset::FrontOblique),
+                    (
+                        ui::button(
+                            LABEL_RESET_VIEW,
+                            15.0,
+                            ui::ButtonPalette::secondary(),
+                            px(112)
+                        ),
+                        observe(|_: On<PointerClick>, mut orbit: ResMut<OrbitCamera>| {
+                            orbit.reset_view();
+                        },),
+                    ),
+                ],
+            ),
+            (ui::text("", 12.0, theme::TEXT_FAINT), DetailStatusText,),
+        ],
+    )
+}
+
+fn preset_button(label: &'static str, preset: CameraPreset) -> impl Bundle {
+    (
+        ui::button(label, 15.0, ui::ButtonPalette::secondary(), px(112)),
+        DetailPresetButton(preset),
+        observe(move |_: On<PointerClick>, mut orbit: ResMut<OrbitCamera>| {
+            orbit.set_preset(preset);
+        }),
+    )
+}
+
+fn read_panel(quick: QuickStart, completed_runs: usize) -> impl Bundle {
+    let spec = quick.spec();
+    (
+        Node {
+            width: px(462),
+            height: percent(100),
+            flex_direction: FlexDirection::Column,
+            row_gap: px(10),
+            padding: UiRect::all(px(18)),
+            border: UiRect::all(px(1)),
+            border_radius: BorderRadius::all(px(16)),
+            flex_shrink: 0.0,
+            ..default()
+        },
+        BackgroundColor(PANEL),
+        BorderColor::all(PANEL_BORDER),
+        children![
+            (
+                Node {
+                    width: percent(100),
+                    flex_grow: 1.0,
+                    min_height: px(0),
+                    flex_direction: FlexDirection::Column,
+                    row_gap: px(10),
+                    overflow: Overflow::scroll_y(),
+                    ..default()
+                },
+                ScrollPosition::default(),
+                ui::ScrollableRoot,
+                children![
+                    ui::text(
+                        format!(
+                            "{} · 累计完成次数 {completed_runs}",
+                            exercise_catalog::meta_label(spec)
+                        ),
+                        13.0,
+                        theme::TEXT_MUTED
+                    ),
+                    guide_section("动作要点", &KEY_POINTS),
+                    guide_section("温和注意点", &CAUTIONS),
+                    guide_section("推荐站位示意", &STANCE_HINTS),
+                    not_evaluated_box(spec),
+                ],
+            ),
+            params_section(quick),
+            action_buttons(),
+        ],
+    )
+}
+
+fn guide_section(title: &'static str, lines: &'static [&'static str]) -> impl Bundle {
+    (
+        Node {
+            width: percent(100),
+            flex_direction: FlexDirection::Column,
+            row_gap: px(4),
+            ..default()
+        },
+        children![ui::text(title, 15.0, theme::ACCENT), bullet_list(lines),],
+    )
+}
+
+fn bullet_list(lines: &'static [&'static str]) -> impl Bundle {
+    (
+        Node {
+            width: percent(100),
+            flex_direction: FlexDirection::Column,
+            row_gap: px(2),
+            ..default()
+        },
+        Children::spawn(SpawnIter(lines.iter().map(|line| {
+            (ui::paragraph(format!("· {line}"), 13.0, theme::TEXT_MUTED),)
+        }))),
+    )
+}
+
+fn not_evaluated_box(spec: &'static ExerciseSpec) -> impl Bundle {
+    (
+        Node {
+            width: percent(100),
+            flex_direction: FlexDirection::Column,
+            row_gap: px(3),
+            padding: UiRect::all(px(10)),
+            border: UiRect::all(px(1)),
+            border_radius: BorderRadius::all(px(10)),
+            ..default()
+        },
+        BackgroundColor(theme::WARNING_SURFACE),
+        BorderColor::all(Color::srgb(0.29, 0.23, 0.13)),
+        children![
+            ui::text("本动作不评估的项目", 13.0, theme::WARNING),
+            ui::paragraph(not_evaluated_text(spec), 13.0, theme::TEXT_MUTED),
+        ],
+    )
+}
+
+/// One line listing everything the analyser deliberately ignores.
+pub fn not_evaluated_text(spec: &ExerciseSpec) -> String {
+    format!(
+        "{} 不评估：{}",
+        spec.name_zh,
+        spec.not_evaluated_zh.join("、")
+    )
+}
+
+fn params_section(quick: QuickStart) -> impl Bundle {
+    let spec = quick.spec();
+    (
+        Node {
+            width: percent(100),
+            flex_direction: FlexDirection::Column,
+            row_gap: px(6),
+            flex_shrink: 0.0,
+            ..default()
+        },
+        children![
+            ui::text("单次参数", 15.0, theme::ACCENT),
+            (
+                ui::paragraph(params_summary(quick), 13.0, theme::TEXT_MUTED),
+                DetailParamValue(DetailParam::Summary),
+            ),
+            param_row(
+                "组数",
+                format!("{} 组", quick.sets()),
+                "1–5 组".to_string(),
+                DetailField::Sets,
+                DetailParam::Sets,
+            ),
+            param_row(
+                "每组目标次数",
+                format!("{} 次", quick.target_reps()),
+                format!("范围 {}–{} 次", spec.rep_range.min, spec.rep_range.max),
+                DetailField::Reps,
+                DetailParam::Reps,
+            ),
+            param_row(
+                "组间休息",
+                format!("{} 秒", quick.rest_seconds()),
+                "60–90 秒，每次 5 秒".to_string(),
+                DetailField::Rest,
+                DetailParam::Rest,
+            ),
+        ],
+    )
+}
+
+fn param_row(
+    label: &'static str,
+    value: String,
+    range: String,
+    field: DetailField,
+    param: DetailParam,
+) -> impl Bundle {
+    (
+        Node {
+            width: percent(100),
+            flex_direction: FlexDirection::Row,
+            align_items: AlignItems::Center,
+            justify_content: JustifyContent::SpaceBetween,
+            column_gap: px(8),
+            ..default()
+        },
+        children![
+            (
+                Node {
+                    flex_direction: FlexDirection::Column,
+                    row_gap: px(0),
+                    ..default()
+                },
+                children![
+                    ui::text(label, 13.0, theme::TEXT_PRIMARY),
+                    ui::text(range, 11.0, theme::TEXT_FAINT),
+                ],
+            ),
+            (
+                Node {
+                    flex_direction: FlexDirection::Row,
+                    align_items: AlignItems::Center,
+                    column_gap: px(6),
+                    ..default()
+                },
+                children![
+                    step_button(field, -1),
+                    (
+                        ui::text(value, 15.0, theme::ACCENT),
+                        DetailParamValue(param)
+                    ),
+                    step_button(field, 1),
+                ],
+            ),
+        ],
+    )
+}
+
+fn step_button(field: DetailField, delta: i16) -> impl Bundle {
+    (
+        ui::stepper_button(
+            if delta < 0 { "-" } else { "+" },
+            ui::ButtonPalette::secondary(),
+        ),
+        observe(
+            move |_: On<PointerClick>, mut detail: ResMut<ExerciseDetailState>| match field {
+                DetailField::Sets => detail.adjust_sets(delta),
+                DetailField::Reps => detail.adjust_target_reps(delta),
+                DetailField::Rest => detail.adjust_rest_seconds(delta),
+            },
+        ),
+    )
+}
+
+fn params_summary(quick: QuickStart) -> String {
+    format!(
+        "{} 组 × {} 次 · 组间 {} 秒 · 预估 {}",
+        quick.sets(),
+        quick.target_reps(),
+        quick.rest_seconds(),
+        quick.estimated_duration().clock_label()
+    )
+}
+
+fn action_buttons() -> impl Bundle {
+    (
+        Node {
+            width: percent(100),
+            flex_direction: FlexDirection::Row,
+            column_gap: px(8),
+            flex_shrink: 0.0,
+            ..default()
+        },
+        children![
+            (
+                ui::button(
+                    LABEL_WATCH_ONLY,
+                    15.0,
+                    ui::ButtonPalette::secondary(),
+                    percent(49)
+                ),
+                observe(
+                    |_: On<PointerClick>,
+                     mut detail: ResMut<ExerciseDetailState>,
+                     mut status: ResMut<DetailNotice>| {
+                        detail.watching_only = true;
+                        status.0 = WATCH_ONLY_NOTICE;
+                    },
+                ),
+            ),
+            (
+                ui::button(LABEL_START, 15.0, ui::ButtonPalette::primary(), percent(49)),
+                observe(
+                    |_: On<PointerClick>,
+                     detail: Res<ExerciseDetailState>,
+                     session: Res<AppSession>,
+                     mut launch: ResMut<WorkoutLaunch>,
+                     mut next_screen: ResMut<NextState<Screen>>| {
+                        launch.request(detail.quick_start);
+                        next_screen.set(session.workout_entry_screen());
+                    },
+                ),
+            ),
+        ],
+    )
+}
+
+/// Latest one-line status under the playback controls.
+#[derive(Resource, Debug)]
+struct DetailNotice(&'static str);
+
+impl Default for DetailNotice {
+    fn default() -> Self {
+        Self(DEFAULT_NOTICE)
+    }
+}
+
+fn sync_param_texts(
+    detail: Res<ExerciseDetailState>,
+    mut values: Query<(&DetailParamValue, &mut Text)>,
+) {
+    if !detail.is_changed() {
+        return;
+    }
+    let quick = detail.quick_start;
+    for (param, mut text) in &mut values {
+        **text = match param.0 {
+            DetailParam::Sets => format!("{} 组", quick.sets()),
+            DetailParam::Reps => format!("{} 次", quick.target_reps()),
+            DetailParam::Rest => format!("{} 秒", quick.rest_seconds()),
+            DetailParam::Summary => params_summary(quick),
+        };
+    }
+}
+
+fn sync_status_text(
+    detail: Res<ExerciseDetailState>,
+    notice: Res<DetailNotice>,
+    mut texts: Query<&mut Text, With<DetailStatusText>>,
+) {
+    if !detail.is_changed() && !notice.is_changed() {
+        return;
+    }
+    let message = if detail.watching_only {
+        WATCH_ONLY_NOTICE
+    } else {
+        notice.0
+    };
+    for mut text in &mut texts {
+        if text.as_str() != message {
+            **text = message.to_string();
+        }
+    }
+}
+
+fn sync_play_label(timeline: Res<DemoClock>, mut labels: Query<&mut Text, With<DetailPlayLabel>>) {
+    let label = if timeline.0.is_playing() {
+        LABEL_PAUSE
+    } else {
+        LABEL_PLAY
+    };
+    for mut text in &mut labels {
+        if text.as_str() != label {
+            **text = label.to_string();
+        }
+    }
+}
+
+fn sync_rate_label(timeline: Res<DemoClock>, mut labels: Query<&mut Text, With<DetailRateLabel>>) {
+    let label = if timeline.0.rate() < 0.999 {
+        LABEL_NORMAL_RATE
+    } else {
+        LABEL_SLOW
+    };
+    for mut text in &mut labels {
+        if text.as_str() != label {
+            **text = label.to_string();
+        }
+    }
+}
+
+fn sync_preset_borders(
+    orbit: Res<OrbitCamera>,
+    mut buttons: Query<(&DetailPresetButton, &mut BorderColor)>,
+) {
+    let active = orbit.preset();
+    for (button, mut border) in &mut buttons {
+        border.set_all(if button.0 == active {
+            theme::ACCENT
+        } else {
+            theme::SURFACE_BORDER
+        });
+    }
+}
+
+/// Number keys mirror the demonstration page: 1 front, 2 oblique, 3 side,
+/// R reset. The guide hint promises this without adding a second input model.
+fn number_presets(
+    keys: Res<ButtonInput<KeyCode>>,
+    mut orbit: ResMut<OrbitCamera>,
+    mut timeline: ResMut<DemoClock>,
+) {
+    if keys.just_pressed(KeyCode::Digit1) {
+        orbit.set_preset(CameraPreset::Front);
+    } else if keys.just_pressed(KeyCode::Digit2) {
+        orbit.set_preset(CameraPreset::FrontOblique);
+    } else if keys.just_pressed(KeyCode::Digit3) {
+        orbit.set_preset(CameraPreset::Side);
+    } else if keys.just_pressed(KeyCode::KeyR) {
+        orbit.reset_view();
+    } else if keys.just_pressed(KeyCode::KeyS) {
+        let next = if timeline.0.rate() < 0.999 {
+            1.0
+        } else {
+            SLOW_MOTION_RATE
+        };
+        timeline.0.set_rate(next);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use raiden_exercise::GOBLET_SQUAT_SPEC;
+
+    #[test]
+    fn the_detail_declares_what_the_squat_analyzer_does_not_assess() {
+        let text = not_evaluated_text(&GOBLET_SQUAT_SPEC);
+        assert!(text.contains("哑铃高脚杯深蹲"));
+        assert!(text.contains("躯干后仰"));
+        assert!(text.contains("侧面膝踝角度"));
+    }
+
+    #[test]
+    fn the_detail_selection_clamps_every_parameter_into_the_safe_range() {
+        let mut detail = ExerciseDetailState::default();
+        assert_eq!(detail.exercise, ExerciseId::GobletSquat);
+        detail.adjust_target_reps(99);
+        assert_eq!(detail.quick_start.target_reps(), 12);
+        detail.adjust_target_reps(-99);
+        assert_eq!(detail.quick_start.target_reps(), 8);
+        detail.adjust_sets(99);
+        assert_eq!(detail.quick_start.sets(), 5);
+        detail.adjust_rest_seconds(-99);
+        assert_eq!(detail.quick_start.rest_seconds(), 60);
+
+        detail.select(ExerciseId::GobletSquat);
+        assert_eq!(detail.exercise, ExerciseId::GobletSquat);
+        assert_eq!(detail.quick_start.sets(), 5);
+        assert!(!detail.watching_only);
+    }
+
+    #[test]
+    fn the_parameter_summary_moves_with_the_chosen_values() {
+        let base = QuickStart::new(ExerciseId::GobletSquat, 3, 10, 60);
+        let summary = params_summary(base);
+        assert!(summary.contains("3 组 × 10 次"));
+        assert!(summary.contains("组间 60 秒"));
+        assert!(summary.contains("预估 5:32"));
+
+        let changed = QuickStart::new(ExerciseId::GobletSquat, 4, 12, 90);
+        assert_ne!(params_summary(changed), summary);
+        assert!(params_summary(changed).contains("4 组 × 12 次"));
+    }
+
+    #[test]
+    fn the_two_exits_have_distinct_labels_and_watch_only_stays_gentle() {
+        assert_ne!(LABEL_WATCH_ONLY, LABEL_START);
+        assert!(WATCH_ONLY_NOTICE.contains("慢慢看"));
+        for label in [
+            LABEL_BACK,
+            LABEL_WATCH_ONLY,
+            LABEL_START,
+            VIEW_HINT,
+            WATCH_ONLY_NOTICE,
+            DEFAULT_NOTICE,
+            LABEL_PAUSE,
+            LABEL_PLAY,
+            LABEL_SLOW,
+            LABEL_NORMAL_RATE,
+            LABEL_RESET_VIEW,
+            "正面视角",
+            "侧面视角",
+            "前斜 45°",
+        ] {
+            assert!(!label.trim().is_empty());
+        }
+    }
+
+    #[test]
+    fn visible_copy_avoids_absolute_and_medical_wording() {
+        let banned = [
+            "标准",
+            "错误",
+            "不达标",
+            "诊断",
+            "治疗",
+            "处方",
+            "医疗",
+            "课程",
+            "动作库条目",
+            "锻炼记录",
+            "打分",
+            "评分",
+        ];
+        let mut texts: Vec<String> = [
+            LABEL_BACK,
+            LABEL_WATCH_ONLY,
+            LABEL_START,
+            VIEW_HINT,
+            WATCH_ONLY_NOTICE,
+            DEFAULT_NOTICE,
+            LABEL_PAUSE,
+            LABEL_PLAY,
+            LABEL_SLOW,
+            LABEL_NORMAL_RATE,
+            LABEL_RESET_VIEW,
+            "动作要点",
+            "温和注意点",
+            "推荐站位示意",
+            "本动作不评估的项目",
+            "单次参数",
+        ]
+        .into_iter()
+        .map(str::to_string)
+        .collect();
+        texts.extend(KEY_POINTS.map(str::to_string));
+        texts.extend(CAUTIONS.map(str::to_string));
+        texts.extend(STANCE_HINTS.map(str::to_string));
+        texts.push(not_evaluated_text(&GOBLET_SQUAT_SPEC));
+        texts.push(params_summary(QuickStart::new(
+            ExerciseId::GobletSquat,
+            3,
+            10,
+            60,
+        )));
+        for text in texts {
+            for word in banned {
+                assert!(!text.contains(word), "{text:?} contains {word}");
+            }
+        }
+    }
+}

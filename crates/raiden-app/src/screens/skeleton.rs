@@ -1,9 +1,9 @@
-//! Navigation skeletons for the screens delivered by later issues.
+//! Navigation skeleton for the screen delivered by a later issue.
 //!
-//! The workout plan (#44) and settings (#34–#37) pages are still titled
-//! placeholders with a return path back to home, so the rail never
-//! dead-ends. The history review page (#32) is a real page in
-//! `screens/history.rs` and no longer uses this placeholder.
+//! The workout plan is a real page in `screens/plan.rs` (#31) and the history
+//! review is a real page in `screens/history.rs` (#32). Only the settings
+//! placeholder remains here until #34–#37 deliver the settings centre; it keeps
+//! a return path back to home, so the rail never dead-ends.
 
 use bevy::picking::events::PointerClick;
 use bevy::prelude::*;
@@ -12,31 +12,12 @@ use crate::screens::{NavSection, Screen, shell};
 use crate::session::AppSession;
 use crate::{theme, ui};
 
-/// Placeholder copy shown on the plan page.
-pub const PLAN_PLACEHOLDER: &str = "运动计划页面由后续专票交付。本期只保留一级入口与返回路径。";
 /// Placeholder copy shown on the settings page.
 pub const SETTINGS_PLACEHOLDER: &str =
     "应用设置页面由后续专票交付。本期只保留全局静音与离线状态入口。";
 
 pub fn plugin(app: &mut App) {
-    app.add_systems(OnEnter(Screen::Plan), setup_plan)
-        .add_systems(OnEnter(Screen::Settings), setup_settings);
-}
-
-fn setup_plan(
-    commands: Commands,
-    session: Res<AppSession>,
-    mut next_screen: ResMut<NextState<Screen>>,
-) {
-    setup_page(
-        commands,
-        &session,
-        &mut next_screen,
-        NavSection::Plan,
-        Screen::Plan,
-        "运动计划",
-        PLAN_PLACEHOLDER,
-    );
+    app.add_systems(OnEnter(Screen::Settings), setup_settings);
 }
 
 fn setup_settings(
@@ -120,7 +101,7 @@ mod tests {
     #[test]
     fn placeholder_copy_avoids_absolute_and_medical_wording() {
         let banned = ["标准", "错误", "不达标", "诊断", "治疗", "处方"];
-        for text in [PLAN_PLACEHOLDER, SETTINGS_PLACEHOLDER] {
+        for text in [SETTINGS_PLACEHOLDER] {
             for word in banned {
                 assert!(!text.contains(word), "{text:?} contains {word}");
             }
