@@ -11,6 +11,9 @@
 //!   cue is still visible and the mute state.
 //! - [`LiveIssue::ALL`] is the arbitration order:
 //!   full-body lost > descent too fast > knee inward > insufficient depth.
+//! - [`SpeechPriority::ALL`] is the total voice order shared by every spoken
+//!   source: emergency/framing > correction > station guidance > rest reminder
+//!   > rep count > narration.
 //! - [`CueDisplay`] gives "is a cue visible?" one definition shared by the app
 //!   and the tests.
 //!
@@ -20,6 +23,7 @@
 mod arbiter;
 mod catalog;
 mod issue;
+mod priority;
 
 pub use arbiter::{
     CueDecision, CueDisplay, CueDropReason, CueObservation, DEFAULT_COOLDOWN, DEFAULT_DISPLAY_HOLD,
@@ -27,3 +31,4 @@ pub use arbiter::{
 };
 pub use catalog::LiveCue;
 pub use issue::{IssueFlags, LiveIssue};
+pub use priority::SpeechPriority;
