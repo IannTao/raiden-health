@@ -136,6 +136,25 @@ impl LiveCueRuntime {
     }
 }
 
+/// Parameters chosen on the 3D exercise detail page (#31). The page writes a
+/// [`QuickStart`] here and routes through the normal demonstration/station
+/// entry; the first workout screen consumes it instead of the home defaults.
+/// Consuming once keeps a later start from reusing stale detail values.
+#[derive(Resource, Debug, Default)]
+pub struct WorkoutLaunch(pub Option<QuickStart>);
+
+impl WorkoutLaunch {
+    /// Queues the detail page's chosen exercise, sets, reps and rest.
+    pub fn request(&mut self, quick_start: QuickStart) {
+        self.0 = Some(quick_start);
+    }
+
+    /// Takes the queued parameters, or falls back to the home quick start.
+    pub fn take_or(&mut self, fallback: QuickStart) -> QuickStart {
+        self.0.take().unwrap_or(fallback)
+    }
+}
+
 /// Shared live-workout state for the workout and rest screens.
 #[derive(Resource)]
 pub struct WorkoutState {
@@ -741,6 +760,7 @@ pub struct WorkoutPlugin;
 impl Plugin for WorkoutPlugin {
     fn build(&self, app: &mut App) {
         app.init_resource::<WorkoutState>()
+            .init_resource::<WorkoutLaunch>()
             .add_systems(OnEnter(Screen::Demonstration), prepare_demonstration)
             .add_systems(OnEnter(Screen::StationCheck), prepare_station)
             .add_systems(OnEnter(Screen::WorkoutPreview), prepare_workout)
@@ -760,12 +780,17 @@ impl Plugin for WorkoutPlugin {
     }
 }
 
-fn prepare_demonstration(session: Res<AppSession>, mut state: ResMut<WorkoutState>) {
+fn prepare_demonstration(
+    session: Res<AppSession>,
+    mut launch: ResMut<WorkoutLaunch>,
+    mut state: ResMut<WorkoutState>,
+) {
     if !session.can_start_workout() {
         return;
     }
     if state.flow.is_none() {
-        state.begin_quick_start(session.quick_start());
+        let quick = launch.take_or(session.quick_start());
+        state.begin_quick_start(quick);
         state.mark_session_started(now_unix_seconds());
         // 自动跳过策略: the freshly opened practice leaves the demonstration
         // stage immediately, so `drive_flow_screen` routes to the station
@@ -776,9 +801,14 @@ fn prepare_demonstration(session: Res<AppSession>, mut state: ResMut<WorkoutStat
     }
 }
 
-fn prepare_station(session: Res<AppSession>, mut state: ResMut<WorkoutState>) {
+fn prepare_station(
+    session: Res<AppSession>,
+    mut launch: ResMut<WorkoutLaunch>,
+    mut state: ResMut<WorkoutState>,
+) {
     if state.flow.is_none() {
-        state.begin_quick_start(session.quick_start());
+        let quick = launch.take_or(session.quick_start());
+        state.begin_quick_start(quick);
     }
     // A direct station entry (developer switch or a fresh session) skips the
     // demonstration without touching completed sets.
@@ -788,9 +818,14 @@ fn prepare_station(session: Res<AppSession>, mut state: ResMut<WorkoutState>) {
     state.mark_session_started(now_unix_seconds());
 }
 
-fn prepare_workout(session: Res<AppSession>, mut state: ResMut<WorkoutState>) {
+fn prepare_workout(
+    session: Res<AppSession>,
+    mut launch: ResMut<WorkoutLaunch>,
+    mut state: ResMut<WorkoutState>,
+) {
     if state.flow.is_none() {
-        state.begin_quick_start(session.quick_start());
+        let quick = launch.take_or(session.quick_start());
+        state.begin_quick_start(quick);
     }
     if state.stage() == Some(Stage::Demonstration) {
         state.finish_demonstration();
@@ -1204,6 +1239,26 @@ mod tests {
         state.start_set();
         assert_eq!(state.stage(), Some(Stage::Training));
         assert_eq!(state.exercise_id, ExerciseId::GobletSquat);
+    }
+
+    #[test]
+    fn a_detail_launch_replaces_the_home_defaults_exactly_once() {
+        let mut launch = WorkoutLaunch::default();
+        launch.request(QuickStart::new(ExerciseId::GobletSquat, 5, 12, 85));
+        let home_default = QuickStart::new(ExerciseId::GobletSquat, 3, 10, 60);
+
+        let chosen = launch.take_or(home_default);
+        let mut state = WorkoutState::default();
+        state.begin_quick_start(chosen);
+        assert_eq!(state.total_sets(), 5);
+        assert_eq!(state.target_reps(), 12);
+        assert_eq!(state.rest_seconds(), 85);
+        assert_eq!(state.exercise_id, ExerciseId::GobletSquat);
+
+        // The launch is consumed: a later plain entry uses the home defaults
+        // instead of silently reusing stale detail values.
+        assert!(launch.0.is_none());
+        assert_eq!(launch.take_or(home_default), home_default);
     }
 
     #[test]

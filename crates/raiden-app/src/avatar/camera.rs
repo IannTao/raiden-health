@@ -13,7 +13,7 @@ use bevy::picking::hover::Hovered;
 use bevy::prelude::*;
 use bevy::ui_widgets::Button;
 
-use crate::screens::Screen;
+use crate::screens::{Screen, in_3d_stage};
 
 /// Vertical framing target at chest height.
 const FOCUS: Vec3 = Vec3::new(0.0, 1.02, 0.0);
@@ -127,15 +127,13 @@ pub struct DemoCamera;
 
 pub fn plugin(app: &mut App) {
     app.init_resource::<OrbitCamera>()
-        .add_systems(Update, drive_camera.run_if(in_state(Screen::Demonstration)))
-        .add_systems(
-            Update,
-            remove_stale_2d_camera.run_if(in_state(Screen::Demonstration)),
-        );
+        .add_systems(Update, drive_camera.run_if(in_3d_stage))
+        .add_systems(Update, remove_stale_2d_camera.run_if(in_3d_stage));
 }
 
-/// Spawns the 3D camera. The caller despawns the 2D camera first.
-pub fn spawn_camera(commands: &mut Commands, orbit: &OrbitCamera) {
+/// Spawns the 3D camera. The caller despawns the 2D camera first and passes
+/// the page it belongs to so the camera is cleaned up on that page's exit.
+pub fn spawn_camera(commands: &mut Commands, orbit: &OrbitCamera, screen: Screen) {
     commands.spawn((
         Camera3d::default(),
         Msaa::Off,
@@ -147,7 +145,7 @@ pub fn spawn_camera(commands: &mut Commands, orbit: &OrbitCamera) {
         },
         orbit.camera_transform(),
         DemoCamera,
-        DespawnOnExit(Screen::Demonstration),
+        DespawnOnExit(screen),
     ));
 }
 

@@ -512,6 +512,19 @@ impl TrainingHistory {
         self.records.iter()
     }
 
+    /// How many completed practices (动作练习) of `exercise_id` are stored.
+    ///
+    /// This is the exercise-list 「累计完成次数」: one record per exercise run,
+    /// both `assessed` and `demo_only` included, matching the #23 rule that a
+    /// demo-only run still counts as training. Records are only written with
+    /// at least one completed set, so opening a card never inflates the count.
+    pub fn completed_runs(&self, exercise_id: ExerciseId) -> usize {
+        self.records
+            .iter()
+            .filter(|record| record.exercise_id() == exercise_id)
+            .count()
+    }
+
     /// Newest first, as shown on the home screen.
     pub fn newest_first(&self) -> impl Iterator<Item = &TrainingRecord> {
         self.records.iter().rev()
@@ -1122,6 +1135,40 @@ mod tests {
         assert_eq!(summary.trend_sessions, 2);
         assert!((summary.averages.values[0] - 0.65).abs() < 1e-6);
         assert_eq!(summary.trends.trends[0], Trend::Improving);
+    }
+
+    #[test]
+    fn completed_runs_are_summed_per_exercise_and_include_demo_only() {
+        let mut history = TrainingHistory::new();
+        history.push(one_set_record(
+            1,
+            1,
+            ExerciseId::GobletSquat,
+            RecordMode::Assessed,
+            0.4,
+        ));
+        history.push(one_set_record(
+            2,
+            2,
+            ExerciseId::GobletSquat,
+            RecordMode::DemoOnly,
+            0.0,
+        ));
+        history.push(one_set_record(
+            3,
+            3,
+            ExerciseId::BicepsCurl,
+            RecordMode::Assessed,
+            0.6,
+        ));
+
+        assert_eq!(history.completed_runs(ExerciseId::GobletSquat), 2);
+        assert_eq!(history.completed_runs(ExerciseId::BicepsCurl), 1);
+        assert_eq!(history.completed_runs(ExerciseId::LateralRaise), 0);
+        assert_eq!(
+            TrainingHistory::new().completed_runs(ExerciseId::GobletSquat),
+            0
+        );
     }
 
     #[test]

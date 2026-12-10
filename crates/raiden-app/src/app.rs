@@ -23,6 +23,8 @@ pub fn run() {
             "demo" if app_session.can_start_workout() => Some(screens::Screen::Demonstration),
             "workout" if app_session.can_start_workout() => Some(screens::Screen::WorkoutPreview),
             "home" if app_session.can_start_workout() => Some(screens::Screen::Home),
+            "plan" if app_session.can_start_workout() => Some(screens::Screen::Plan),
+            "detail" if app_session.can_start_workout() => Some(screens::Screen::ExerciseDetail),
             _ => None,
         })
         .unwrap_or_else(|| session::initial_screen(&app_session));

@@ -227,6 +227,10 @@ pub struct ExerciseSpec {
     pub equipment: Equipment,
     /// Recommended camera position.
     pub camera_position: CameraPosition,
+    /// Items this exercise's V1 analyzer deliberately does not assess, shown
+    /// on the 3D detail page so the user never assumes the app judges them.
+    /// Empty only if an exercise genuinely has nothing to declare.
+    pub not_evaluated_zh: &'static [&'static str],
     /// Rough duration of one typical single-exercise session, in minutes.
     pub typical_duration_minutes: u8,
     /// Safe target-rep range and default target.
@@ -270,6 +274,7 @@ pub const GOBLET_SQUAT_SPEC: ExerciseSpec = ExerciseSpec {
     muscle_group_zh: "下肢",
     equipment: Equipment::SingleDumbbell,
     camera_position: CameraPosition::Front,
+    not_evaluated_zh: &["躯干后仰", "侧面膝踝角度"],
     typical_duration_minutes: 6,
     rep_range: RepRange {
         min: 8,
@@ -324,6 +329,7 @@ pub const REVERSE_LUNGE_SPEC: ExerciseSpec = ExerciseSpec {
     muscle_group_zh: "下肢",
     equipment: Equipment::PairOfDumbbells,
     camera_position: CameraPosition::Front,
+    not_evaluated_zh: &["躯干前倾", "后腿膝盖离地高度"],
     typical_duration_minutes: 6,
     rep_range: RepRange {
         min: 8,
@@ -363,6 +369,7 @@ pub const STANDING_PRESS_SPEC: ExerciseSpec = ExerciseSpec {
     muscle_group_zh: "肩部",
     equipment: Equipment::PairOfDumbbells,
     camera_position: CameraPosition::Front,
+    not_evaluated_zh: &["躯干后仰", "手腕角度"],
     typical_duration_minutes: 6,
     rep_range: RepRange {
         min: 8,
@@ -402,6 +409,7 @@ pub const BICEPS_CURL_SPEC: ExerciseSpec = ExerciseSpec {
     muscle_group_zh: "手臂",
     equipment: Equipment::PairOfDumbbells,
     camera_position: CameraPosition::Front,
+    not_evaluated_zh: &["躯干摆动", "手腕翻转角度"],
     typical_duration_minutes: 5,
     rep_range: RepRange {
         min: 8,
@@ -441,6 +449,7 @@ pub const LATERAL_RAISE_SPEC: ExerciseSpec = ExerciseSpec {
     muscle_group_zh: "肩部",
     equipment: Equipment::PairOfDumbbells,
     camera_position: CameraPosition::Front,
+    not_evaluated_zh: &["手臂旋转角度", "手腕角度"],
     typical_duration_minutes: 5,
     rep_range: RepRange {
         min: 10,
@@ -672,6 +681,11 @@ mod tests {
                 assert!(!metric.name.is_empty());
                 assert!(!metric.unit.is_empty());
             }
+            assert!(
+                !spec.not_evaluated_zh.is_empty(),
+                "{} must declare what it does not assess",
+                spec.id.as_str()
+            );
             assert!(spec.rep_range.min <= spec.rep_range.default);
             assert!(spec.rep_range.default <= spec.rep_range.max);
             assert_eq!(spec.default_sets, 3);
@@ -709,6 +723,10 @@ mod tests {
         assert_eq!(spec.metrics[1].direction, MetricDirection::LowerIsBetter);
         assert_eq!(spec.metrics[2].direction, MetricDirection::LowerIsBetter);
         assert!(spec.metrics.iter().all(|metric| metric.unit == "%"));
+        assert!(
+            spec.not_evaluated_zh.contains(&"躯干后仰"),
+            "the detail page must declare that torso lean-back is not assessed"
+        );
         assert_eq!(spec.rep_range.clamp(2), 8);
         assert_eq!(spec.rep_range.clamp(30), 12);
         assert_eq!(spec.rep_range.clamp(10), 10);

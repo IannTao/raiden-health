@@ -6,6 +6,7 @@
 
 mod app;
 mod avatar;
+mod exercise_catalog;
 mod font;
 mod history;
 mod home_data;
