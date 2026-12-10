@@ -22,10 +22,11 @@ use raiden_avatar::{
 };
 
 use crate::screens::Screen;
+use crate::session::{self, AppSession, SaveStatus, SessionStoreResource};
 use crate::workout::WorkoutState;
 pub use assets::AvatarAssetCache;
 pub use camera::{CameraPreset, OrbitCamera};
-use demo::{DemoOutcome, DemoTimeline};
+use demo::{DemoOutcome, DemoProgram, DemoTimeline};
 pub use picker::AvatarPicker;
 use picker::PickerEvent;
 use rig::AvatarRig;
@@ -33,6 +34,27 @@ use rig::AvatarRig;
 /// Bevy wrapper around the pure demonstration clock.
 #[derive(Resource, Debug, Default)]
 pub struct DemoClock(pub DemoTimeline);
+
+/// The programme resolved for the current visit to the demonstration screen.
+///
+/// `None` means the stored strategy is 自动跳过: the screen must route straight
+/// to the station check and never play anything. Resolved on every entry, with
+/// 完整重看 overriding the stored strategy for one visit only.
+#[derive(Resource, Debug, Default)]
+pub struct DemoProgramState(pub Option<DemoProgram>);
+
+impl DemoProgramState {
+    /// Narration script of the resolved programme, if one plays.
+    pub fn script(&self) -> Option<&'static [raiden_voice::NarrationLine]> {
+        self.0.map(DemoProgram::script)
+    }
+}
+
+/// Entry-time systems that resolve the programme and reset the clock. The
+/// demonstration screen's UI setup runs after this set, so it can read
+/// [`DemoProgramState`] regardless of plugin insertion order.
+#[derive(SystemSet, Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct DemoEntrySet;
 
 /// Bevy wrapper around the pure completion outcome.
 #[derive(Resource, Debug, Default, Clone, Copy, PartialEq, Eq)]
@@ -209,16 +231,20 @@ impl Plugin for AvatarPlugin {
             .init_resource::<AvatarRig>()
             .init_resource::<FpsMeter>()
             .init_resource::<DemoClock>()
+            .init_resource::<DemoProgramState>()
             .init_resource::<DemoStatus>()
+            .configure_sets(OnEnter(Screen::Demonstration), DemoEntrySet)
             .add_systems(
                 OnEnter(Screen::Demonstration),
-                (
-                    reset_demo_clock,
-                    begin_demonstration,
-                    enter_demo_camera,
-                    spawn_demo_stage,
-                )
-                    .chain(),
+                (resolve_demo_program, reset_demo_clock)
+                    .chain()
+                    .in_set(DemoEntrySet),
+            )
+            .add_systems(
+                OnEnter(Screen::Demonstration),
+                (begin_demonstration, enter_demo_camera, spawn_demo_stage)
+                    .chain()
+                    .after(DemoEntrySet),
             )
             .add_systems(OnExit(Screen::Demonstration), end_demonstration)
             .add_systems(
@@ -230,6 +256,7 @@ impl Plugin for AvatarPlugin {
                     bind_rig,
                     animate_rig,
                     tick_demo,
+                    persist_avatar_choice,
                 )
                     .chain()
                     .run_if(in_state(Screen::Demonstration)),
@@ -238,14 +265,54 @@ impl Plugin for AvatarPlugin {
     }
 }
 
-fn reset_demo_clock(mut timeline: ResMut<DemoClock>, mut outcome: ResMut<DemoStatus>) {
-    timeline.0.reset();
+/// Resolves which demonstration plays on this visit.
+///
+/// The stored strategy is read from `session.json` (`training.demo_mode`,
+/// written by the settings centre #34) and never modified here. A 完整重看
+/// request from the station check (or the review button) overrides it for one
+/// visit only.
+fn resolve_demo_program(
+    session: Res<AppSession>,
+    mut workout: ResMut<WorkoutState>,
+    mut program: ResMut<DemoProgramState>,
+) {
+    program.0 = if workout.take_demo_review() {
+        Some(DemoProgram::full_review())
+    } else {
+        DemoProgram::resolve(session.demo_mode())
+    };
+    match program.0 {
+        Some(resolved) => info!(
+            "开场示范：{} · {:.0} 秒 · {} 句讲解{}",
+            resolved.kind().label_zh(),
+            resolved.duration(),
+            resolved.line_count(),
+            if resolved.is_review() {
+                "（完整重看）"
+            } else {
+                ""
+            }
+        ),
+        None => info!("开场示范策略为自动跳过：直接进入站位自检"),
+    }
+}
+
+fn reset_demo_clock(
+    program: Res<DemoProgramState>,
+    mut timeline: ResMut<DemoClock>,
+    mut outcome: ResMut<DemoStatus>,
+) {
+    timeline.0 = program
+        .0
+        .map(DemoTimeline::for_program)
+        .unwrap_or_else(|| DemoTimeline::new(0.0));
     *outcome = DemoStatus(DemoOutcome::Playing);
 }
 
 fn begin_demonstration(
     mut state: ResMut<AvatarState>,
-    choice: Res<AvatarChoice>,
+    session: Res<AppSession>,
+    mut choice: ResMut<AvatarChoice>,
     mut requests: ResMut<AvatarRequests>,
     mut orbit: ResMut<OrbitCamera>,
     mut rig: ResMut<AvatarRig>,
@@ -257,8 +324,13 @@ fn begin_demonstration(
     state.loading = false;
     state.notice = None;
 
+    // The persisted 「当前角色」 is the single source shared with the future
+    // settings-page character library (#35); the cache is rebuilt per run.
+    let restored = avatar_choice_for(session.selected_avatar());
+    *choice = restored.clone();
+
     requests.0.clear();
-    requests.push(AvatarRequest::Restore(choice.clone()));
+    requests.push(AvatarRequest::Restore(restored));
 }
 
 fn enter_demo_camera(
@@ -384,7 +456,16 @@ fn handle_avatar_requests(
                     AvatarChoice::Builtin => state.loader.load_builtin(),
                     AvatarChoice::External(path) => state.loader.load(path),
                 };
-                (outcome, restore)
+                // A persisted file that disappeared or broke is reported in
+                // the notice and the run continues on the built-in character;
+                // the runtime choice follows what is actually active so the
+                // next save stops pointing at the unusable file.
+                let next = if matches!(outcome.status, AvatarLoadStatus::External { .. }) {
+                    restore
+                } else {
+                    AvatarChoice::Builtin
+                };
+                (outcome, next)
             }
             AvatarRequest::Select(path) => {
                 let outcome = state.loader.load(&path);
@@ -595,6 +676,45 @@ pub fn request_builtin_avatar(requests: &mut AvatarRequests) {
     requests.push(AvatarRequest::UseBuiltin);
 }
 
+/// Maps the path persisted in `session.json` to the runtime choice.
+pub fn avatar_choice_for(path: Option<PathBuf>) -> AvatarChoice {
+    path.map(AvatarChoice::External)
+        .unwrap_or(AvatarChoice::Builtin)
+}
+
+/// Path that should be persisted for `choice` (`None` = built-in character).
+fn selected_path_for(choice: &AvatarChoice) -> Option<PathBuf> {
+    match choice {
+        AvatarChoice::Builtin => None,
+        AvatarChoice::External(path) => Some(path.clone()),
+    }
+}
+
+/// Writes the current character choice to `session.json` as soon as it
+/// changes, so it survives a restart and stays the one 「当前角色」 shared with
+/// the settings-page character library (#35). Cache management is that
+/// library's job; this only remembers the user's source file.
+fn persist_avatar_choice(
+    choice: Res<AvatarChoice>,
+    mut session: ResMut<AppSession>,
+    store: Res<SessionStoreResource>,
+    mut status: ResMut<SaveStatus>,
+) {
+    if !choice.is_changed() {
+        return;
+    }
+    let selected = selected_path_for(&choice);
+    if session.selected_avatar() == selected {
+        return;
+    }
+    session.remember_avatar(selected);
+    session::persist(&session, &store, &mut status);
+    match *status {
+        SaveStatus::Failed => warn!("示范角色选择未写入本地会话，仅本次运行生效"),
+        _ => info!("示范角色选择已保存到本地会话"),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -614,5 +734,49 @@ mod tests {
         meter.sample(0.0);
         meter.sample(-1.0);
         assert_eq!(meter.frames_per_second(), 0);
+    }
+
+    #[test]
+    fn the_persisted_path_restores_the_external_choice() {
+        let path = PathBuf::from("C:/models/coach.glb");
+        assert_eq!(
+            avatar_choice_for(Some(path.clone())),
+            AvatarChoice::External(path)
+        );
+        assert_eq!(avatar_choice_for(None), AvatarChoice::Builtin);
+    }
+
+    #[test]
+    fn a_missing_or_corrupt_local_role_falls_back_to_the_builtin_with_a_reason() {
+        // Acceptance #29-5: the persisted character is re-validated on every
+        // entry; a deleted or broken file must fall back with a Chinese
+        // explanation instead of blocking the workout.
+        let directory = tempfile::tempdir().unwrap();
+        let missing = directory.path().join("missing.glb");
+        let corrupt = directory.path().join("corrupt.glb");
+        std::fs::write(&corrupt, b"definitely not a glb").unwrap();
+        let loader = GlbAvatarLoader::new();
+
+        for path in [&missing, &corrupt] {
+            let outcome = loader.load(path);
+            let AvatarLoadStatus::Fallback { reason, requested } = &outcome.status else {
+                panic!(
+                    "{} must fall back to the built-in character",
+                    path.display()
+                );
+            };
+            assert_eq!(requested.as_ref(), Some(path));
+            let message = reason.user_message();
+            assert!(!message.trim().is_empty());
+            assert!(
+                !message.contains("标准") && !message.contains("错误"),
+                "fallback reason must stay gentle: {message}"
+            );
+            assert_eq!(
+                outcome.avatar.bytes(),
+                loader.builtin().bytes(),
+                "the built-in character is still playable"
+            );
+        }
     }
 }

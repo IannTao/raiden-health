@@ -6,8 +6,10 @@
 //! - [`CueArbiter`] decides whether a new spoken cue starts, preempts or is
 //!   dropped, and owns the mute/stop state. A recording stub ([`RecordingCoach`])
 //!   makes overlapping or queued speech impossible to miss in tests.
-//! - [`DEMO_NARRATION`] is the single place where the opening-demonstration
-//!   script lives, kept short and timed to the four-second squat loop.
+//! - [`FULL_NARRATION`] / [`BRIEF_NARRATION`] are the single place where the
+//!   opening-demonstration scripts live, kept short and timed to the
+//!   four-second squat loop. [`DemoNarration`] pairs the script cursor with the
+//!   on-screen subtitle so speech and captions never diverge.
 //! - [`pcm`] resamples model output, up-mixes it to the output channel layout
 //!   and encodes a WAV buffer without another large allocation per play.
 //! - [`model`] locates and validates the bundled sherpa-onnx model files.
@@ -25,5 +27,8 @@ mod recording;
 
 pub use arbiter::{CueArbiter, DropReason, StopReason, SubmitOutcome};
 pub use coach::{CueId, CuePriority, SpeechCue, VoiceCoach};
-pub use narration::{DEMO_NARRATION, NarrationCursor, NarrationLine};
+pub use narration::{
+    BRIEF_DEMO_DURATION_SECONDS, BRIEF_NARRATION, DEMO_DURATION_SECONDS, DEMO_NARRATION,
+    DemoNarration, EMPTY_NARRATION, FULL_NARRATION, NarrationCursor, NarrationLine, NarrationStep,
+};
 pub use recording::{CoachCall, RecordingCoach};
