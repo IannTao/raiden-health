@@ -25,11 +25,13 @@ use bevy::prelude::*;
 use bevy::ui_widgets::observe;
 use crossbeam_channel::{Receiver, TryRecvError};
 use raiden_cue::LiveIssue;
-use raiden_voice::{CueArbiter, CueId, CuePriority, NarrationCursor, StopReason, SubmitOutcome};
+use raiden_voice::{
+    CueArbiter, CueId, CuePriority, DemoNarration, NarrationLine, StopReason, SubmitOutcome,
+};
 use std::collections::HashMap;
 use std::time::Instant;
 
-use crate::avatar::{DemoClock, DemoStatus, demo::DemoOutcome};
+use crate::avatar::{DemoClock, DemoProgramState, DemoStatus, demo::DemoOutcome};
 use crate::screens::Screen;
 use crate::{theme, ui};
 use engine::VoiceEngine;
@@ -63,7 +65,9 @@ struct ActivePlayback {
 #[derive(Resource)]
 pub struct VoiceRuntime {
     arbiter: CueArbiter<VoiceEngine>,
-    cursor: NarrationCursor,
+    /// Script cursor plus the subtitle currently on screen; both read the same
+    /// `NarrationLine`, so speech and captions cannot diverge.
+    narration: DemoNarration,
     events: Option<Receiver<WorkerEvent>>,
     playback: Option<ActivePlayback>,
     notice: Option<String>,
@@ -76,12 +80,42 @@ impl VoiceRuntime {
         let (engine, events) = VoiceEngine::bootstrap();
         Self {
             arbiter: CueArbiter::new(engine),
-            cursor: NarrationCursor::default(),
+            narration: DemoNarration::default(),
             events,
             playback: None,
             notice: None,
             live_detections: HashMap::new(),
             last_live_latency_ms: None,
+        }
+    }
+
+    /// Subtitle for the bottom of the demonstration screen.
+    ///
+    /// It advances with the demonstration clock whether the voice engine is
+    /// ready, muted or unavailable, so the user can always read along.
+    pub fn subtitle(&self) -> Option<&'static str> {
+        self.narration.subtitle()
+    }
+
+    /// Restarts the narration for this script (the 完整重看 button).
+    pub fn restart_narration(&mut self, script: &'static [NarrationLine]) {
+        if self.narration.is_playing_script(script) {
+            self.narration.restart();
+        } else {
+            self.narration.set_script(script);
+        }
+    }
+
+    /// Follows the programme resolved for this visit.
+    fn follow_program(&mut self, script: Option<&'static [NarrationLine]>) {
+        match script {
+            Some(script) if !self.narration.is_playing_script(script) => {
+                self.narration.set_script(script);
+            }
+            None if !self.narration.script().is_empty() => {
+                self.narration.set_script(raiden_voice::EMPTY_NARRATION);
+            }
+            _ => {}
         }
     }
 
@@ -122,11 +156,19 @@ impl VoiceRuntime {
         muted
     }
 
-    pub fn stop(&mut self, reason: StopReason) {
+    /// Immediately stops the current utterance but keeps the caption on
+    /// screen (pausing the demonstration leaves the line readable).
+    pub fn stop_speech(&mut self, reason: StopReason) {
         if let Some(id) = self.arbiter.stop(reason) {
             info!("语音立即中止：{id:?}（{reason:?}）");
         }
         self.live_detections.clear();
+    }
+
+    /// Stops the current utterance and clears the caption (skip / Esc).
+    pub fn stop(&mut self, reason: StopReason) {
+        self.stop_speech(reason);
+        self.narration.clear();
     }
 
     pub fn stop_playback(&mut self, commands: &mut Commands) {
@@ -342,42 +384,48 @@ fn log_voice_startup(voice: Res<VoiceRuntime>) {
 }
 
 fn begin_narration(mut voice: ResMut<VoiceRuntime>) {
-    voice.cursor.reset();
+    voice.narration.restart();
     voice.notice = None;
 }
 
 fn end_narration(mut voice: ResMut<VoiceRuntime>, mut commands: Commands) {
-    voice.cursor.reset();
     voice.stop(StopReason::Skipped);
     voice.stop_playback(&mut commands);
 }
 
+/// Advances the demonstration narration from the same clock and the same
+/// script as the subtitle.
+///
+/// The caption always follows the newest due line, even while the voice engine
+/// is still loading, muted or unavailable. Only the speech part obeys the
+/// readiness and lateness budgets; a late line is dropped (never replayed)
+/// instead of stacking on top of the current one.
 fn tick_narration(
+    program: Res<DemoProgramState>,
     timeline: Res<DemoClock>,
     status: Res<DemoStatus>,
     mut voice: ResMut<VoiceRuntime>,
 ) {
+    voice.follow_program(program.script());
     if status.0 != DemoOutcome::Playing {
         return;
     }
 
-    let elapsed = timeline.0.elapsed();
-    if !voice.is_ready() {
-        // Keep the cursor where it is. Once the model is ready, the cursor
-        // will return the newest due line instead of having silently skipped
-        // the opening tips during a slow cold start.
+    let step = voice
+        .narration
+        .advance(timeline.0.elapsed(), MAX_NARRATION_LATENESS_SECONDS);
+    let Some(line) = step.speech else {
+        return;
+    };
+    if !voice.is_ready() || voice.is_muted() {
+        // The subtitle already shows the line; reading along still works.
         return;
     }
-    if let Some(line) = voice.cursor.take_due(elapsed) {
-        if elapsed - line.at_seconds > MAX_NARRATION_LATENESS_SECONDS {
-            return;
+    match voice.arbiter.submit(line.text, CuePriority::Low) {
+        SubmitOutcome::Started(id) => {
+            info!("语音播报开始：{id:?} {}", line.text);
         }
-        match voice.arbiter.submit(line.text, CuePriority::Low) {
-            SubmitOutcome::Started(id) => {
-                info!("语音播报开始：{id:?} {}", line.text);
-            }
-            SubmitOutcome::Preempted { .. } | SubmitOutcome::Dropped(_) => {}
-        }
+        SubmitOutcome::Preempted { .. } | SubmitOutcome::Dropped(_) => {}
     }
 }
 

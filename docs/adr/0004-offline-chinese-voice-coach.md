@@ -72,3 +72,19 @@ UI 静音按钮直接调用 arbiter；同时立即 despawn 正在播放的 Bevy 
 - 中文系统语音依赖 Windows 语言包；没有时 UI 明确显示不可用，示范流程不中断。
 - 本期没有「暂停」按钮；跳过、Esc、离开示范页和引擎回退都走同一个立即停止路径。实时轻提示与 cue 仲裁 UI 属于 MVP-4/6，不在本次范围。
 - 开发机真实播报记录：8 kHz 模型、单句 2.5–3.9 s、静音时 `AudioSink` 立即消失、跳过时日志 `语音立即中止 …（Skipped）`；详见 PR 描述与 `cargo test -p raiden-app real_neural_voice -- --ignored --nocapture`。
+
+## #29 追加：讲解分级与字幕单一来源
+
+`raiden-voice::narration` 现在持有两份脚本，而不是两套文案：
+
+- `FULL_NARRATION`：7 句，时间点 0.8–30.8 秒，覆盖 36 秒完整示范；
+- `BRIEF_NARRATION`：2 句（站姿、膝盖方向），时间点 0.8 与 5.8 秒，覆盖 12 秒精简示范。两句直接引用完整稿的同一 `&'static str` 常量，措辞不可能漂移。
+
+`DemoNarration` 把「脚本游标」与「当前字幕」放在同一个结构里：`advance(elapsed, max_lateness)` 返回 `NarrationStep { subtitle, speech }`。字幕始终跟随最新到期的一句，因此：
+
+- 静音、语音引擎不可用或还在冷启动时，字幕照常推进，用户可以读着跟；
+- 超过 2 秒延迟的句子不播报（沿用上面的「迟到丢弃、不补播」），但字幕仍显示它；
+- 暂停只冻结时间线，不换句；跳过/Esc 走 `CueArbiter::stop` 并清空字幕；
+- 完整重看会 `restart`（同一脚本）或 `set_script`（精简 → 完整），字幕同时清空。
+
+这替代了 MVP-3 的「语音未就绪时把游标停在原地」策略：那时的目标是避免冷启动后补播旧句，代价是静音或语音不可用时完全没有文字。现在由 `DemoNarration` 同时满足两点：游标推进保证不补播，字幕推进保证可读。语音合成、WAV 缓存与防叠音契约不变。

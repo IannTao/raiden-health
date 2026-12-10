@@ -153,6 +153,10 @@ pub struct WorkoutState {
     started_at_unix_seconds: Option<i64>,
     /// Whether the terminal stage has already written the record/routed away.
     finalized: bool,
+    /// Set when the demonstration was explicitly re-opened ("重看示范"), so the
+    /// demo page plays the full programme even if the stored strategy is
+    /// 精简 or 自动跳过.
+    demo_review_requested: bool,
 }
 
 // Manual Debug: the trait-object analyzer has no Debug impl, and the full
@@ -183,6 +187,7 @@ impl Default for WorkoutState {
             pending_cue: None,
             started_at_unix_seconds: None,
             finalized: false,
+            demo_review_requested: false,
         }
     }
 }
@@ -213,6 +218,7 @@ impl WorkoutState {
         self.guidance = None;
         self.started_at_unix_seconds = None;
         self.finalized = false;
+        self.demo_review_requested = false;
         self.reset_set_view();
     }
 
@@ -331,9 +337,17 @@ impl WorkoutState {
         self.send(FlowEvent::DemonstrationSkipped);
     }
 
-    /// "重新观看开场示范": keep completed sets, show the demo again.
+    /// "重新观看开场示范": keep completed sets, show the demo again. The
+    /// re-opened demonstration always plays the full 36-second programme, even
+    /// when the stored strategy is 精简 or 自动跳过 (issue #29 acceptance).
     pub fn review_demonstration(&mut self) {
+        self.demo_review_requested = true;
         self.send(FlowEvent::ReviewDemonstration);
+    }
+
+    /// Consumes the 完整重看 request for this visit to the demonstration page.
+    pub fn take_demo_review(&mut self) -> bool {
+        std::mem::take(&mut self.demo_review_requested)
     }
 
     /// The station check unlocked and the user started the current set.
@@ -753,6 +767,12 @@ fn prepare_demonstration(session: Res<AppSession>, mut state: ResMut<WorkoutStat
     if state.flow.is_none() {
         state.begin_quick_start(session.quick_start());
         state.mark_session_started(now_unix_seconds());
+        // 自动跳过策略: the freshly opened practice leaves the demonstration
+        // stage immediately, so `drive_flow_screen` routes to the station
+        // check even if the demonstration page was entered directly.
+        if session.demo_mode() == raiden_exercise::DemoMode::Skip {
+            state.skip_demonstration();
+        }
     }
 }
 
@@ -1184,6 +1204,37 @@ mod tests {
         state.start_set();
         assert_eq!(state.stage(), Some(Stage::Training));
         assert_eq!(state.exercise_id, ExerciseId::GobletSquat);
+    }
+
+    #[test]
+    fn the_skip_strategy_leaves_the_demonstration_for_the_station_check() {
+        // `prepare_demonstration` there calls `begin_quick_start` followed by
+        // `skip_demonstration`; the result must be the station check, and
+        // nothing about the stored strategy changes here.
+        let mut state = WorkoutState::default();
+        state.begin_quick_start(QuickStart::new(ExerciseId::GobletSquat, 3, 10, 60));
+        assert_eq!(state.stage(), Some(Stage::Demonstration));
+        state.skip_demonstration();
+        assert_eq!(state.stage(), Some(Stage::StationCheck));
+        assert_eq!(state.completed_sets(), 0);
+    }
+
+    #[test]
+    fn reopening_the_demonstration_requests_one_full_review() {
+        let mut state = WorkoutState::default();
+        state.begin_quick_start(QuickStart::new(ExerciseId::GobletSquat, 3, 10, 60));
+        state.finish_demonstration();
+        assert_eq!(state.stage(), Some(Stage::StationCheck));
+        state.review_demonstration();
+        assert_eq!(state.stage(), Some(Stage::Demonstration));
+        assert!(
+            state.take_demo_review(),
+            "the re-opened demonstration must play the full programme"
+        );
+        assert!(
+            !state.take_demo_review(),
+            "the request is consumed by exactly one demonstration visit"
+        );
     }
 
     #[test]

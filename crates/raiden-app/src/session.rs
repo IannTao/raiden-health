@@ -1,6 +1,8 @@
+use std::path::PathBuf;
+
 use bevy::prelude::*;
 use raiden_domain::{GateError, SafetyGate};
-use raiden_exercise::ExerciseId;
+use raiden_exercise::{DemoMode, ExerciseId};
 use raiden_store::{SAFETY_POLICY_VERSION, SessionSnapshot, SessionStore};
 
 use crate::quick_start::QuickStart;
@@ -54,6 +56,42 @@ impl AppSession {
 
     pub fn quick_start(&self) -> QuickStart {
         self.quick_start
+    }
+
+    /// Opening-demonstration strategy restored from `session.json`
+    /// (`training.demo_mode`). This build only reads it; the settings centre
+    /// (#34) is where the user changes it.
+    pub fn demo_mode(&self) -> DemoMode {
+        self.partitions.training.demo_mode
+    }
+
+    /// Where a workout starts: the demonstration screen, or straight to the
+    /// station check when the stored strategy is 自动跳过.
+    pub fn workout_entry_screen(&self) -> Screen {
+        match self.demo_mode() {
+            DemoMode::Full | DemoMode::Brief => Screen::Demonstration,
+            DemoMode::Skip => Screen::StationCheck,
+        }
+    }
+
+    /// The persisted 「当前角色」: the user's own `.glb`, or `None` for the
+    /// built-in character. Shared with the settings-page character library
+    /// (#35); the per-run cache is rebuilt from this path.
+    pub fn selected_avatar(&self) -> Option<PathBuf> {
+        self.partitions
+            .avatar
+            .selected_path
+            .as_ref()
+            .map(PathBuf::from)
+    }
+
+    /// Remembers the current character for the next launch.
+    ///
+    /// The cache file name is per run, so it is cleared here; the character
+    /// library (#35) owns cache management.
+    pub fn remember_avatar(&mut self, selected: Option<PathBuf>) {
+        self.partitions.avatar.selected_path = selected.map(|path| path.display().to_string());
+        self.partitions.avatar.cached_file = None;
     }
 
     /// The most recently practiced exercise becomes the quick-start default.
@@ -280,5 +318,76 @@ mod tests {
         assert_eq!(reloaded.voice.volume, 0.25);
         assert!(reloaded.ui.large_text);
         assert_eq!(reloaded.training.target_reps, 11);
+    }
+
+    fn snapshot_with_demo_mode(mode: DemoMode) -> SessionSnapshot {
+        let mut snapshot = SessionSnapshot::new(true, WorkoutPreferences::default());
+        snapshot.training.demo_mode = mode;
+        snapshot
+    }
+
+    #[test]
+    fn the_stored_demo_strategy_drives_the_workout_entry_screen() {
+        // 自动跳过 goes straight to the station check; full and brief both
+        // open the demonstration page.
+        let skip = AppSession::from_snapshot(snapshot_with_demo_mode(DemoMode::Skip));
+        assert_eq!(skip.demo_mode(), DemoMode::Skip);
+        assert_eq!(skip.workout_entry_screen(), Screen::StationCheck);
+
+        for (mode, expected) in [
+            (DemoMode::Full, Screen::Demonstration),
+            (DemoMode::Brief, Screen::Demonstration),
+        ] {
+            let session = AppSession::from_snapshot(snapshot_with_demo_mode(mode));
+            assert_eq!(session.demo_mode(), mode);
+            assert_eq!(session.workout_entry_screen(), expected);
+        }
+    }
+
+    #[test]
+    fn the_selected_avatar_survives_a_restart() {
+        let directory = tempdir().unwrap();
+        let path = directory.path().join("session.json");
+        let coach = directory.path().join("coach.glb");
+        std::fs::write(&coach, b"user model placeholder").unwrap();
+
+        {
+            let store = SessionStore::new(&path);
+            let mut session = AppSession::from_snapshot(SessionSnapshot::new(
+                true,
+                WorkoutPreferences::default(),
+            ));
+            assert_eq!(session.selected_avatar(), None);
+            session.remember_avatar(Some(coach.clone()));
+            store.save(&session.snapshot()).unwrap();
+        }
+
+        let restarted = AppSession::from_snapshot(SessionStore::new(&path).load().session);
+        assert_eq!(restarted.selected_avatar(), Some(coach));
+    }
+
+    #[test]
+    fn restoring_the_builtin_character_clears_the_stored_path() {
+        let directory = tempdir().unwrap();
+        let store = SessionStore::new(directory.path().join("session.json"));
+        let mut snapshot = SessionSnapshot::new(true, WorkoutPreferences::default());
+        snapshot.avatar.selected_path = Some("C:\\models\\coach.glb".to_string());
+        snapshot.avatar.cached_file = Some("avatar-1-1.glb".to_string());
+        store.save(&snapshot).unwrap();
+
+        let mut session = AppSession::from_snapshot(store.load().session);
+        assert_eq!(
+            session.selected_avatar(),
+            Some(std::path::PathBuf::from("C:\\models\\coach.glb"))
+        );
+        session.remember_avatar(None);
+        store.save(&session.snapshot()).unwrap();
+
+        let reloaded = store.load().session;
+        assert_eq!(reloaded.avatar.selected_path, None);
+        assert_eq!(
+            reloaded.avatar.cached_file, None,
+            "per-run cache names are not persisted"
+        );
     }
 }

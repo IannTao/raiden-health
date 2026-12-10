@@ -21,6 +21,9 @@ const MIN_DISTANCE: f32 = 1.8;
 const MAX_DISTANCE: f32 = 6.5;
 const MIN_PITCH: f32 = -0.18;
 const MAX_PITCH: f32 = 1.15;
+/// Preset pitch and distance shared by 正面 / 侧面 / 前斜 45°.
+const PRESET_PITCH: f32 = 0.12;
+const DEFAULT_DISTANCE: f32 = 3.55;
 
 /// One-click camera presets.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -30,6 +33,8 @@ pub enum CameraPreset {
     Front,
     /// Looking at the character's side profile.
     Side,
+    /// Front-oblique 45°, the angle the station check recommends.
+    FrontOblique,
     /// The user has orbited away from a preset.
     Free,
 }
@@ -47,8 +52,8 @@ impl Default for OrbitCamera {
     fn default() -> Self {
         Self {
             yaw: 0.0,
-            pitch: 0.12,
-            distance: 3.55,
+            pitch: PRESET_PITCH,
+            distance: DEFAULT_DISTANCE,
             preset: CameraPreset::Front,
         }
     }
@@ -65,17 +70,26 @@ impl OrbitCamera {
         match preset {
             CameraPreset::Front => {
                 self.yaw = 0.0;
-                self.pitch = 0.12;
+                self.pitch = PRESET_PITCH;
             }
             CameraPreset::Side => {
                 self.yaw = FRAC_PI_2;
-                self.pitch = 0.12;
+                self.pitch = PRESET_PITCH;
+            }
+            CameraPreset::FrontOblique => {
+                self.yaw = FRAC_PI_2 / 2.0;
+                self.pitch = PRESET_PITCH;
             }
             CameraPreset::Free => {}
         }
         if preset != CameraPreset::Free {
             self.preset = preset;
         }
+    }
+
+    /// 视角复位: back to the default front view, pitch and zoom.
+    pub fn reset_view(&mut self) {
+        *self = Self::default();
     }
 
     fn orbit(&mut self, delta: Vec2) {
@@ -225,5 +239,32 @@ mod tests {
         let transform = camera.camera_transform();
         assert!(transform.translation.z > 2.0);
         assert!(transform.forward().z < -0.9);
+    }
+
+    #[test]
+    fn the_front_oblique_preset_sits_at_forty_five_degrees() {
+        let mut camera = OrbitCamera::default();
+        camera.set_preset(CameraPreset::FrontOblique);
+        assert_eq!(camera.preset(), CameraPreset::FrontOblique);
+        assert!((camera.yaw - FRAC_PI_2 / 2.0).abs() < f32::EPSILON);
+        assert!((camera.pitch - PRESET_PITCH).abs() < f32::EPSILON);
+        let transform = camera.camera_transform();
+        // Both the front and the side direction are visible from this angle.
+        assert!(transform.translation.z > 0.5);
+        assert!(transform.translation.x > 0.5);
+    }
+
+    #[test]
+    fn resetting_the_view_returns_to_the_front_preset_and_default_zoom() {
+        let mut camera = OrbitCamera::default();
+        camera.set_preset(CameraPreset::Side);
+        camera.orbit(Vec2::new(120.0, 60.0));
+        camera.zoom(12.0);
+        assert_eq!(camera.preset(), CameraPreset::Free);
+        camera.reset_view();
+        assert_eq!(camera.preset(), CameraPreset::Front);
+        assert_eq!(camera.yaw, 0.0);
+        assert!((camera.pitch - PRESET_PITCH).abs() < f32::EPSILON);
+        assert!((camera.distance - DEFAULT_DISTANCE).abs() < f32::EPSILON);
     }
 }

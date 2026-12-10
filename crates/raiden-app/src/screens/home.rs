@@ -328,7 +328,8 @@ fn spawn_quick_start_card(
                         if !session.can_start_workout() {
                             next_screen.set(Screen::SafetyGate);
                         } else if session.quick_start().can_start() {
-                            next_screen.set(Screen::Demonstration);
+                            // 自动跳过策略直接进入站位自检，不再经过示范页。
+                            next_screen.set(session.workout_entry_screen());
                         }
                     },
                 ),

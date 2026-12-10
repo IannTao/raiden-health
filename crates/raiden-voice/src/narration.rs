@@ -1,10 +1,23 @@
-//! Opening-demonstration narration script.
+//! Opening-demonstration narration scripts and playback state.
 //!
 //! Keep every spoken line in this module so timing and wording can be changed
-//! without touching the audio engine or the Bevy screen. Lines are short,
-//! spoken-Chinese tips rather than a text-book description, and are spaced
-//! roughly five seconds apart so they follow the four-second squat loop
-//! without overlapping.
+//! without touching the audio engine or the Bevy screen. Two scripts exist:
+//!
+//! - [`FULL_NARRATION`] — seven lines over the 36-second opening demonstration
+//!   (the first-practice default);
+//! - [`BRIEF_NARRATION`] — the two core lines of a 12-second rerun for repeat
+//!   users who chose 精简示范.
+//!
+//! The brief script reuses the exact text constants of the full script, so a
+//! sentence can never exist in two wordings. [`DemoNarration`] pairs the script
+//! cursor with the subtitle currently shown at the bottom of the screen: the
+//! spoken line and the caption always come from the same [`NarrationLine`].
+
+/// Length of the full opening demonstration in seconds.
+pub const DEMO_DURATION_SECONDS: f32 = 36.0;
+
+/// Length of the brief (精简) opening demonstration in seconds.
+pub const BRIEF_DEMO_DURATION_SECONDS: f32 = 12.0;
 
 /// One line of the opening demonstration.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -14,48 +27,111 @@ pub struct NarrationLine {
     pub text: &'static str,
 }
 
+/// Stance before the first repetition.
+const SETUP_LINE: &str = "双脚略宽于肩，哑铃竖抱在胸前。";
+/// Starting the descent.
+const DESCEND_LINE: &str = "吸气，臀部向后，慢慢下蹲。";
+/// Knee tracking.
+const KNEES_LINE: &str = "膝盖对准脚尖，不要向内扣。";
+/// Bottom position.
+const DEPTH_LINE: &str = "蹲到大腿接近平行，背部保持挺直。";
+/// Standing back up.
+const STAND_LINE: &str = "呼气，脚掌发力，站回直立。";
+/// Tempo reminder.
+const CORE_LINE: &str = "全程收紧核心，动作放慢。";
+/// Hand-off to the first set.
+const READY_LINE: &str = "准备开始训练，保持均匀呼吸。";
+
 /// Narration for the 36-second opening demonstration.
 ///
-/// The line at 30.8 s finishes before the demo advances at 36 s; if synthesis
-/// is unusually slow, the arbiter drops a late tip instead of stacking it.
-pub const DEMO_NARRATION: &[NarrationLine] = &[
+/// The last line at 30.8 s finishes before the demo advances at 36 s; if
+/// synthesis is unusually slow, the arbiter drops a late tip instead of
+/// stacking it.
+pub const FULL_NARRATION: &[NarrationLine] = &[
     NarrationLine {
         at_seconds: 0.8,
-        text: "双脚略宽于肩，哑铃竖抱在胸前。",
+        text: SETUP_LINE,
     },
     NarrationLine {
         at_seconds: 5.8,
-        text: "吸气，臀部向后，慢慢下蹲。",
+        text: DESCEND_LINE,
     },
     NarrationLine {
         at_seconds: 10.8,
-        text: "膝盖对准脚尖，不要向内扣。",
+        text: KNEES_LINE,
     },
     NarrationLine {
         at_seconds: 15.8,
-        text: "蹲到大腿接近平行，背部保持挺直。",
+        text: DEPTH_LINE,
     },
     NarrationLine {
         at_seconds: 20.8,
-        text: "呼气，脚掌发力，站回直立。",
+        text: STAND_LINE,
     },
     NarrationLine {
         at_seconds: 25.8,
-        text: "全程收紧核心，动作放慢。",
+        text: CORE_LINE,
     },
     NarrationLine {
         at_seconds: 30.8,
-        text: "准备开始训练，保持均匀呼吸。",
+        text: READY_LINE,
     },
 ];
 
-/// Cursor over [`DEMO_NARRATION`].
-#[derive(Debug, Clone, Default)]
+/// The two core lines of the 12-second brief demonstration.
+///
+/// Both entries point at the same text constants as [`FULL_NARRATION`], so the
+/// subtitle and the speech always match the full script word for word.
+pub const BRIEF_NARRATION: &[NarrationLine] = &[
+    NarrationLine {
+        at_seconds: 0.8,
+        text: SETUP_LINE,
+    },
+    NarrationLine {
+        at_seconds: 5.8,
+        text: KNEES_LINE,
+    },
+];
+
+/// Historical name of the full script, kept so existing callers and tests keep
+/// compiling. New code should pick [`FULL_NARRATION`] or [`BRIEF_NARRATION`]
+/// explicitly.
+pub const DEMO_NARRATION: &[NarrationLine] = FULL_NARRATION;
+
+/// No narration at all (the 自动跳过 strategy never enters the demo screen).
+pub const EMPTY_NARRATION: &[NarrationLine] = &[];
+
+/// Cursor over one narration script.
+#[derive(Debug, Clone)]
 pub struct NarrationCursor {
+    script: &'static [NarrationLine],
     next: usize,
 }
 
+impl Default for NarrationCursor {
+    fn default() -> Self {
+        Self::new(FULL_NARRATION)
+    }
+}
+
 impl NarrationCursor {
+    /// Starts a cursor at the beginning of `script`.
+    pub fn new(script: &'static [NarrationLine]) -> Self {
+        Self { script, next: 0 }
+    }
+
+    /// The script this cursor walks.
+    pub fn script(&self) -> &'static [NarrationLine] {
+        self.script
+    }
+
+    /// Swaps the script and starts over from its first line.
+    pub fn set_script(&mut self, script: &'static [NarrationLine]) {
+        self.script = script;
+        self.next = 0;
+    }
+
+    /// Restarts the current script from its first line.
     pub fn reset(&mut self) {
         self.next = 0;
     }
@@ -67,8 +143,8 @@ impl NarrationCursor {
     /// coaching tips on top of each other.
     pub fn take_due(&mut self, elapsed_seconds: f32) -> Option<&'static NarrationLine> {
         let mut latest = None;
-        while self.next < DEMO_NARRATION.len() {
-            let line = &DEMO_NARRATION[self.next];
+        while self.next < self.script.len() {
+            let line = &self.script[self.next];
             if line.at_seconds > elapsed_seconds {
                 break;
             }
@@ -78,8 +154,107 @@ impl NarrationCursor {
         latest
     }
 
+    /// Whether every line of the script already played.
     pub fn is_finished(&self) -> bool {
-        self.next >= DEMO_NARRATION.len()
+        self.next >= self.script.len()
+    }
+}
+
+/// What one advance step produced: the caption to show and, separately, the
+/// sentence the voice may speak.
+///
+/// `subtitle` is independent of mute state, a missing voice backend or a stale
+/// line, which is what keeps the demonstration readable in silence. `speech`
+/// is `None` when the line is already older than the permitted lateness.
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
+pub struct NarrationStep {
+    /// Current caption for the bottom of the screen.
+    pub subtitle: Option<&'static str>,
+    /// Line the voice may speak now, if any.
+    pub speech: Option<&'static NarrationLine>,
+}
+
+/// Playback state of one demonstration narration: script cursor plus the
+/// caption currently on screen.
+///
+/// Speech and subtitle both read from [`Self::current_line`], so a screen can
+/// never show a sentence the voice is not about to speak (or vice versa).
+#[derive(Debug, Clone)]
+pub struct DemoNarration {
+    cursor: NarrationCursor,
+    current: Option<&'static NarrationLine>,
+}
+
+impl Default for DemoNarration {
+    fn default() -> Self {
+        Self::new(FULL_NARRATION)
+    }
+}
+
+impl DemoNarration {
+    /// Starts `script` from its first line with no caption yet.
+    pub fn new(script: &'static [NarrationLine]) -> Self {
+        Self {
+            cursor: NarrationCursor::new(script),
+            current: None,
+        }
+    }
+
+    /// The script being played.
+    pub fn script(&self) -> &'static [NarrationLine] {
+        self.cursor.script()
+    }
+
+    /// Whether this playback already runs `script` (same slice).
+    pub fn is_playing_script(&self, script: &'static [NarrationLine]) -> bool {
+        std::ptr::eq(self.cursor.script().as_ptr(), script.as_ptr())
+            && self.cursor.script().len() == script.len()
+    }
+
+    /// Swaps to another script and clears the caption.
+    pub fn set_script(&mut self, script: &'static [NarrationLine]) {
+        self.cursor.set_script(script);
+        self.current = None;
+    }
+
+    /// Restarts the current script (the 完整重看 button).
+    pub fn restart(&mut self) {
+        self.cursor.reset();
+        self.current = None;
+    }
+
+    /// Advances to the newest due line and reports caption plus speech.
+    pub fn advance(&mut self, elapsed_seconds: f32, max_lateness_seconds: f32) -> NarrationStep {
+        if let Some(line) = self.cursor.take_due(elapsed_seconds) {
+            self.current = Some(line);
+            let late = elapsed_seconds - line.at_seconds > max_lateness_seconds;
+            return NarrationStep {
+                subtitle: self.subtitle(),
+                speech: if late { None } else { Some(line) },
+            };
+        }
+        NarrationStep {
+            subtitle: self.subtitle(),
+            speech: None,
+        }
+    }
+
+    /// The line currently shown as the subtitle, if any.
+    pub fn current_line(&self) -> Option<&'static NarrationLine> {
+        self.current
+    }
+
+    /// Caption text for the bottom of the screen.
+    pub fn subtitle(&self) -> Option<&'static str> {
+        self.current.map(|line| line.text)
+    }
+
+    /// Clears the caption (skip, Esc or leaving the demonstration).
+    ///
+    /// The cursor keeps its position so pausing keeps the current line on
+    /// screen; a skip leaves the screen in the same frame.
+    pub fn clear(&mut self) {
+        self.current = None;
     }
 }
 
@@ -135,7 +310,7 @@ mod tests {
     #[test]
     fn script_is_short_and_stays_inside_the_demo() {
         let mut previous = -1.0;
-        for line in DEMO_NARRATION {
+        for line in FULL_NARRATION {
             assert!(line.at_seconds > previous, "timestamps must increase");
             previous = line.at_seconds;
             assert!(!line.text.trim().is_empty());
@@ -145,6 +320,101 @@ mod tests {
                 line.text
             );
         }
-        assert!(previous < 36.0);
+        assert!(previous < DEMO_DURATION_SECONDS);
+    }
+
+    #[test]
+    fn the_full_script_has_seven_lines_over_thirty_six_seconds() {
+        assert_eq!(FULL_NARRATION.len(), 7);
+        assert_eq!(DEMO_DURATION_SECONDS, 36.0);
+        assert_eq!(DEMO_NARRATION.len(), FULL_NARRATION.len());
+    }
+
+    #[test]
+    fn the_brief_script_has_two_core_lines_over_twelve_seconds() {
+        assert_eq!(BRIEF_NARRATION.len(), 2);
+        assert_eq!(BRIEF_DEMO_DURATION_SECONDS, 12.0);
+        let mut previous = -1.0;
+        for line in BRIEF_NARRATION {
+            assert!(line.at_seconds > previous);
+            assert!(line.at_seconds < BRIEF_DEMO_DURATION_SECONDS);
+            previous = line.at_seconds;
+            assert!(!line.text.trim().is_empty());
+            assert!(line.text.chars().count() <= 24);
+        }
+    }
+
+    #[test]
+    fn brief_lines_reuse_the_full_script_text_verbatim() {
+        // The same sentence must never be written twice: every brief line
+        // appears word for word in the full script.
+        for brief in BRIEF_NARRATION {
+            assert!(
+                FULL_NARRATION.iter().any(|full| full.text == brief.text),
+                "brief line not present in the full script: {}",
+                brief.text
+            );
+        }
+    }
+
+    #[test]
+    fn the_subtitle_is_always_the_sentence_that_was_just_spoken() {
+        let mut narration = DemoNarration::new(BRIEF_NARRATION);
+        for line in BRIEF_NARRATION {
+            let step = narration.advance(line.at_seconds, 2.0);
+            assert_eq!(step.speech.map(|spoken| spoken.text), Some(line.text));
+            assert_eq!(step.subtitle, Some(line.text));
+            assert_eq!(narration.subtitle(), Some(line.text));
+            assert_eq!(narration.current_line(), Some(line));
+        }
+    }
+
+    #[test]
+    fn a_stale_line_is_still_shown_as_a_subtitle_but_not_spoken() {
+        // A slow voice cold start must never hide the caption: the user can
+        // still read along in silence. The newest due line (0.8 s here, with
+        // 9 s already elapsed) is older than the lateness budget, so it is
+        // dropped from speech but kept as the caption.
+        let mut narration = DemoNarration::new(FULL_NARRATION);
+        let step = narration.advance(9.0, 0.5);
+        assert_eq!(
+            step.speech, None,
+            "a line older than the lateness budget is dropped from speech"
+        );
+        assert_eq!(step.subtitle, Some(FULL_NARRATION[1].text));
+        assert_eq!(narration.subtitle(), Some(FULL_NARRATION[1].text));
+    }
+
+    #[test]
+    fn clear_removes_the_caption_for_skip_and_escape() {
+        let mut narration = DemoNarration::new(FULL_NARRATION);
+        narration.advance(5.8, 2.0);
+        assert!(narration.subtitle().is_some());
+        narration.clear();
+        assert_eq!(narration.subtitle(), None);
+        // No new line is announced without the timeline advancing.
+        let step = narration.advance(5.8, 2.0);
+        assert_eq!(step.subtitle, None);
+        assert_eq!(step.speech, None);
+    }
+
+    #[test]
+    fn restart_clears_the_caption_and_replays_from_the_first_line() {
+        let mut narration = DemoNarration::new(FULL_NARRATION);
+        narration.advance(30.8, 2.0);
+        narration.restart();
+        assert_eq!(narration.subtitle(), None);
+        let step = narration.advance(0.8, 2.0);
+        assert_eq!(step.subtitle, Some(FULL_NARRATION[0].text));
+    }
+
+    #[test]
+    fn switching_script_starts_the_new_one_and_clears_the_caption() {
+        let mut narration = DemoNarration::new(BRIEF_NARRATION);
+        narration.advance(5.8, 2.0);
+        assert!(!narration.is_playing_script(FULL_NARRATION));
+        narration.set_script(FULL_NARRATION);
+        assert!(narration.is_playing_script(FULL_NARRATION));
+        assert_eq!(narration.subtitle(), None);
     }
 }

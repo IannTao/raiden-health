@@ -1,12 +1,19 @@
-//! Opening demonstration screen: 3D viewport plus minimal overlay controls.
+//! Opening demonstration screen: 3D viewport, subtitle strip, playback and
+//! camera controls, and the quick avatar swap.
+//!
+//! The screen only renders. Which programme plays (full / brief / skipped),
+//! how long it runs and which narration script drives both the voice and the
+//! subtitles are decided by `avatar::demo` and `raiden-voice`; the strategy is
+//! read from `session.json` and never written here.
 
 use bevy::picking::events::PointerClick;
 use bevy::prelude::*;
 use bevy::ui_widgets::observe;
 
 use crate::avatar::{
-    self, AvatarPicker, AvatarRequests, AvatarState, CameraPreset, DemoClock, DemoStatus, FpsMeter,
-    OrbitCamera, demo::DemoOutcome,
+    self, AvatarPicker, AvatarRequests, AvatarState, CameraPreset, DemoClock, DemoEntrySet,
+    DemoProgramState, DemoStatus, FpsMeter, OrbitCamera,
+    demo::{DemoOutcome, DemoProgram, SLOW_MOTION_RATE},
 };
 use crate::screens::Screen;
 use crate::session::AppSession;
@@ -17,6 +24,19 @@ use raiden_voice::StopReason;
 
 const PANEL: Color = Color::srgba(0.043, 0.055, 0.071, 0.86);
 const PANEL_BORDER: Color = Color::srgba(0.29, 0.34, 0.40, 0.7);
+
+/// Hint shown while nothing else needs to be said.
+const HINT_VIEW_CONTROLS: &str = "鼠标左键拖动旋转视角 · 滚轮缩放 · 「视角复位」回到默认正面。";
+const LABEL_PLAY: &str = "播放";
+const LABEL_PAUSE: &str = "暂停";
+const LABEL_SLOW: &str = "0.75x 慢放";
+const LABEL_NORMAL_RATE: &str = "回到 1x";
+const LABEL_RESET_VIEW: &str = "视角复位";
+const LABEL_REPLAY_FULL: &str = "完整重看";
+const LABEL_SKIP: &str = "跳过示范";
+const LABEL_PICK_LOCAL: &str = "选择本地 .glb";
+const LABEL_BUILTIN: &str = "恢复默认角色";
+const SUBTITLE_EMPTY: &str = "字幕会在这里同步显示正在播报的讲解。";
 
 #[derive(Component)]
 struct DemoTimeText;
@@ -37,10 +57,22 @@ struct DemoStatusText;
 struct DemoFpsText;
 
 #[derive(Component)]
+struct DemoSubtitleText;
+
+#[derive(Component)]
+struct DemoStrategyText;
+
+#[derive(Component)]
+struct DemoPlayLabel;
+
+#[derive(Component)]
+struct DemoRateLabel;
+
+#[derive(Component)]
 struct PresetButton(CameraPreset);
 
 pub fn plugin(app: &mut App) {
-    app.add_systems(OnEnter(Screen::Demonstration), setup)
+    app.add_systems(OnEnter(Screen::Demonstration), setup.after(DemoEntrySet))
         .add_systems(
             Update,
             (
@@ -49,6 +81,10 @@ pub fn plugin(app: &mut App) {
                 sync_status_text,
                 sync_fps_text,
                 sync_progress,
+                sync_subtitle,
+                sync_play_label,
+                sync_rate_label,
+                sync_strategy_text,
                 sync_preset_borders,
                 skip_with_keyboard,
             )
@@ -60,12 +96,24 @@ fn setup(
     mut commands: Commands,
     session: Res<AppSession>,
     state: Res<AvatarState>,
+    program: Res<DemoProgramState>,
+    mut workout: ResMut<WorkoutState>,
+    mut voice: ResMut<VoiceRuntime>,
     mut next_screen: ResMut<NextState<Screen>>,
 ) {
     if !session.can_start_workout() {
         next_screen.set(Screen::SafetyGate);
         return;
     }
+
+    let Some(active) = program.0 else {
+        // 自动跳过策略: no demonstration at all.
+        info!("开场示范策略为自动跳过：直接进入站位自检");
+        voice.stop(StopReason::Skipped);
+        workout.skip_demonstration();
+        next_screen.set(Screen::StationCheck);
+        return;
+    };
 
     commands
         .spawn((
@@ -75,24 +123,41 @@ fn setup(
                 flex_direction: FlexDirection::Column,
                 justify_content: JustifyContent::SpaceBetween,
                 padding: UiRect::all(px(20)),
-                row_gap: px(16),
+                row_gap: px(14),
                 ..default()
             },
             DespawnOnExit(Screen::Demonstration),
         ))
         .with_children(|root| {
-            root.spawn(top_bar(&state));
+            root.spawn(top_bar(&state, active));
             root.spawn(bottom_bar());
         });
 }
 
-fn top_bar(state: &AvatarState) -> impl Bundle {
+fn strategy_label(program: DemoProgram) -> String {
+    if program.is_review() {
+        format!(
+            "完整重看 · {:.0} 秒 · {} 句讲解",
+            program.duration(),
+            program.line_count()
+        )
+    } else {
+        format!(
+            "{} · {:.0} 秒 · {} 句讲解",
+            program.kind().label_zh(),
+            program.duration(),
+            program.line_count()
+        )
+    }
+}
+
+fn top_bar(state: &AvatarState, program: DemoProgram) -> impl Bundle {
     (
         Node {
             width: percent(100),
             flex_direction: FlexDirection::Column,
-            row_gap: px(12),
-            padding: UiRect::axes(px(20), px(14)),
+            row_gap: px(10),
+            padding: UiRect::axes(px(20), px(12)),
             border: UiRect::all(px(1)),
             border_radius: BorderRadius::all(px(16)),
             ..default()
@@ -118,6 +183,10 @@ fn top_bar(state: &AvatarState) -> impl Bundle {
                         children![
                             ui::text("RAIDEN HEALTH · 开场示范", 12.0, theme::ACCENT),
                             ui::text("哑铃高脚杯深蹲", 26.0, theme::TEXT_PRIMARY),
+                            (
+                                ui::text(strategy_label(program), 13.0, theme::TEXT_MUTED),
+                                DemoStrategyText,
+                            ),
                         ],
                     ),
                     (
@@ -130,9 +199,16 @@ fn top_bar(state: &AvatarState) -> impl Bundle {
                         children![
                             (
                                 ui::text(state.avatar_label(), 13.0, theme::TEXT_MUTED),
-                                DemoTopAvatarText,
+                                DemoTopAvatarText
                             ),
-                            (ui::text("00:00 / 00:36", 17.0, theme::ACCENT), DemoTimeText),
+                            (
+                                ui::text(
+                                    format!("00:00 / {}", clock(program.duration())),
+                                    17.0,
+                                    theme::ACCENT
+                                ),
+                                DemoTimeText
+                            ),
                         ],
                     ),
                 ],
@@ -175,6 +251,23 @@ fn bottom_bar() -> impl Bundle {
         BackgroundColor(PANEL),
         BorderColor::all(PANEL_BORDER),
         children![
+            // Subtitle strip: same source as the spoken line.
+            (
+                Node {
+                    width: percent(100),
+                    min_height: px(52),
+                    justify_content: JustifyContent::Center,
+                    align_items: AlignItems::Center,
+                    padding: UiRect::axes(px(16), px(8)),
+                    border_radius: BorderRadius::all(px(12)),
+                    ..default()
+                },
+                BackgroundColor(theme::SURFACE_ALT),
+                children![(
+                    ui::text(SUBTITLE_EMPTY, 20.0, theme::TEXT_PRIMARY),
+                    DemoSubtitleText,
+                )],
+            ),
             (
                 Node {
                     width: percent(100),
@@ -186,16 +279,28 @@ fn bottom_bar() -> impl Bundle {
                     row_gap: px(8),
                     ..default()
                 },
+                children![(
+                    ui::text(HINT_VIEW_CONTROLS, 13.0, theme::TEXT_FAINT),
+                    DemoStatusText,
+                )],
+            ),
+            (
+                Node {
+                    width: percent(100),
+                    flex_direction: FlexDirection::Row,
+                    align_items: AlignItems::Center,
+                    column_gap: px(8),
+                    flex_wrap: FlexWrap::Wrap,
+                    row_gap: px(8),
+                    ..default()
+                },
                 children![
-                    (
-                        ui::text(
-                            "鼠标左键拖动旋转视角 · 滚轮缩放 · 正面/侧面一键切换",
-                            13.0,
-                            theme::TEXT_FAINT,
-                        ),
-                        DemoStatusText,
-                    ),
-                    ui::text("", 13.0, theme::TEXT_FAINT),
+                    play_button(),
+                    rate_button(),
+                    preset_button("正面视角", CameraPreset::Front),
+                    preset_button("侧面视角", CameraPreset::Side),
+                    preset_button("前斜 45°", CameraPreset::FrontOblique),
+                    reset_view_button(),
                 ],
             ),
             (
@@ -203,14 +308,13 @@ fn bottom_bar() -> impl Bundle {
                     width: percent(100),
                     flex_direction: FlexDirection::Row,
                     align_items: AlignItems::Center,
-                    column_gap: px(10),
+                    column_gap: px(8),
                     flex_wrap: FlexWrap::Wrap,
                     row_gap: px(8),
                     ..default()
                 },
                 children![
-                    preset_button("正面视角", CameraPreset::Front),
-                    preset_button("侧面视角", CameraPreset::Side),
+                    replay_button(),
                     pick_button(),
                     restore_button(),
                     (Node {
@@ -246,7 +350,7 @@ fn bottom_bar() -> impl Bundle {
 
 fn preset_button(label: &'static str, preset: CameraPreset) -> impl Bundle {
     (
-        ui::button(label, 16.0, ui::ButtonPalette::secondary(), px(118)),
+        ui::button(label, 15.0, ui::ButtonPalette::secondary(), px(112)),
         PresetButton(preset),
         observe(move |_: On<PointerClick>, mut orbit: ResMut<OrbitCamera>| {
             orbit.set_preset(preset);
@@ -254,13 +358,102 @@ fn preset_button(label: &'static str, preset: CameraPreset) -> impl Bundle {
     )
 }
 
+fn reset_view_button() -> impl Bundle {
+    (
+        ui::button(
+            LABEL_RESET_VIEW,
+            15.0,
+            ui::ButtonPalette::secondary(),
+            px(112),
+        ),
+        observe(|_: On<PointerClick>, mut orbit: ResMut<OrbitCamera>| {
+            orbit.reset_view();
+        }),
+    )
+}
+
+fn play_button() -> impl Bundle {
+    (
+        ui::button_marked(
+            LABEL_PAUSE,
+            16.0,
+            ui::ButtonPalette::secondary(),
+            px(104),
+            DemoPlayLabel,
+        ),
+        observe(
+            |_: On<PointerClick>,
+             mut timeline: ResMut<DemoClock>,
+             mut voice: ResMut<VoiceRuntime>,
+             mut commands: Commands| {
+                if timeline.0.is_finished() {
+                    return;
+                }
+                let playing = timeline.0.toggle_playing();
+                if !playing {
+                    voice.stop_speech(StopReason::Skipped);
+                    voice.stop_playback(&mut commands);
+                }
+            },
+        ),
+    )
+}
+
+fn rate_button() -> impl Bundle {
+    (
+        ui::button_marked(
+            LABEL_SLOW,
+            16.0,
+            ui::ButtonPalette::secondary(),
+            px(136),
+            DemoRateLabel,
+        ),
+        observe(|_: On<PointerClick>, mut timeline: ResMut<DemoClock>| {
+            let next = if timeline.0.rate() < 0.999 {
+                1.0
+            } else {
+                SLOW_MOTION_RATE
+            };
+            timeline.0.set_rate(next);
+        }),
+    )
+}
+
+fn replay_button() -> impl Bundle {
+    (
+        ui::button(
+            LABEL_REPLAY_FULL,
+            16.0,
+            ui::ButtonPalette::secondary(),
+            px(132),
+        ),
+        observe(
+            |_: On<PointerClick>,
+             mut timeline: ResMut<DemoClock>,
+             mut program: ResMut<DemoProgramState>,
+             mut status: ResMut<DemoStatus>,
+             mut voice: ResMut<VoiceRuntime>,
+             mut commands: Commands| {
+                let review = DemoProgram::full_review();
+                program.0 = Some(review);
+                timeline.0.restart_with(review.duration());
+                status.0 = DemoOutcome::Playing;
+                voice.stop_speech(StopReason::Skipped);
+                voice.stop_playback(&mut commands);
+                voice.restart_narration(review.script());
+                info!("完整重看：重新播放 36 秒完整示范");
+            },
+        ),
+    )
+}
+
 fn pick_button() -> impl Bundle {
     (
         ui::button(
-            "选择本地 .glb",
-            16.0,
+            LABEL_PICK_LOCAL,
+            15.0,
             ui::ButtonPalette::secondary(),
-            px(168),
+            px(156),
         ),
         observe(|_: On<PointerClick>, mut picker: ResMut<AvatarPicker>| {
             avatar::request_local_avatar(&mut picker);
@@ -270,12 +463,7 @@ fn pick_button() -> impl Bundle {
 
 fn restore_button() -> impl Bundle {
     (
-        ui::button(
-            "恢复默认角色",
-            16.0,
-            ui::ButtonPalette::secondary(),
-            px(158),
-        ),
+        ui::button(LABEL_BUILTIN, 15.0, ui::ButtonPalette::secondary(), px(148)),
         observe(
             |_: On<PointerClick>, mut requests: ResMut<AvatarRequests>| {
                 avatar::request_builtin_avatar(&mut requests);
@@ -286,7 +474,7 @@ fn restore_button() -> impl Bundle {
 
 fn skip_button() -> impl Bundle {
     (
-        ui::button("跳过示范", 17.0, ui::ButtonPalette::primary(), px(148)),
+        ui::button(LABEL_SKIP, 17.0, ui::ButtonPalette::primary(), px(148)),
         observe(
             |_: On<PointerClick>,
              mut status: ResMut<DemoStatus>,
@@ -294,14 +482,32 @@ fn skip_button() -> impl Bundle {
              mut commands: Commands,
              mut workout: ResMut<WorkoutState>,
              mut next_screen: ResMut<NextState<Screen>>| {
-                voice.stop(StopReason::Skipped);
-                voice.stop_playback(&mut commands);
-                status.0 = DemoOutcome::Skipped;
-                workout.skip_demonstration();
-                next_screen.set(Screen::StationCheck);
+                skip_demonstration(
+                    &mut status,
+                    &mut voice,
+                    &mut commands,
+                    &mut workout,
+                    &mut next_screen,
+                );
             },
         ),
     )
+}
+
+/// Esc / 跳过示范: stop the voice immediately, clear the subtitle and move on
+/// to the next stage.
+fn skip_demonstration(
+    status: &mut DemoStatus,
+    voice: &mut VoiceRuntime,
+    commands: &mut Commands,
+    workout: &mut WorkoutState,
+    next_screen: &mut NextState<Screen>,
+) {
+    voice.stop(StopReason::Skipped);
+    voice.stop_playback(commands);
+    status.0 = DemoOutcome::Skipped;
+    workout.skip_demonstration();
+    next_screen.set(Screen::StationCheck);
 }
 
 fn sync_progress(timeline: Res<DemoClock>, mut fills: Query<&mut Node, With<DemoProgressFill>>) {
@@ -325,8 +531,13 @@ fn sync_clock_text(
 
     let elapsed = timeline.0.elapsed();
     let duration = timeline.0.duration();
+    let suffix = match (timeline.0.is_playing(), timeline.0.rate() < 0.999) {
+        (false, _) => " · 已暂停",
+        (true, true) => " · 0.75x",
+        (true, false) => "",
+    };
     for mut text in &mut times {
-        **text = format!("{} / {}", clock(elapsed), clock(duration));
+        **text = format!("{} / {}{suffix}", clock(elapsed), clock(duration));
     }
 }
 
@@ -385,10 +596,7 @@ fn sync_status_text(
         };
         (notice.message.clone(), color)
     } else {
-        (
-            "鼠标左键拖动旋转视角 · 滚轮缩放 · 正面/侧面一键切换".to_string(),
-            theme::TEXT_FAINT,
-        )
+        (HINT_VIEW_CONTROLS.to_string(), theme::TEXT_FAINT)
     };
     for (mut text, mut text_color) in &mut statuses {
         **text = message.clone();
@@ -409,6 +617,64 @@ fn sync_fps_text(
     *accumulator = 0.0;
     for mut text in &mut texts {
         **text = format!("FPS {}", fps.frames_per_second());
+    }
+}
+
+/// Subtitle: exactly the line the voice is speaking, projected from the same
+/// narration state. Muted / unavailable voice still shows it.
+fn sync_subtitle(
+    voice: Res<VoiceRuntime>,
+    mut last: Local<Option<&'static str>>,
+    mut texts: Query<&mut Text, With<DemoSubtitleText>>,
+) {
+    if *last == voice.subtitle() {
+        return;
+    }
+    *last = voice.subtitle();
+    let line = voice.subtitle().unwrap_or(SUBTITLE_EMPTY);
+    for mut text in &mut texts {
+        **text = line.to_string();
+    }
+}
+
+fn sync_play_label(timeline: Res<DemoClock>, mut labels: Query<&mut Text, With<DemoPlayLabel>>) {
+    let label = if timeline.0.is_playing() {
+        LABEL_PAUSE
+    } else {
+        LABEL_PLAY
+    };
+    for mut text in &mut labels {
+        if text.as_str() != label {
+            **text = label.to_string();
+        }
+    }
+}
+
+fn sync_rate_label(timeline: Res<DemoClock>, mut labels: Query<&mut Text, With<DemoRateLabel>>) {
+    let label = if timeline.0.rate() < 0.999 {
+        LABEL_NORMAL_RATE
+    } else {
+        LABEL_SLOW
+    };
+    for mut text in &mut labels {
+        if text.as_str() != label {
+            **text = label.to_string();
+        }
+    }
+}
+
+fn sync_strategy_text(
+    program: Res<DemoProgramState>,
+    mut last: Local<Option<String>>,
+    mut texts: Query<&mut Text, With<DemoStrategyText>>,
+) {
+    let label = program.0.map(strategy_label).unwrap_or_default();
+    if last.as_deref() == Some(label.as_str()) {
+        return;
+    }
+    *last = Some(label.clone());
+    for mut text in &mut texts {
+        **text = label.clone();
     }
 }
 
@@ -435,19 +701,73 @@ fn skip_with_keyboard(
     mut next_screen: ResMut<NextState<Screen>>,
 ) {
     if keys.just_pressed(KeyCode::Escape) {
-        voice.stop(StopReason::Skipped);
-        voice.stop_playback(&mut commands);
-        status.0 = DemoOutcome::Skipped;
-        workout.skip_demonstration();
-        next_screen.set(Screen::StationCheck);
+        skip_demonstration(
+            &mut status,
+            &mut voice,
+            &mut commands,
+            &mut workout,
+            &mut next_screen,
+        );
     }
 }
 
-#[allow(
-    dead_code,
-    reason = "跟练 HUD 的时间轴格式化函数，当前屏幕尚未接入，下一次改版会用上"
-)]
 fn clock(seconds: f32) -> String {
     let total = seconds.max(0.0).floor() as u32;
     format!("{:02}:{:02}", total / 60, total % 60)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn visible_copy_avoids_absolute_and_medical_wording() {
+        let copy = [
+            HINT_VIEW_CONTROLS,
+            LABEL_PLAY,
+            LABEL_PAUSE,
+            LABEL_SLOW,
+            LABEL_NORMAL_RATE,
+            LABEL_RESET_VIEW,
+            LABEL_REPLAY_FULL,
+            LABEL_SKIP,
+            LABEL_PICK_LOCAL,
+            LABEL_BUILTIN,
+            SUBTITLE_EMPTY,
+            "正面视角",
+            "侧面视角",
+            "前斜 45°",
+        ];
+        for line in copy {
+            for banned in ["标准", "错误", "不达标", "医疗", "诊断", "治疗"] {
+                assert!(
+                    !line.contains(banned),
+                    "visible copy contains absolute/medical wording {banned}: {line}"
+                );
+            }
+            assert!(!line.trim().is_empty());
+        }
+    }
+
+    #[test]
+    fn the_strategy_header_states_the_seconds_and_line_count() {
+        let full = strategy_label(DemoProgram::full_review());
+        assert!(full.contains("完整重看"));
+        assert!(full.contains("36 秒"));
+        assert!(full.contains("7 句"));
+
+        let brief = DemoProgram::resolve(raiden_exercise::DemoMode::Brief).expect("brief");
+        let label = strategy_label(brief);
+        assert!(label.contains("精简示范"));
+        assert!(label.contains("12 秒"));
+        assert!(label.contains("2 句"));
+    }
+
+    #[test]
+    fn the_clock_formats_seconds_as_minutes() {
+        assert_eq!(clock(0.0), "00:00");
+        assert_eq!(clock(36.0), "00:36");
+        assert_eq!(clock(-5.0), "00:00");
+        assert_eq!(clock(75.4), "01:15");
+    }
 }
