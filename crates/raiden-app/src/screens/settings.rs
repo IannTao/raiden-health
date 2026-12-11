@@ -21,7 +21,7 @@ use raiden_domain::REST_SECONDS_STEP;
 use raiden_exercise::DemoMode;
 
 use crate::safety_copy::SAFETY_CLAUSES;
-use crate::screens::{NavSection, Screen, SettingsSection, shell};
+use crate::screens::{NavSection, Screen, SettingsSection, settings_avatar, shell};
 use crate::session::{
     AppSession, ConfigNotice, INTER_EXERCISE_REST_MAX, INTER_EXERCISE_REST_MIN,
     INTER_EXERCISE_REST_STEP, SaveStatus, SessionStoreResource, persist,
@@ -272,6 +272,7 @@ fn spawn_group(
             panel.spawn(ui::divider());
             match group {
                 SettingsSection::Training => spawn_training(panel, session),
+                SettingsSection::Avatar => settings_avatar::spawn(panel, session),
                 SettingsSection::Interface => spawn_interface(panel, session),
                 SettingsSection::Safety => spawn_safety(panel, session),
                 SettingsSection::Camera | SettingsSection::Voice => {

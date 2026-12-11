@@ -11,7 +11,7 @@ pub mod demo;
 pub mod picker;
 pub mod rig;
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use bevy::asset::LoadState;
 use bevy::gltf::GltfAssetLabel;
@@ -90,6 +90,83 @@ impl AvatarRequests {
     pub fn push(&mut self, request: AvatarRequest) {
         self.0.push(request);
     }
+}
+
+/// What one queued request resolves to, without touching Bevy.
+///
+/// A user picking a file is non-destructive: a rejected file keeps the role
+/// that is already on screen. A persisted role that is missing or broken does
+/// fall back to the built-in character, because continuing to point at it
+/// would fail on every launch (#35).
+#[derive(Debug, Clone)]
+pub enum RequestOutcome {
+    /// Replace the scene with `outcome` and remember `choice`.
+    Activate {
+        choice: AvatarChoice,
+        outcome: AvatarLoadOutcome,
+    },
+    /// Keep the current scene and only report why the file was rejected.
+    Rejected {
+        choice: AvatarChoice,
+        notice: Notice,
+    },
+}
+
+/// Resolves a request against the loader without touching Bevy state.
+pub fn resolve_request(
+    loader: &GlbAvatarLoader,
+    request: AvatarRequest,
+    current: AvatarChoice,
+) -> RequestOutcome {
+    match request {
+        AvatarRequest::Restore(choice) => {
+            let outcome = match &choice {
+                AvatarChoice::Builtin => loader.load_builtin(),
+                AvatarChoice::External(path) => loader.load(path),
+            };
+            let next = if matches!(outcome.status, AvatarLoadStatus::External { .. }) {
+                choice
+            } else {
+                AvatarChoice::Builtin
+            };
+            RequestOutcome::Activate {
+                choice: next,
+                outcome,
+            }
+        }
+        AvatarRequest::Select(path) => {
+            let outcome = loader.load(&path);
+            if matches!(outcome.status, AvatarLoadStatus::External { .. }) {
+                RequestOutcome::Activate {
+                    choice: AvatarChoice::External(path),
+                    outcome,
+                }
+            } else {
+                RequestOutcome::Rejected {
+                    choice: current,
+                    notice: select_failure_notice(&path, &outcome),
+                }
+            }
+        }
+        AvatarRequest::UseBuiltin => RequestOutcome::Activate {
+            choice: AvatarChoice::Builtin,
+            outcome: loader.load_builtin(),
+        },
+    }
+}
+
+/// Gentle message shown when a freshly picked file is rejected.
+pub fn select_failure_notice(path: &Path, outcome: &AvatarLoadOutcome) -> Notice {
+    let name = path
+        .file_name()
+        .map(|name| name.to_string_lossy().into_owned())
+        .unwrap_or_else(|| path.display().to_string());
+    let reason = outcome
+        .status
+        .fallback_reason()
+        .map(|reason| reason.user_message())
+        .unwrap_or_else(|| "文件目前无法用于示范。".to_string());
+    Notice::warning(format!("无法使用「{name}」：{reason} 当前角色保持不变。"))
 }
 
 /// Severity for the status line under the demonstration controls.
@@ -508,44 +585,32 @@ fn handle_avatar_requests(
     let screen = *current.get();
     let pending = std::mem::take(&mut requests.0);
     for request in pending {
-        let (outcome, next_choice) = match request {
-            AvatarRequest::Restore(restore) => {
-                let outcome = match &restore {
-                    AvatarChoice::Builtin => state.loader.load_builtin(),
-                    AvatarChoice::External(path) => state.loader.load(path),
-                };
-                // A persisted file that disappeared or broke is reported in
-                // the notice and the run continues on the built-in character;
-                // the runtime choice follows what is actually active so the
-                // next save stops pointing at the unusable file.
-                let next = if matches!(outcome.status, AvatarLoadStatus::External { .. }) {
-                    restore
-                } else {
-                    AvatarChoice::Builtin
-                };
-                (outcome, next)
+        let resolved = resolve_request(&state.loader, request, choice.clone());
+        match resolved {
+            RequestOutcome::Activate {
+                choice: next_choice,
+                outcome,
+            } => {
+                *choice = next_choice;
+                activate(
+                    &mut commands,
+                    &asset_server,
+                    &mut state,
+                    &mut rig,
+                    outcome,
+                    screen,
+                );
             }
-            AvatarRequest::Select(path) => {
-                let outcome = state.loader.load(&path);
-                let next = if matches!(outcome.status, AvatarLoadStatus::External { .. }) {
-                    AvatarChoice::External(path)
-                } else {
-                    AvatarChoice::Builtin
-                };
-                (outcome, next)
+            RequestOutcome::Rejected {
+                choice: next_choice,
+                notice,
+            } => {
+                // A failed pick never replaces the role that is on screen;
+                // only the reason is shown (#35 acceptance 1).
+                *choice = next_choice;
+                state.notice = Some(notice);
             }
-            AvatarRequest::UseBuiltin => (state.loader.load_builtin(), AvatarChoice::Builtin),
-        };
-
-        *choice = next_choice;
-        activate(
-            &mut commands,
-            &asset_server,
-            &mut state,
-            &mut rig,
-            outcome,
-            screen,
-        );
+        }
     }
 }
 
@@ -848,6 +913,85 @@ mod tests {
                 outcome.avatar.bytes(),
                 loader.builtin().bytes(),
                 "the built-in character is still playable"
+            );
+        }
+    }
+
+    #[test]
+    fn a_failed_pick_keeps_the_role_that_is_already_active() {
+        let directory = tempfile::tempdir().unwrap();
+        let current = directory.path().join("current.glb");
+        let broken = directory.path().join("broken.glb");
+        std::fs::write(&current, raiden_avatar::synthetic::minimal_glb(true)).unwrap();
+        std::fs::write(&broken, b"not a glb").unwrap();
+        let loader = GlbAvatarLoader::new();
+        let active = AvatarChoice::External(current.clone());
+
+        let RequestOutcome::Rejected { choice, notice } = resolve_request(
+            &loader,
+            AvatarRequest::Select(broken.clone()),
+            active.clone(),
+        ) else {
+            panic!("a broken pick must not be activated");
+        };
+
+        assert_eq!(choice, active, "the current role stays selected");
+        assert_eq!(notice.kind, NoticeKind::Warning);
+        assert!(
+            notice.message.contains("当前角色保持不变"),
+            "{}",
+            notice.message
+        );
+        assert!(
+            !notice.message.contains("标准") && !notice.message.contains("错误"),
+            "{}",
+            notice.message
+        );
+    }
+
+    #[test]
+    fn a_missing_persisted_role_falls_back_and_the_workout_stays_usable() {
+        let directory = tempfile::tempdir().unwrap();
+        let missing = directory.path().join("gone.glb");
+        let corrupt = directory.path().join("corrupt.glb");
+        std::fs::write(&corrupt, b"not a glb").unwrap();
+        let loader = GlbAvatarLoader::new();
+
+        for path in [&missing, &corrupt] {
+            let RequestOutcome::Activate { choice, outcome } = resolve_request(
+                &loader,
+                AvatarRequest::Restore(AvatarChoice::External(path.clone())),
+                AvatarChoice::Builtin,
+            ) else {
+                panic!("a restore always activates something");
+            };
+
+            assert_eq!(choice, AvatarChoice::Builtin);
+            assert!(outcome.status.is_fallback());
+            assert_eq!(outcome.avatar.bytes(), loader.builtin().bytes());
+            let reason = outcome
+                .status
+                .fallback_reason()
+                .expect("a reason is reported")
+                .user_message();
+            assert!(!reason.trim().is_empty(), "{reason}");
+
+            // The runtime choice follows what is playable, so the next save
+            // stops pointing at the unusable file and the workout flow is
+            // unaffected.
+            let mut session =
+                crate::session::AppSession::from_snapshot(raiden_store::SessionSnapshot::new(
+                    true,
+                    raiden_domain::WorkoutPreferences::default(),
+                ));
+            session.remember_avatar(None);
+            let mut workout = WorkoutState::default();
+            workout.begin_quick_start_with(session.quick_start(), session.auto_countdown());
+            assert_eq!(workout.total_sets(), 3);
+            assert_eq!(
+                workout.stage(),
+                Some(raiden_flow::Stage::Demonstration),
+                "training can still start on the built-in role"
             );
         }
     }
