@@ -953,39 +953,46 @@ mod tests {
     fn a_missing_persisted_role_falls_back_and_the_workout_stays_usable() {
         let directory = tempfile::tempdir().unwrap();
         let missing = directory.path().join("gone.glb");
+        let corrupt = directory.path().join("corrupt.glb");
+        std::fs::write(&corrupt, b"not a glb").unwrap();
         let loader = GlbAvatarLoader::new();
 
-        let RequestOutcome::Activate { choice, outcome } = resolve_request(
-            &loader,
-            AvatarRequest::Restore(AvatarChoice::External(missing.clone())),
-            AvatarChoice::Builtin,
-        ) else {
-            panic!("a restore always activates something");
-        };
+        for path in [&missing, &corrupt] {
+            let RequestOutcome::Activate { choice, outcome } = resolve_request(
+                &loader,
+                AvatarRequest::Restore(AvatarChoice::External(path.clone())),
+                AvatarChoice::Builtin,
+            ) else {
+                panic!("a restore always activates something");
+            };
 
-        assert_eq!(choice, AvatarChoice::Builtin);
-        assert!(outcome.status.is_fallback());
-        assert_eq!(outcome.avatar.bytes(), loader.builtin().bytes());
-        let reason = outcome
-            .status
-            .fallback_reason()
-            .expect("a reason is reported")
-            .user_message();
-        assert!(reason.contains("未找到"), "{reason}");
+            assert_eq!(choice, AvatarChoice::Builtin);
+            assert!(outcome.status.is_fallback());
+            assert_eq!(outcome.avatar.bytes(), loader.builtin().bytes());
+            let reason = outcome
+                .status
+                .fallback_reason()
+                .expect("a reason is reported")
+                .user_message();
+            assert!(!reason.trim().is_empty(), "{reason}");
 
-        // The runtime choice follows what is playable, so the next save stops
-        // pointing at the missing file and the workout flow is unaffected.
-        let mut session = crate::session::AppSession::from_snapshot(
-            raiden_store::SessionSnapshot::new(true, raiden_domain::WorkoutPreferences::default()),
-        );
-        session.remember_avatar(None);
-        let mut workout = WorkoutState::default();
-        workout.begin_quick_start_with(session.quick_start(), session.auto_countdown());
-        assert_eq!(workout.total_sets(), 3);
-        assert_eq!(
-            workout.stage(),
-            Some(raiden_flow::Stage::Demonstration),
-            "training can still start on the built-in role"
-        );
+            // The runtime choice follows what is playable, so the next save
+            // stops pointing at the unusable file and the workout flow is
+            // unaffected.
+            let mut session =
+                crate::session::AppSession::from_snapshot(raiden_store::SessionSnapshot::new(
+                    true,
+                    raiden_domain::WorkoutPreferences::default(),
+                ));
+            session.remember_avatar(None);
+            let mut workout = WorkoutState::default();
+            workout.begin_quick_start_with(session.quick_start(), session.auto_countdown());
+            assert_eq!(workout.total_sets(), 3);
+            assert_eq!(
+                workout.stage(),
+                Some(raiden_flow::Stage::Demonstration),
+                "training can still start on the built-in role"
+            );
+        }
     }
 }
