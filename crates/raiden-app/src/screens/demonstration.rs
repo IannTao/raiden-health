@@ -18,8 +18,9 @@ use crate::avatar::{
 use crate::screens::Screen;
 use crate::session::AppSession;
 use crate::voice::{self, VoiceRuntime};
-use crate::workout::WorkoutState;
+use crate::workout::{WorkoutLaunch, WorkoutState};
 use crate::{theme, ui};
+use raiden_history::RecordMode;
 use raiden_voice::StopReason;
 
 const PANEL: Color = Color::srgba(0.043, 0.055, 0.071, 0.86);
@@ -92,11 +93,16 @@ pub fn plugin(app: &mut App) {
         );
 }
 
+#[allow(
+    clippy::too_many_arguments,
+    reason = "Bevy OnEnter 系统需要同时读取会话、角色、节目、启动参数与写入路由"
+)]
 fn setup(
     mut commands: Commands,
     session: Res<AppSession>,
     state: Res<AvatarState>,
     program: Res<DemoProgramState>,
+    launch: Res<WorkoutLaunch>,
     mut workout: ResMut<WorkoutState>,
     mut voice: ResMut<VoiceRuntime>,
     mut next_screen: ResMut<NextState<Screen>>,
@@ -106,12 +112,16 @@ fn setup(
         return;
     }
 
+    // The flow may not be initialised yet when this OnEnter system runs, so
+    // consult the queued launch mode for the badge and the skip route.
+    let companion = workout.is_demo_only() || launch.pending_mode() == Some(RecordMode::DemoOnly);
+
     let Some(active) = program.0 else {
         // 自动跳过策略: no demonstration at all.
         info!("开场示范策略为自动跳过：直接进入站位自检");
         voice.stop(StopReason::Skipped);
         workout.skip_demonstration();
-        next_screen.set(if workout.is_demo_only() {
+        next_screen.set(if companion {
             Screen::WorkoutPreview
         } else {
             Screen::StationCheck
@@ -119,7 +129,6 @@ fn setup(
         return;
     };
 
-    let companion = workout.is_demo_only();
     commands
         .spawn((
             Node {

@@ -204,6 +204,12 @@ impl WorkoutLaunch {
         let mode = self.mode.take().unwrap_or(RecordMode::Assessed);
         (quick, mode)
     }
+
+    /// The queued mode without consuming it. The demonstration page uses this
+    /// for its badge when the flow has not been initialised yet.
+    pub fn pending_mode(&self) -> Option<RecordMode> {
+        self.mode
+    }
 }
 
 /// Shared live-workout state for the workout and rest screens.
@@ -1649,8 +1655,10 @@ mod tests {
     fn a_demo_only_launch_reaches_the_flow_and_skips_the_station() {
         let mut launch = WorkoutLaunch::default();
         launch.request_demo_only(QuickStart::new(ExerciseId::BicepsCurl, 2, 12, 60));
+        assert_eq!(launch.pending_mode(), Some(RecordMode::DemoOnly));
         let (quick, mode) = launch.take_or(QuickStart::new(ExerciseId::GobletSquat, 3, 10, 60));
         assert_eq!(mode, RecordMode::DemoOnly);
+        assert_eq!(launch.pending_mode(), None);
         let mut state = WorkoutState::default();
         state.begin_quick_start_in_mode(quick, true, mode);
         assert!(state.is_demo_only());
