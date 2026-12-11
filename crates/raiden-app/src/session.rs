@@ -1,9 +1,12 @@
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use bevy::prelude::*;
 use raiden_domain::{GateError, SafetyGate};
 use raiden_exercise::{DemoMode, ExerciseId};
-use raiden_store::{LoadStatus, SAFETY_POLICY_VERSION, SessionSnapshot, SessionStore, UiSettings};
+use raiden_store::{
+    CachedAvatar, LoadStatus, MAX_CACHED_AVATARS, SAFETY_POLICY_VERSION, SessionSnapshot,
+    SessionStore, UiSettings,
+};
 
 use crate::quick_start::QuickStart;
 use crate::screens::Screen;
@@ -102,11 +105,23 @@ impl AppSession {
         snapshot.safety.policy_version = SAFETY_POLICY_VERSION;
         let acknowledged = snapshot.safety.covers_current_policy();
         let quick_start = QuickStart::from_training(ExerciseId::GobletSquat, snapshot.training);
-        Self {
+        let mut session = Self {
             gate: SafetyGate::restored(acknowledged),
             quick_start,
             partitions: snapshot,
+        };
+        // Files written before #35 have no cache list. Seed it from the
+        // persisted current role so an existing local character also appears
+        // in the new library.
+        if let Some(path) = session.selected_avatar()
+            && !session
+                .avatar_cache()
+                .iter()
+                .any(|entry| same_avatar_path(&entry.path, &path.display().to_string()))
+        {
+            session.remember_cached_avatar(&path);
         }
+        session
     }
 
     pub fn snapshot(&self) -> SessionSnapshot {
@@ -179,13 +194,66 @@ impl AppSession {
             .map(PathBuf::from)
     }
 
+    /// Previously used local roles, newest first (#35).
+    ///
+    /// Entries only hold the user's own path plus display metadata; the model
+    /// bytes are never copied into the repository or the insight list.
+    pub fn avatar_cache(&self) -> &[CachedAvatar] {
+        &self.partitions.avatar.cache
+    }
+
+    /// Whether `path` is the currently selected local role.
+    pub fn current_avatar_is(&self, path: &str) -> bool {
+        self.partitions
+            .avatar
+            .selected_path
+            .as_deref()
+            .is_some_and(|current| same_avatar_path(current, path))
+    }
+
     /// Remembers the current character for the next launch.
     ///
-    /// The cache file name is per run, so it is cleared here; the character
-    /// library (#35) owns cache management.
+    /// The cache file name is per run, so it is cleared here. A successful
+    /// local choice also moves to the front of the cache list (#35); choosing
+    /// the built-in character leaves that list untouched so previously used
+    /// roles can still be switched back to.
     pub fn remember_avatar(&mut self, selected: Option<PathBuf>) {
-        self.partitions.avatar.selected_path = selected.map(|path| path.display().to_string());
+        self.partitions.avatar.selected_path =
+            selected.as_ref().map(|path| path.display().to_string());
         self.partitions.avatar.cached_file = None;
+        if let Some(path) = selected {
+            self.remember_cached_avatar(&path);
+        }
+    }
+
+    /// Adds or refreshes one local role in the cache list, newest first.
+    pub fn remember_cached_avatar(&mut self, path: &Path) {
+        let entry = cached_avatar_entry(path);
+        self.partitions
+            .avatar
+            .cache
+            .retain(|cached| !same_avatar_path(&cached.path, &entry.path));
+        self.partitions.avatar.cache.insert(0, entry);
+        self.partitions.avatar.cache.truncate(MAX_CACHED_AVATARS);
+    }
+
+    /// Drops one entry from the cache list.
+    ///
+    /// The user's own file is never touched. When the removed entry was the
+    /// current role, the selection falls back to the built-in character.
+    /// Returns whether an entry was found.
+    pub fn remove_cached_avatar(&mut self, path: &str) -> bool {
+        let before = self.partitions.avatar.cache.len();
+        self.partitions
+            .avatar
+            .cache
+            .retain(|cached| !same_avatar_path(&cached.path, path));
+        let removed = self.partitions.avatar.cache.len() != before;
+        if removed && self.current_avatar_is(path) {
+            self.partitions.avatar.selected_path = None;
+            self.partitions.avatar.cached_file = None;
+        }
+        removed
     }
 
     /// Whether a locked station starts the 3-second countdown automatically.
@@ -313,6 +381,28 @@ impl AppSession {
 
     pub fn can_start_workout(&self) -> bool {
         self.gate.can_start_workout() && self.partitions.safety.covers_current_policy()
+    }
+}
+
+/// Compares two stored avatar paths the way Windows does (case-insensitive)
+/// while staying deterministic on every platform.
+pub fn same_avatar_path(left: &str, right: &str) -> bool {
+    left.trim().to_lowercase() == right.trim().to_lowercase()
+}
+
+fn cached_avatar_entry(path: &Path) -> CachedAvatar {
+    let display = path.display().to_string();
+    let name = path
+        .file_name()
+        .map(|name| name.to_string_lossy().into_owned())
+        .unwrap_or_else(|| display.clone());
+    let size_bytes = std::fs::metadata(path)
+        .map(|metadata| metadata.len())
+        .unwrap_or(0);
+    CachedAvatar {
+        path: display,
+        name,
+        size_bytes,
     }
 }
 
@@ -569,7 +659,85 @@ mod tests {
         }
 
         let restarted = AppSession::from_snapshot(SessionStore::new(&path).load().session);
-        assert_eq!(restarted.selected_avatar(), Some(coach));
+        assert_eq!(restarted.selected_avatar(), Some(coach.clone()));
+        assert_eq!(restarted.avatar_cache().len(), 1);
+        assert_eq!(
+            restarted.avatar_cache()[0].path,
+            coach.display().to_string()
+        );
+    }
+
+    #[test]
+    fn the_cache_list_keeps_the_newest_role_first_and_drops_stale_paths() {
+        let directory = tempdir().unwrap();
+        let first = directory.path().join("first.glb");
+        let second = directory.path().join("second.glb");
+        std::fs::write(&first, b"first").unwrap();
+        std::fs::write(&second, b"second").unwrap();
+        let mut session = acknowledged_session();
+
+        session.remember_avatar(Some(first.clone()));
+        session.remember_avatar(Some(second.clone()));
+        session.remember_avatar(Some(first.clone()));
+
+        assert_eq!(session.avatar_cache().len(), 2);
+        assert_eq!(session.avatar_cache()[0].path, first.display().to_string());
+        assert_eq!(session.avatar_cache()[1].path, second.display().to_string());
+
+        assert!(session.remove_cached_avatar(&second.display().to_string()));
+        assert_eq!(session.avatar_cache().len(), 1);
+        assert_eq!(
+            session.selected_avatar().as_deref(),
+            Some(first.as_path()),
+            "removing a non-current entry keeps the current role"
+        );
+        assert!(!session.remove_cached_avatar("C:\\models\\not-there.glb"));
+    }
+
+    #[test]
+    fn removing_the_current_cache_entry_returns_to_the_builtin() {
+        let directory = tempdir().unwrap();
+        let coach = directory.path().join("coach.glb");
+        std::fs::write(&coach, b"coach").unwrap();
+        let mut session = acknowledged_session();
+        session.remember_avatar(Some(coach.clone()));
+
+        assert!(session.remove_cached_avatar(&coach.display().to_string()));
+
+        assert_eq!(session.selected_avatar(), None);
+        assert!(session.avatar_cache().is_empty());
+        assert!(coach.exists(), "the user's own file is untouched");
+    }
+
+    #[test]
+    fn restoring_the_builtin_clears_the_choice_but_keeps_the_cache_list() {
+        let directory = tempdir().unwrap();
+        let coach = directory.path().join("coach.glb");
+        std::fs::write(&coach, b"coach").unwrap();
+        let mut session = acknowledged_session();
+        session.remember_avatar(Some(coach.clone()));
+
+        session.remember_avatar(None);
+
+        assert_eq!(session.selected_avatar(), None);
+        assert_eq!(session.avatar_cache().len(), 1);
+    }
+
+    #[test]
+    fn an_existing_selected_role_is_seeded_into_the_cache_list_on_first_load() {
+        // #29 wrote `avatar.selected_path` without a cache list; #35 upgrades
+        // that file in memory so the role also appears in the new library.
+        let directory = tempdir().unwrap();
+        let coach = directory.path().join("legacy-coach.glb");
+        std::fs::write(&coach, b"legacy").unwrap();
+        let mut snapshot = SessionSnapshot::new(true, WorkoutPreferences::default());
+        snapshot.avatar.selected_path = Some(coach.display().to_string());
+
+        let session = AppSession::from_snapshot(snapshot);
+
+        assert_eq!(session.selected_avatar().as_deref(), Some(coach.as_path()));
+        assert_eq!(session.avatar_cache().len(), 1);
+        assert_eq!(session.avatar_cache()[0].path, coach.display().to_string());
     }
 
     #[test]

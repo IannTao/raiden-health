@@ -33,6 +33,14 @@ impl AvatarLoadStatus {
         matches!(self, Self::Fallback { .. })
     }
 
+    /// The reason a requested file could not be used, if any.
+    pub fn fallback_reason(&self) -> Option<&AvatarError> {
+        match self {
+            Self::Fallback { reason, .. } => Some(reason),
+            _ => None,
+        }
+    }
+
     /// A short label describing the active avatar.
     pub fn active_label(&self) -> &'static str {
         match self {

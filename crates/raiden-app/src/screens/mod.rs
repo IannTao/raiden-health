@@ -8,6 +8,7 @@ mod plan;
 mod rest;
 mod safety_gate;
 mod settings;
+mod settings_avatar;
 mod shell;
 mod station_check;
 mod summary;
@@ -27,9 +28,9 @@ pub enum Screen {
     Plan,
     /// Navigation skeleton for the full history feature (#32/#33).
     History,
-    /// Application settings centre (#34–#38). The training, interface and
-    /// security groups are delivered by #34; character, camera and voice
-    /// groups are added by their own issues.
+    /// Application settings centre (#34–#38). The training, character,
+    /// interface and security groups are delivered by #34/#35; camera and
+    /// voice groups are added by their own issues.
     Settings,
     /// Full-page 3D exercise detail opened from the plan page's action list
     /// (#31). Immersive: the demonstration stage fills the page and the copy
@@ -117,6 +118,8 @@ pub enum SettingsSection {
     /// Training defaults and flow switches (#34).
     #[default]
     Training,
+    /// Demonstration character validation, persistence and cache (#35).
+    Avatar,
     /// Window, far-reading text and shortcut reference (#34).
     Interface,
     /// Camera device and preview (placeholder until #36).
@@ -129,8 +132,9 @@ pub enum SettingsSection {
 
 impl SettingsSection {
     /// Every group in rail order.
-    pub const ALL: [Self; 5] = [
+    pub const ALL: [Self; 6] = [
         Self::Training,
+        Self::Avatar,
         Self::Interface,
         Self::Camera,
         Self::Voice,
@@ -141,6 +145,7 @@ impl SettingsSection {
     pub const fn label(self) -> &'static str {
         match self {
             Self::Training => "训练偏好",
+            Self::Avatar => "示范角色",
             Self::Interface => "界面与快捷键",
             Self::Camera => "摄像头与画面",
             Self::Voice => "语音教练",
@@ -152,6 +157,7 @@ impl SettingsSection {
     pub const fn subtitle(self) -> &'static str {
         match self {
             Self::Training => "默认组数、目标次数、休息与示范策略会带进下一次开练。",
+            Self::Avatar => "校验并记住本地 .glb 示范角色，管理已用角色缓存与内置 CC0 默认角色。",
             Self::Interface => "窗口模式、远距大字与只读快捷键速查。",
             Self::Camera => "摄像头选择与画面排查；完整设置随后续版本开放。",
             Self::Voice => "语音教练的分项开关与试听；完整设置随后续版本开放。",
@@ -181,6 +187,7 @@ pub fn plugin(app: &mut App) {
     plan::plugin(app);
     history::plugin(app);
     settings::plugin(app);
+    settings_avatar::plugin(app);
     demonstration::plugin(app);
     exercise_detail::plugin(app);
     station_check::plugin(app);
@@ -278,7 +285,7 @@ mod tests {
     #[test]
     fn the_settings_groups_are_enumerable_and_unique() {
         let labels: Vec<&str> = SettingsSection::ALL.iter().map(|g| g.label()).collect();
-        assert_eq!(labels.len(), 5);
+        assert_eq!(labels.len(), 6);
         for (index, label) in labels.iter().enumerate() {
             assert!(
                 labels[index + 1..].iter().all(|other| other != label),
@@ -303,6 +310,7 @@ mod tests {
         }
         for implemented in [
             SettingsSection::Training,
+            SettingsSection::Avatar,
             SettingsSection::Interface,
             SettingsSection::Safety,
         ] {

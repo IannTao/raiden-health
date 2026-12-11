@@ -295,6 +295,27 @@ impl VoiceSettings {
     }
 }
 
+/// Number of previously used local avatars kept in the cache list.
+///
+/// The list only stores paths and light metadata; model bytes are never
+/// persisted here. Oldest entries fall off first.
+pub const MAX_CACHED_AVATARS: usize = 12;
+
+/// One previously used local avatar.
+///
+/// This is a cache *index*, not a copy: `path` points at the user's own file
+/// and `size_bytes` is the size observed when it was last used. Nothing here
+/// is shipped with the application.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct CachedAvatar {
+    /// Absolute or user-visible path to the local `.glb` file.
+    pub path: String,
+    /// Display name (usually the file name).
+    pub name: String,
+    /// File size observed on the last successful use, for the settings list.
+    pub size_bytes: u64,
+}
+
 /// Avatar partition. Paths are stored as strings (the app resolves them
 /// against the local data directory); empty strings sanitise to `None`.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -303,6 +324,8 @@ pub struct AvatarSettings {
     pub selected_path: Option<String>,
     /// Cached `.glb` file backing the selection, if any.
     pub cached_file: Option<String>,
+    /// Most-recently-used local avatars, newest first (#35).
+    pub cache: Vec<CachedAvatar>,
 }
 
 impl AvatarSettings {
@@ -310,8 +333,46 @@ impl AvatarSettings {
         Self {
             selected_path: non_empty(self.selected_path),
             cached_file: non_empty(self.cached_file),
+            cache: sanitized_cache(self.cache),
         }
     }
+}
+
+fn sanitized_cache(entries: Vec<CachedAvatar>) -> Vec<CachedAvatar> {
+    let mut seen: Vec<String> = Vec::new();
+    let mut sanitized = Vec::new();
+    for entry in entries {
+        let path = entry.path.trim().to_string();
+        if path.is_empty() {
+            continue;
+        }
+        let key = path.to_lowercase();
+        if seen.iter().any(|seen| seen == &key) {
+            continue;
+        }
+        seen.push(key);
+        let name = if entry.name.trim().is_empty() {
+            default_avatar_name(&path)
+        } else {
+            entry.name.trim().to_string()
+        };
+        sanitized.push(CachedAvatar {
+            path,
+            name,
+            size_bytes: entry.size_bytes,
+        });
+        if sanitized.len() >= MAX_CACHED_AVATARS {
+            break;
+        }
+    }
+    sanitized
+}
+
+fn default_avatar_name(path: &str) -> String {
+    Path::new(path)
+        .file_name()
+        .map(|name| name.to_string_lossy().into_owned())
+        .unwrap_or_else(|| path.to_string())
 }
 
 /// UI partition.
@@ -635,6 +696,16 @@ impl PersistedSessionV2 {
             avatar: AvatarSettings {
                 selected_path: self.avatar.selected_path,
                 cached_file: self.avatar.cached_file,
+                cache: self
+                    .avatar
+                    .cache
+                    .into_iter()
+                    .map(|entry| CachedAvatar {
+                        path: entry.path,
+                        name: entry.name,
+                        size_bytes: entry.size_bytes,
+                    })
+                    .collect(),
             },
             ui: UiSettings {
                 fullscreen: self.ui.fullscreen,
@@ -683,6 +754,16 @@ impl From<SessionSnapshot> for PersistedSessionV2 {
             avatar: StoredAvatar {
                 selected_path: session.avatar.selected_path,
                 cached_file: session.avatar.cached_file,
+                cache: session
+                    .avatar
+                    .cache
+                    .into_iter()
+                    .map(|entry| StoredCachedAvatar {
+                        path: entry.path,
+                        name: entry.name,
+                        size_bytes: entry.size_bytes,
+                    })
+                    .collect(),
             },
             ui: StoredUi {
                 fullscreen: session.ui.fullscreen,
@@ -836,6 +917,18 @@ struct StoredAvatar {
     selected_path: Option<String>,
     #[serde(default)]
     cached_file: Option<String>,
+    #[serde(default)]
+    cache: Vec<StoredCachedAvatar>,
+}
+
+#[derive(Debug, Default, Serialize, Deserialize)]
+struct StoredCachedAvatar {
+    #[serde(default)]
+    path: String,
+    #[serde(default)]
+    name: String,
+    #[serde(default)]
+    size_bytes: u64,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -1008,6 +1101,18 @@ mod tests {
             avatar: AvatarSettings {
                 selected_path: Some("coach.glb".to_string()),
                 cached_file: Some("coach.glb".to_string()),
+                cache: vec![
+                    CachedAvatar {
+                        path: "C:\\models\\coach.glb".to_string(),
+                        name: "coach.glb".to_string(),
+                        size_bytes: 2_048,
+                    },
+                    CachedAvatar {
+                        path: "C:\\models\\trainer.glb".to_string(),
+                        name: "trainer.glb".to_string(),
+                        size_bytes: 4_096,
+                    },
+                ],
             },
             ui: UiSettings {
                 fullscreen: true,
@@ -1038,6 +1143,68 @@ mod tests {
         assert_eq!(outcome.session.voice.volume, 0.8);
         assert_eq!(outcome.session.voice.rate, VoiceRate::Normal);
         assert!(outcome.session.ui.fullscreen_on_workout);
+        assert!(outcome.session.avatar.cache.is_empty());
+    }
+
+    #[test]
+    fn the_avatar_cache_list_round_trips_and_cleans_hand_edited_entries() {
+        let directory = tempdir().unwrap();
+        let path = directory.path().join("session.json");
+        let store = SessionStore::new(&path);
+        let mut expected = SessionSnapshot::new(true, WorkoutPreferences::default());
+        expected.avatar.selected_path = Some("C:\\models\\coach.glb".to_string());
+        expected.avatar.cache = vec![
+            CachedAvatar {
+                path: "C:\\models\\coach.glb".to_string(),
+                name: "coach.glb".to_string(),
+                size_bytes: 2_048,
+            },
+            CachedAvatar {
+                path: "C:\\models\\trainer.glb".to_string(),
+                name: "trainer.glb".to_string(),
+                size_bytes: 4_096,
+            },
+        ];
+        store.save(&expected).unwrap();
+        assert_eq!(store.load().session, expected);
+
+        // A hand-edited file may contain blank paths, duplicates and more
+        // entries than the list is allowed to hold.
+        let mut entries = vec![
+            serde_json::json!({ "path": "  ", "name": "blank", "size_bytes": 1 }),
+            serde_json::json!({ "path": "C:\\models\\coach.glb", "name": "coach", "size_bytes": 2 }),
+            serde_json::json!({ "path": "c:\\MODELS\\COACH.GLB", "name": "duplicate", "size_bytes": 2 }),
+        ];
+        for index in 0..(MAX_CACHED_AVATARS + 3) {
+            entries.push(serde_json::json!({
+                "path": format!("C:\\models\\role-{index}.glb"),
+                "name": "",
+                "size_bytes": index,
+            }));
+        }
+        fs::write(
+            &path,
+            serde_json::to_vec(&serde_json::json!({
+                "version": 2,
+                "avatar": { "cache": entries }
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+
+        let cache = store.load().session.avatar.cache;
+        assert_eq!(cache.len(), MAX_CACHED_AVATARS);
+        assert_eq!(cache[0].path, "C:\\models\\coach.glb");
+        assert_eq!(cache[0].name, "coach", "the first name wins");
+        assert_eq!(
+            cache[1].name, "role-0.glb",
+            "a missing name falls back to the file name"
+        );
+        assert!(
+            cache
+                .iter()
+                .all(|entry| !entry.path.trim().is_empty() && entry.name != "duplicate")
+        );
     }
 
     #[test]
@@ -1250,6 +1417,7 @@ mod tests {
         assert_eq!(value["training"]["target_reps"], 10);
         assert_eq!(value["training"]["demo_mode"], "full");
         assert_eq!(value["voice"]["rate"], "normal");
+        assert_eq!(value["avatar"]["cache"], serde_json::json!([]));
     }
 
     #[test]
