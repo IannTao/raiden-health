@@ -17,6 +17,8 @@ use raiden_exercise::SetSummary;
 /// Copy for the rest-page next-set stepper. Kept together so the wording test
 /// sees exactly what the page renders.
 pub const TARGET_ADJUST_TITLE: &str = "下一组目标有效次数";
+/// Companion-mode wording: the unit is a manually completed rep.
+pub const DEMO_ONLY_TARGET_ADJUST_TITLE: &str = "下一组目标完成次数";
 pub const TARGET_ADJUST_SAVED_HINT: &str = "只影响接下来这一组，不会改变首页的默认参数。";
 
 #[derive(Component)]
@@ -217,7 +219,15 @@ fn spawn_countdown(
                             ..default()
                         },
                         children![
-                            ui::text(TARGET_ADJUST_TITLE, 15.0, theme::TEXT_MUTED),
+                            ui::text(
+                                if companion {
+                                    DEMO_ONLY_TARGET_ADJUST_TITLE
+                                } else {
+                                    TARGET_ADJUST_TITLE
+                                },
+                                15.0,
+                                theme::TEXT_MUTED
+                            ),
                             (ui::text("", 26.0, theme::ACCENT), RestTargetText),
                         ],
                     ),
@@ -586,6 +596,7 @@ mod tests {
         let banned = ["标准", "错误", "不达标", "诊断", "治疗", "处方", "打分"];
         let texts = [
             TARGET_ADJUST_TITLE.to_string(),
+            DEMO_ONLY_TARGET_ADJUST_TITLE.to_string(),
             TARGET_ADJUST_SAVED_HINT.to_string(),
             format!("{TARGET_ADJUST_SAVED_HINT}可调范围 8–12 次。"),
         ];
