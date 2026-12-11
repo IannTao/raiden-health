@@ -103,6 +103,7 @@ pub fn run() {
             AvatarPlugin,
             crate::pose::PosePlugin,
             crate::workout::WorkoutPlugin,
+            crate::beat::BeatSoundPlugin,
             perf::PerfPlugin,
         ))
         .add_systems(Startup, (setup_camera, font::log_font_availability));

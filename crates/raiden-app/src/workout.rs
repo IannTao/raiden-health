@@ -18,7 +18,7 @@ use raiden_cue::{
 use raiden_domain::{DEFAULT_SETS, REST_SECONDS_DEFAULT};
 use raiden_exercise::{AttemptRecord, ExerciseAnalyzer, ExerciseEvent, ExerciseId, SetSummary};
 use raiden_flow::{FlowConfig, FlowEvent, FlowMachine, FlowPrompt, SaveStatus, Stage};
-use raiden_history::{Feel, TrainingRecord};
+use raiden_history::{Feel, RecordMode, TrainingRecord};
 use raiden_pose::Pose;
 use raiden_squat::SquatConfig;
 use raiden_voice::{CuePriority, SpeechPriority};
@@ -178,17 +178,37 @@ impl LiveCueRuntime {
 /// entry; the first workout screen consumes it instead of the home defaults.
 /// Consuming once keeps a later start from reusing stale detail values.
 #[derive(Resource, Debug, Default)]
-pub struct WorkoutLaunch(pub Option<QuickStart>);
+pub struct WorkoutLaunch {
+    quick: Option<QuickStart>,
+    mode: Option<RecordMode>,
+}
 
 impl WorkoutLaunch {
     /// Queues the detail page's chosen exercise, sets, reps and rest.
     pub fn request(&mut self, quick_start: QuickStart) {
-        self.0 = Some(quick_start);
+        self.quick = Some(quick_start);
+        self.mode = None;
     }
 
-    /// Takes the queued parameters, or falls back to the home quick start.
-    pub fn take_or(&mut self, fallback: QuickStart) -> QuickStart {
-        self.0.take().unwrap_or(fallback)
+    /// Queues a no-recognition companion practice (#30). The next workout
+    /// starts in `demo_only`: no station check, manual completion counting.
+    pub fn request_demo_only(&mut self, quick_start: QuickStart) {
+        self.quick = Some(quick_start);
+        self.mode = Some(RecordMode::DemoOnly);
+    }
+
+    /// Takes the queued parameters and mode, or falls back to the home quick
+    /// start with the assessed mode.
+    pub fn take_or(&mut self, fallback: QuickStart) -> (QuickStart, RecordMode) {
+        let quick = self.quick.take().unwrap_or(fallback);
+        let mode = self.mode.take().unwrap_or(RecordMode::Assessed);
+        (quick, mode)
+    }
+
+    /// The queued mode without consuming it. The demonstration page uses this
+    /// for its badge when the flow has not been initialised yet.
+    pub fn pending_mode(&self) -> Option<RecordMode> {
+        self.mode
     }
 }
 
@@ -281,20 +301,37 @@ impl WorkoutState {
     /// Starts a fresh practice and chooses whether a locked station starts the
     /// automatic countdown (`true`) or waits for the user to click start
     /// (`false`). The switch comes from the local training settings (#26).
+    /// Starts a fresh assessed practice. Convenience for tests and internal
+    /// helpers; production entry points choose the mode explicitly.
+    #[cfg(test)]
     pub fn begin_quick_start_with(&mut self, quick_start: QuickStart, auto_countdown: bool) {
+        self.begin_quick_start_in_mode(quick_start, auto_countdown, RecordMode::Assessed);
+    }
+
+    /// Starts a fresh practice in the requested mode. `demo_only` is the
+    /// no-recognition companion entry (#30); it skips the station check and
+    /// records only completed sets/reps.
+    pub fn begin_quick_start_in_mode(
+        &mut self,
+        quick_start: QuickStart,
+        auto_countdown: bool,
+        mode: RecordMode,
+    ) {
         self.exercise_id = quick_start.exercise();
         self.auto_countdown = auto_countdown;
         self.session_serial = self.session_serial.wrapping_add(1);
-        let config = FlowConfig::new(
+        let mut config = FlowConfig::new(
             quick_start.sets(),
             quick_start.target_reps(),
             quick_start.rest_seconds(),
-        );
-        self.flow = Some(FlowMachine::new(if auto_countdown {
-            config.with_auto_countdown()
-        } else {
-            config
-        }));
+        )
+        .with_exercise(quick_start.exercise());
+        if mode == RecordMode::DemoOnly {
+            config = config.demo_only();
+        } else if auto_countdown {
+            config = config.with_auto_countdown();
+        }
+        self.flow = Some(FlowMachine::new(config));
         self.analyzer = None;
         self.guidance = None;
         self.started_at_unix_seconds = None;
@@ -453,6 +490,15 @@ impl WorkoutState {
                 | FlowPrompt::RecordSaveFailed
                 | FlowPrompt::SummaryEdited { .. } => {}
                 FlowPrompt::SessionDiscarded => info!("本次训练未完成任何组，不写入本地训练记录"),
+                FlowPrompt::DemoOnlyEnabled => {
+                    info!(
+                        "已切换到无识别伴练模式：未启用姿态评估，记录只含完成组数、时长、体感与备注"
+                    );
+                    self.pending_voice = Some(PendingVoice {
+                        text: "已切换到无识别伴练模式，未启用姿态评估".to_string(),
+                        priority: SpeechPriority::StationGuidance,
+                    });
+                }
             }
         }
     }
@@ -557,11 +603,54 @@ impl WorkoutState {
         if !self.stage_is_active() {
             return;
         }
+        self.reset_set_view();
+        if self.is_demo_only() {
+            return;
+        }
         self.analyzer = raiden_squat::create_analyzer(
             self.exercise_id,
             SquatConfig::default().with_target_reps(self.target_reps()),
         );
-        self.reset_set_view();
+    }
+
+    /// Whether this practice runs the no-recognition companion mode (#30).
+    pub fn is_demo_only(&self) -> bool {
+        self.flow.as_ref().is_some_and(FlowMachine::is_demo_only)
+    }
+
+    /// Switches an in-progress practice to `demo_only` without losing the
+    /// finished sets. Returns whether the machine changed mode.
+    pub fn switch_to_demo_only(&mut self) -> bool {
+        if self.is_demo_only() || self.stage().is_none() {
+            return false;
+        }
+        self.send(FlowEvent::SwitchToDemoOnly);
+        self.analyzer = None;
+        self.guidance = None;
+        self.pending_cue = None;
+        self.live.clear();
+        self.is_demo_only()
+    }
+
+    /// One manually completed rep in the companion mode.
+    pub fn manual_rep(&mut self) -> bool {
+        if !self.is_demo_only() || !self.stage_is_active() || self.is_paused() {
+            return false;
+        }
+        self.send(FlowEvent::ManualRepCompleted);
+        self.reps = self.flow.as_ref().map_or(0, FlowMachine::current_reps);
+        true
+    }
+
+    /// "完成本组" in the companion mode: the flow builds a zero-metric
+    /// summary from the manual count and enters rest/save as usual.
+    pub fn finish_manual_set(&mut self) -> Option<SetSummary> {
+        if !self.is_demo_only() || !self.stage_is_active() || self.is_paused() {
+            return None;
+        }
+        self.send(FlowEvent::ManualSetFinished);
+        self.reps = self.flow.as_ref().map_or(0, FlowMachine::current_reps);
+        self.last_summary().cloned()
     }
 
     fn reset_set_view(&mut self) {
@@ -686,7 +775,7 @@ impl WorkoutState {
         pose: Option<&Pose>,
         muted: bool,
     ) -> Vec<ExerciseEvent> {
-        if !self.stage_is_active() || self.is_paused() {
+        if !self.stage_is_active() || self.is_paused() || self.is_demo_only() {
             return Vec::new();
         }
         if self.last_timestamp == Some(timestamp) {
@@ -989,8 +1078,8 @@ fn prepare_demonstration(
         return;
     }
     if state.flow.is_none() {
-        let quick = launch.take_or(session.quick_start());
-        state.begin_quick_start_with(quick, session.auto_countdown());
+        let (quick, mode) = launch.take_or(session.quick_start());
+        state.begin_quick_start_in_mode(quick, session.auto_countdown(), mode);
         state.mark_session_started(now_unix_seconds());
         // 自动跳过策略: the freshly opened practice leaves the demonstration
         // stage immediately, so `drive_flow_screen` routes to the station
@@ -1007,8 +1096,8 @@ fn prepare_station(
     mut state: ResMut<WorkoutState>,
 ) {
     if state.flow.is_none() {
-        let quick = launch.take_or(session.quick_start());
-        state.begin_quick_start_with(quick, session.auto_countdown());
+        let (quick, mode) = launch.take_or(session.quick_start());
+        state.begin_quick_start_in_mode(quick, session.auto_countdown(), mode);
     }
     // A direct station entry (developer switch or a fresh session) skips the
     // demonstration without touching completed sets.
@@ -1024,8 +1113,8 @@ fn prepare_workout(
     mut state: ResMut<WorkoutState>,
 ) {
     if state.flow.is_none() {
-        let quick = launch.take_or(session.quick_start());
-        state.begin_quick_start_with(quick, session.auto_countdown());
+        let (quick, mode) = launch.take_or(session.quick_start());
+        state.begin_quick_start_in_mode(quick, session.auto_countdown(), mode);
     }
     if state.stage() == Some(Stage::Demonstration) {
         state.finish_demonstration();
@@ -1033,7 +1122,9 @@ fn prepare_workout(
     // Manual mode: a direct workout-screen entry still needs the explicit
     // start. In automatic mode the countdown belongs to the station screen,
     // which keeps the camera preview and the reference frame visible.
-    if state.stage() == Some(Stage::StationCheck) && !state.auto_countdown() {
+    if state.stage() == Some(Stage::StationCheck)
+        && (!state.auto_countdown() || state.is_demo_only())
+    {
         state.mark_station_ready();
     }
     state.mark_session_started(now_unix_seconds());
@@ -1542,7 +1633,8 @@ mod tests {
         launch.request(QuickStart::new(ExerciseId::GobletSquat, 5, 12, 85));
         let home_default = QuickStart::new(ExerciseId::GobletSquat, 3, 10, 60);
 
-        let chosen = launch.take_or(home_default);
+        let (chosen, mode) = launch.take_or(home_default);
+        assert_eq!(mode, RecordMode::Assessed);
         let mut state = WorkoutState::default();
         state.begin_quick_start_with(chosen, false);
         assert_eq!(state.total_sets(), 5);
@@ -1552,8 +1644,92 @@ mod tests {
 
         // The launch is consumed: a later plain entry uses the home defaults
         // instead of silently reusing stale detail values.
-        assert!(launch.0.is_none());
-        assert_eq!(launch.take_or(home_default), home_default);
+        assert!(launch.quick.is_none());
+        assert_eq!(
+            launch.take_or(home_default),
+            (home_default, RecordMode::Assessed)
+        );
+    }
+
+    #[test]
+    fn a_demo_only_launch_reaches_the_flow_and_skips_the_station() {
+        let mut launch = WorkoutLaunch::default();
+        launch.request_demo_only(QuickStart::new(ExerciseId::BicepsCurl, 2, 12, 60));
+        assert_eq!(launch.pending_mode(), Some(RecordMode::DemoOnly));
+        let (quick, mode) = launch.take_or(QuickStart::new(ExerciseId::GobletSquat, 3, 10, 60));
+        assert_eq!(mode, RecordMode::DemoOnly);
+        assert_eq!(launch.pending_mode(), None);
+        let mut state = WorkoutState::default();
+        state.begin_quick_start_in_mode(quick, true, mode);
+        assert!(state.is_demo_only());
+        state.finish_demonstration();
+        assert_eq!(state.stage(), Some(Stage::Training));
+        assert_eq!(state.exercise_id, ExerciseId::BicepsCurl);
+        assert_eq!(state.total_sets(), 2);
+        assert!(state.advance(Duration::ZERO, None, false).is_empty());
+    }
+
+    #[test]
+    fn a_demo_only_practice_writes_only_after_a_finished_set() {
+        let mut state = WorkoutState::default();
+        state.begin_quick_start_in_mode(
+            QuickStart::new(ExerciseId::GobletSquat, 2, 10, 60),
+            true,
+            RecordMode::DemoOnly,
+        );
+        state.finish_demonstration();
+        // Zero completed sets: no record, even after ending the session.
+        state.stop();
+        assert!(state.training_record(1, 1, 2).is_none());
+
+        let mut state = WorkoutState::default();
+        state.begin_quick_start_in_mode(
+            QuickStart::new(ExerciseId::GobletSquat, 2, 10, 60),
+            true,
+            RecordMode::DemoOnly,
+        );
+        state.finish_demonstration();
+        for _ in 0..10 {
+            assert!(state.manual_rep());
+        }
+        state.finish_manual_set().expect("manual set ends");
+        assert_eq!(state.completed_sets(), 1);
+        // The practice has two configured sets, so the record is written when
+        // the user ends after the first one (or after the last set).
+        state.stop();
+        let record = state
+            .training_record(7, 1_000, 1_120)
+            .expect("one completed set is written");
+        assert_eq!(record.mode(), RecordMode::DemoOnly);
+        assert_eq!(record.completed_sets(), 1);
+        assert_eq!(record.duration_seconds(), 120);
+        assert_eq!(record.sets()[0].reps, 10);
+        assert_eq!(record.sets()[0].values, [0.0; 3]);
+        assert_eq!(record.sets()[0].average_phase_seconds, [0.0; 2]);
+    }
+
+    #[test]
+    fn switching_mid_session_keeps_completed_sets_and_continues_manually() {
+        let mut state = active_state();
+        state.end_set().expect("first assessed set ends");
+        assert_eq!(state.completed_sets(), 1);
+        assert!(state.is_resting());
+        assert!(state.switch_to_demo_only());
+        assert!(state.is_demo_only());
+        assert_eq!(state.completed_sets(), 1, "finished sets are kept");
+        state.skip_rest();
+        assert_eq!(state.stage(), Some(Stage::Training));
+        assert_eq!(state.current_set(), 2);
+        for _ in 0..6 {
+            assert!(state.manual_rep());
+        }
+        state.finish_manual_set().expect("manual second set ends");
+        assert_eq!(state.completed_sets(), 2);
+        state.stop();
+        let record = state.training_record(9, 1, 2).expect("two sets");
+        assert_eq!(record.mode(), RecordMode::DemoOnly);
+        assert_eq!(record.completed_sets(), 2);
+        assert!(record.sets().iter().all(|set| set.values == [0.0; 3]));
     }
 
     #[test]

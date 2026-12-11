@@ -92,7 +92,7 @@ Demonstration ──► StationCheck ──► Countdown ──► Training ─�
 - `current_set()`：跟练/站位/倒数期间是「已完成组数 + 1」并钳到总组数；休息、待保存、总结期间是「刚完成的组号」。
 - 休息倒计时使用 `RestTimer`：60 秒默认、构造时钳到 60–90、超时钳到 0、`+15` 秒叠加、暂停不走表。
 - 自动倒数（#21 的 3 秒语音+视觉倒数）建模为 `Countdown` 阶段。#26 起默认配置为 `with_auto_countdown()`（3 秒），站位解锁后进入倒数；手动模式仍用 `countdown = 0`，解锁后直接开练。
-- `mode: demo_only` 是 #30 的入口：`FlowConfig::demo_only()` 只改变写入记录的 `mode`，record 转成零评估指标；本期不实现对应 UI。
+- `mode: demo_only` 是 #30 的入口：`FlowConfig::demo_only()` 改变写入记录的 `mode`，并跳过站位自检/倒数、用 `ManualRepCompleted` / `ManualSetFinished` 手动计数；record 转成零评估指标。完整降级语义见 ADR-0015。
 
 ## 暂停语义
 
@@ -214,4 +214,4 @@ Demonstration ──► StationCheck ──► Countdown ──► Training ─�
 - 阶段推进、暂停、重做、保存顺序都可以用一条事件序列回归；新增动作只接分析器，不复制训练流。
 - 自动倒数在 #26 接线为默认 3 秒；手动开始只是把配置切回 `countdown = 0`，阶段规则没有分叉。
 - 保存失败从「静默」变成「明确可见」，这是本期有意收紧的唯一用户可见行为。
-- 多动作训练日的动作间 90 秒过渡、跳过动作、无识别伴练 UI 仍属于 #45 / #30，不在本 ADR 范围。
+- 多动作训练日的动作间 90 秒过渡、跳过动作仍属于 #45；无识别伴练与摄像头降级已在 ADR-0015 / #30 接线。

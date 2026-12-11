@@ -1,7 +1,7 @@
 //! 「摄像头与画面」settings group (#36).
 //!
-//! Enumerates the local cameras through [`camera_devices`], lets the user pick
-//! the built-in or a USB camera, and previews the selected source with its
+//! Enumerates the local cameras through the injected device list, lets the
+//! user pick the built-in or a USB camera, and previews the selected source with its
 //! current resolution and capture FPS. The four picture switches (mirror,
 //! keypoints, station reference frame, debug metrics) are persisted through the
 //! shared [`persist`] path and consumed by the station / workout screens through
@@ -27,6 +27,7 @@ use crate::pose::devices::{
 use crate::pose::{CameraState, PipelineStatus, PoseRuntime, PreviewFrame};
 use crate::screens::{Screen, SettingsSection};
 use crate::session::{AppSession, CameraViewSettings, SaveStatus, SessionStoreResource, persist};
+use crate::workout::{WorkoutLaunch, WorkoutState};
 use crate::{theme, ui};
 
 /// Maximum device rows rendered; the local camera count is far below this.
@@ -36,6 +37,9 @@ pub const DEMO_ONLY_ENTRY_LABEL: &str = "进入无识别伴练";
 /// Shown under the no-camera guidance when the companion mode is available.
 pub const DEMO_ONLY_ENTRY_HINT: &str =
     "也可以直接进入无识别伴练：3D 节拍 + 手动「完成本组」，训练记录不会包含姿态质量指标。";
+/// The companion mode starts on the workout screen; the station check and
+/// countdown are skipped by #30's mode.
+pub const DEMO_ONLY_ENTRY_SCREEN: Screen = Screen::WorkoutPreview;
 /// Button that re-runs enumeration without leaving the page.
 pub const REFRESH_DEVICES_LABEL: &str = "重新检测摄像头";
 /// Button that clears the persisted choice and uses the first camera.
@@ -231,8 +235,16 @@ fn stop_preview(mut runtime: ResMut<PoseRuntime>) {
 fn drive_preview(
     section: Res<SettingsSection>,
     session: Res<AppSession>,
+    state: Res<WorkoutState>,
     mut runtime: ResMut<PoseRuntime>,
 ) {
+    // Companion mode is manual and must not open the camera (#30).
+    if state.is_demo_only() {
+        if runtime.is_preview_only() {
+            runtime.stop();
+        }
+        return;
+    }
     if *section == SettingsSection::Camera {
         if !runtime.is_running() {
             runtime.set_device(session.camera_device_id().map(str::to_string));
@@ -318,6 +330,7 @@ fn sync_stats(runtime: Res<PoseRuntime>, mut texts: Query<&mut Text, With<Camera
 fn sync_notice(
     listing: Res<CameraListingResource>,
     session: Res<AppSession>,
+    runtime: Res<PoseRuntime>,
     mut texts: Query<(&mut Text, &mut TextColor), With<CameraPanelNoticeText>>,
     mut cards: Query<&mut Node, (With<NoCameraCard>, Without<CameraPanelNoticeText>)>,
 ) {
@@ -332,7 +345,11 @@ fn sync_notice(
             theme::TEXT_MUTED
         };
     }
-    let display = if shows_no_camera_card(&listing.0) {
+    // Also surface the entry when enumeration succeeded but the selected
+    // device cannot be opened (busy / permission / disconnected), so the
+    // degraded path is never a dead end.
+    let camera_failed = matches!(runtime.status().camera, CameraState::Failed(_));
+    let display = if shows_no_camera_card(&listing.0) || camera_failed {
         Display::Flex
     } else {
         Display::None
@@ -646,9 +663,10 @@ fn no_camera_card() -> impl Bundle {
     )
 }
 
-/// The degraded-path entry (acceptance #36-4). The button is wired to the
-/// companion-mode switch once the workout flow is initialised; until then the
-/// copy explains the fallback so the camera card is never a dead end.
+/// The degraded-path entry (acceptance #36-4): starts a fresh practice in the
+/// no-recognition companion mode from the current quick-start defaults. The
+/// demonstration and voice coach stay available; the workout flow never opens
+/// the camera in this mode (#30).
 fn demo_only_button() -> impl Bundle {
     (
         ui::button(
@@ -658,11 +676,12 @@ fn demo_only_button() -> impl Bundle {
             px(190),
         ),
         observe(
-            |_: On<PointerClick>, mut next_screen: ResMut<NextState<Screen>>| {
-                // Entering the station check keeps the demonstration and the
-                // voice coach available; the station panel exposes the same
-                // companion-mode entry with the current camera fault.
-                next_screen.set(Screen::StationCheck);
+            |_: On<PointerClick>,
+             mut launch: ResMut<WorkoutLaunch>,
+             session: Res<AppSession>,
+             mut next_screen: ResMut<NextState<Screen>>| {
+                launch.request_demo_only(session.quick_start());
+                next_screen.set(DEMO_ONLY_ENTRY_SCREEN);
             },
         ),
     )
@@ -786,6 +805,7 @@ mod tests {
     use crate::pose::devices::{CameraKind, DEMO_ONLY_REMINDER};
     use crate::session::AppSession;
     use raiden_domain::WorkoutPreferences;
+    use raiden_history::RecordMode;
     use raiden_pose::camera::CameraError;
     use raiden_store::{SessionSnapshot, SessionStore};
     use tempfile::tempdir;
@@ -881,9 +901,12 @@ mod tests {
         assert!(view.show_keypoints, "keypoints turned on");
         assert!(!view.show_reference_frame, "reference frame turned off");
         assert!(view.show_debug_metrics, "debug line turned on");
-
-        // The station and workout screens read this exact snapshot; the
+        // The station and workout screens read these exact accessors; the
         // settings page wrote the same session, so no restart is required.
+        assert!(!restarted.camera_mirror());
+        assert!(restarted.show_keypoints());
+        assert!(!restarted.show_reference_frame());
+        assert!(restarted.show_debug_metrics());
         let mut live = restarted;
         apply_toggle(&mut live, CameraToggle::Mirror);
         assert!(current_view(&live).mirror);
@@ -920,6 +943,14 @@ mod tests {
         assert!(!DEMO_ONLY_ENTRY_LABEL.trim().is_empty());
         assert!(DEMO_ONLY_ENTRY_HINT.contains("无识别伴练"));
         assert!(DEMO_ONLY_REMINDER.contains("3D"));
+    }
+
+    #[test]
+    fn the_no_camera_entry_queues_a_companion_practice() {
+        let mut launch = WorkoutLaunch::default();
+        launch.request_demo_only(session().quick_start());
+        assert_eq!(launch.pending_mode(), Some(RecordMode::DemoOnly));
+        assert_eq!(DEMO_ONLY_ENTRY_SCREEN, Screen::WorkoutPreview);
     }
 
     #[test]

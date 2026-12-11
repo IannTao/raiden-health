@@ -7,8 +7,11 @@ use bevy::picking::events::PointerClick;
 use bevy::prelude::*;
 use bevy::text::EditableText;
 use bevy::ui_widgets::{TextInput, observe};
-use raiden_history::{Feel, TrainingHistory, TrainingRecord, TrendReport, session_advice};
+use raiden_history::{
+    Feel, RecordMode, TrainingHistory, TrainingRecord, TrendReport, session_advice,
+};
 
+use crate::demo_only;
 use crate::history::{
     HistoryWrite, SummaryState, TrainingHistoryResource, format_local_timestamp, update_record,
 };
@@ -52,6 +55,7 @@ fn setup(
         return;
     };
     let write = summary.write.unwrap_or(HistoryWrite::Failed);
+    let demo_only = record.mode() == RecordMode::DemoOnly;
     let spec = raiden_exercise::ExerciseId::GobletSquat.spec();
     let session_trend = record.trend(spec);
     let history_summary = history.0.summary(spec);
@@ -74,7 +78,7 @@ fn setup(
                 SummaryBody,
             ))
             .with_children(|page| {
-                spawn_header(page);
+                spawn_header(page, demo_only);
                 page.spawn(Node {
                     width: percent(100),
                     flex_direction: FlexDirection::Row,
@@ -86,7 +90,15 @@ fn setup(
                     spawn_session_card(row, record);
                     spawn_history_card(row, &history.0, history_summary.sessions, write);
                 });
-                spawn_metric_row(page, record, session_trend);
+                if demo_only {
+                    page.spawn(ui::paragraph(
+                        demo_only::DEMO_ONLY_SUMMARY_NOTE,
+                        16.0,
+                        theme::TEXT_PRIMARY,
+                    ));
+                } else {
+                    spawn_metric_row(page, record, session_trend);
+                }
                 spawn_feel_card(page, record);
                 page.spawn(ui::paragraph(
                     session_advice(record.completed_sets(), record.total_sets()),
@@ -114,7 +126,7 @@ fn setup(
         });
 }
 
-fn spawn_header(parent: &mut ChildSpawnerCommands<'_>) {
+fn spawn_header(parent: &mut ChildSpawnerCommands<'_>, demo_only: bool) {
     parent
         .spawn(Node {
             width: percent(100),
@@ -132,6 +144,15 @@ fn spawn_header(parent: &mut ChildSpawnerCommands<'_>) {
                 children![
                     ui::text("RAIDEN HEALTH · 训练总结", 13.0, theme::ACCENT),
                     ui::text("本次训练结束", 32.0, theme::TEXT_PRIMARY),
+                    (ui::text(
+                        if demo_only {
+                            demo_only::DEMO_ONLY_BADGE
+                        } else {
+                            ""
+                        },
+                        14.0,
+                        theme::ACCENT,
+                    ),),
                 ],
             ));
             header.spawn((
@@ -168,8 +189,13 @@ fn spawn_session_card(parent: &mut ChildSpawnerCommands<'_>, record: &TrainingRe
             card.spawn(ui::text(record.sets_label(), 54.0, theme::TEXT_PRIMARY));
             card.spawn(ui::text(
                 format!(
-                    "共 {} 次有效次数 · 目标 {} 次/组",
+                    "共 {} 次{} · 目标 {} 次/组",
                     record.total_reps(),
+                    if record.mode() == RecordMode::DemoOnly {
+                        "完成次数"
+                    } else {
+                        "有效次数"
+                    },
                     record.target_reps()
                 ),
                 16.0,

@@ -12,6 +12,7 @@ use bevy::prelude::*;
 
 use crate::screens::Screen;
 use crate::session::AppSession;
+use crate::workout::WorkoutState;
 
 pub use worker::{CameraState, ModelState, Observation, PipelineStatus, PoseRuntime, PreviewFrame};
 
@@ -31,19 +32,46 @@ impl Plugin for PosePlugin {
             // the page must always release it, including when navigating to a
             // page that does not stop the pipeline on entry.
             .add_systems(OnExit(Screen::Settings), stop_pipeline)
-            // Mirroring is a live preference: changing it in the settings
-            // centre flips the current preview without a restart.
-            .add_systems(Update, sync_camera_mirror);
+            // Companion mode must never use the camera; mirroring is a live
+            // preference that flips the current preview without a restart.
+            .add_systems(
+                Update,
+                (stop_pipeline_in_companion_mode, sync_camera_mirror),
+            );
     }
 }
 
-fn start_pipeline(session: Res<AppSession>, mut runtime: ResMut<PoseRuntime>) {
+/// `demo_only` (#30) must never open or keep the camera: the companion is
+/// manual and its record carries no posture metrics. This also covers the
+/// screen-entry ordering where `prepare_*` initialises the flow after the
+/// pipeline's `OnEnter` system ran.
+fn stop_pipeline_in_companion_mode(state: Res<WorkoutState>, mut runtime: ResMut<PoseRuntime>) {
+    if state.is_demo_only() && runtime.is_running() {
+        runtime.stop();
+    }
+}
+
+fn start_pipeline(
+    session: Res<AppSession>,
+    state: Res<WorkoutState>,
+    mut runtime: ResMut<PoseRuntime>,
+) {
+    if state.is_demo_only() {
+        return;
+    }
     runtime.set_device(session.camera_device_id().map(str::to_string));
     runtime.set_mirror(session.camera_mirror());
     runtime.start();
 }
 
-fn start_pipeline_if_stopped(session: Res<AppSession>, mut runtime: ResMut<PoseRuntime>) {
+fn start_pipeline_if_stopped(
+    session: Res<AppSession>,
+    state: Res<WorkoutState>,
+    mut runtime: ResMut<PoseRuntime>,
+) {
+    if state.is_demo_only() {
+        return;
+    }
     runtime.set_device(session.camera_device_id().map(str::to_string));
     runtime.set_mirror(session.camera_mirror());
     runtime.start_if_stopped();
