@@ -1,8 +1,10 @@
 use bevy::prelude::*;
 
 mod demonstration;
+mod exercise_detail;
 mod history;
 mod home;
+mod plan;
 mod rest;
 mod safety_gate;
 mod shell;
@@ -27,6 +29,10 @@ pub enum Screen {
     History,
     /// Navigation skeleton for the settings feature (#34–#37 and #38).
     Settings,
+    /// Full-page 3D exercise detail opened from the plan page's action list
+    /// (#31). Immersive: the demonstration stage fills the page and the copy
+    /// panel sits on the right, so the shell is hidden.
+    ExerciseDetail,
     Demonstration,
     StationCheck,
     WorkoutPreview,
@@ -63,6 +69,7 @@ impl Screen {
             Self::History => Some(NavSection::History),
             Self::Settings => Some(NavSection::Settings),
             Self::SafetyGate
+            | Self::ExerciseDetail
             | Self::Demonstration
             | Self::StationCheck
             | Self::WorkoutPreview
@@ -75,14 +82,28 @@ impl Screen {
     pub const fn shows_shell(self) -> bool {
         self.nav_section().is_some()
     }
+
+    /// Whether this page shows the shared 3D demonstration stage (camera,
+    /// lighting, floor and animated character). Both pages reuse the same
+    /// `avatar` systems; only their UI and clock behaviour differ.
+    pub const fn shows_3d_stage(self) -> bool {
+        matches!(self, Self::ExerciseDetail | Self::Demonstration)
+    }
+}
+
+/// Run condition: the shared 3D stage systems are active.
+pub fn in_3d_stage(state: Res<State<Screen>>) -> bool {
+    state.get().shows_3d_stage()
 }
 
 pub fn plugin(app: &mut App) {
     safety_gate::plugin(app);
     home::plugin(app);
+    plan::plugin(app);
     history::plugin(app);
     skeleton::plugin(app);
     demonstration::plugin(app);
+    exercise_detail::plugin(app);
     station_check::plugin(app);
     workout_companion::plugin(app);
     workout_preview::plugin(app);
@@ -122,6 +143,7 @@ mod tests {
         }
         for screen in [
             Screen::SafetyGate,
+            Screen::ExerciseDetail,
             Screen::Demonstration,
             Screen::StationCheck,
             Screen::WorkoutPreview,
@@ -129,6 +151,25 @@ mod tests {
             Screen::Summary,
         ] {
             assert!(!screen.shows_shell(), "{screen:?}");
+        }
+    }
+
+    #[test]
+    fn only_the_two_3d_pages_share_the_demo_stage() {
+        assert!(Screen::Demonstration.shows_3d_stage());
+        assert!(Screen::ExerciseDetail.shows_3d_stage());
+        for screen in [
+            Screen::SafetyGate,
+            Screen::Home,
+            Screen::Plan,
+            Screen::History,
+            Screen::Settings,
+            Screen::StationCheck,
+            Screen::WorkoutPreview,
+            Screen::Rest,
+            Screen::Summary,
+        ] {
+            assert!(!screen.shows_3d_stage(), "{screen:?}");
         }
     }
 }

@@ -13,7 +13,7 @@ cargo deny --all-features check
 cargo machete
 ```
 
-结果：**405 passed / 0 failed / 3 ignored（34 个测试套件）**；fmt、clippy（`-D warnings`）、
+结果：**441 passed / 0 failed / 3 ignored（34 个测试套件）**；fmt、clippy（`-D warnings`）、
 `cargo deny`（advisories / bans / licenses / sources）与 `cargo machete` 全部通过。
 
 本票新增 19 个无窗口、无设备测试：
@@ -60,7 +60,7 @@ cargo machete
   区域显示「伴练小窗已关闭」，按钮变为「开启小窗」，大字 HUD、计数与训练流不受影响。
 
 字号选择说明：最初尝试 100 px 数字时，debug 构建的文本管线把跟练页压到 23–31 FPS，刚好
-触发性能守卫自动关窗；改为 72 px 后同一场景稳定在 49–68 FPS，既保留远距可读性，也给
+触发性能守卫自动关窗；改为 72 px 后同一场景稳定在 49–74 FPS，既保留远距可读性，也给
 「渲染 ≥30 FPS」留出余量。宽限期与阈值见 ADR-0012 的 #27 章节。
 
 ## GUI 短冒烟（15 秒）
@@ -76,8 +76,8 @@ $env:RAIDEN_START_SCREEN = "station"
 - 基准视频回放驱动站位自检与 3 秒自动倒数，约 6 秒后进入跟练页；不占用真实摄像头，
   不操作 owner 的鼠标键盘。
 - 日志确认「伴练小窗角色骨骼已就绪：已绑定 17 个关节」；15 秒内无 panic、无崩溃。
-- 同一窗口性能采样：`平滑 60 FPS · 采集 30.6 FPS · 姿态推理 30.6 FPS · 单帧 12 ms`，
-  随后 `平滑 68 FPS`；小窗保持开启，未触发自动关闭。
+- 同一窗口性能采样：`平滑 67–74 FPS · 采集 30.4–30.8 FPS · 姿态推理 30.4–30.8 FPS · 单帧 10–12 ms`；
+  小窗保持开启，未触发自动关闭。
 - 捕获方式为对应用窗口调用 `PrintWindow`（先声明 per-monitor DPI aware），因此截图只含
   `Raiden Health` 窗口本身。
 

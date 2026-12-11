@@ -14,26 +14,35 @@ use bevy::ecs::hierarchy::ChildSpawnerCommands;
 use bevy::picking::events::PointerClick;
 use bevy::picking::hover::Hovered;
 use bevy::prelude::*;
+use bevy::text::EditableText;
 use bevy::ui::InteractionDisabled;
-use bevy::ui_widgets::{Button, observe};
+use bevy::ui_widgets::{Button, TextInput, observe};
 use chrono::{Datelike, FixedOffset, NaiveDate};
 use raiden_exercise::ExerciseId;
-use raiden_history::TrainingHistory;
+use raiden_history::{Feel, RecordKey, TREND_WINDOW_SESSIONS, TrainingHistory, TrendPoint};
 use raiden_store::SessionStore;
 
-use crate::history::TrainingHistoryResource;
+use crate::history::{TrainingHistoryResource, now_unix_seconds, persist_history};
+use crate::history_export::{
+    EXPORT_CANCELLED, EXPORT_HINT, EXPORT_SAVED_PREFIX, ExportFormat, ExportPoll,
+    HistoryExportDialog, default_file_name, export_contents,
+};
 use crate::history_view::{
-    CALENDAR_HINT, COMPLETION_HINT, CalendarDay, DEMO_ONLY_NOTE, EMPTY_FILTER_COPY,
-    EMPTY_HISTORY_COPY, HistoryFilter, INTENSITY_LIGHT, INTENSITY_MEDIUM, INTENSITY_NONE,
-    INTENSITY_STRONG, MonthCalendar, PAGE_SESSION_GROUPS, PLAN_PROGRESS_HINT, PlanDayProgress,
-    RecordPage, SessionGroupView, SummaryStats, TimeRange, YearMonth, feel_label, filtered_records,
-    format_duration, format_timestamp, mode_label, month_calendar, page_records, plan_day_progress,
-    summarize,
+    CALENDAR_HINT, COMPLETION_HINT, CalendarDay, DELETE_CONFIRM_HINT, DELETE_CONFIRM_TITLE,
+    DELETE_MISSING, DELETE_SINGLE_MESSAGE, DEMO_ONLY_NOTE, EDIT_RECORD_MISSING, EMPTY_FILTER_COPY,
+    EMPTY_HISTORY_COPY, EXPORT_FAILED_PREFIX, FEEL_SAVED, FEEL_WRITE_FAILED, HistoryFilter,
+    INTENSITY_LIGHT, INTENSITY_MEDIUM, INTENSITY_NONE, INTENSITY_STRONG, MonthCalendar, NOTE_HINT,
+    NOTE_SAVED, NOTE_WRITE_FAILED, PAGE_SESSION_GROUPS, PLAN_PROGRESS_HINT, PlanDayProgress,
+    RECORD_DELETE_HINT, RECORD_MISSING, RECORD_SELECT_HINT, RecordPage, SessionGroupView,
+    SummaryStats, TREND_SELECT_HINT, TREND_WINDOW_HINT, TimeRange, YearMonth, delete_done,
+    delete_filtered_message, delete_write_failed, feel_label, filtered_records, format_duration,
+    format_timestamp, mode_label, month_calendar, page_records, percent_label, plan_day_progress,
+    record_detail, summarize, trend_empty_copy,
 };
 use crate::home_data;
 use crate::screens::{NavSection, Screen, shell};
 use crate::session::{AppSession, SessionStoreResource};
-use crate::{theme, ui};
+use crate::{font, theme, ui};
 
 /// Marker on the page root so a rebuild can despawn exactly this tree.
 #[derive(Component)]
@@ -63,7 +72,24 @@ struct PagePrev;
 #[derive(Component)]
 struct PageNext;
 
-/// Filter/month/page state of the history page.
+/// One destructive action waiting for its second confirmation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PendingDelete {
+    /// One record selected in the timeline or inspector.
+    Record(RecordKey),
+    /// Every record the current filter matches, with that count frozen when
+    /// the button was pressed.
+    Filtered { count: usize },
+}
+
+/// One page-level status line (delete/export results).
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct PageNotice {
+    text: String,
+    failed: bool,
+}
+
+/// Filter/month/page/selection state of the history page.
 #[derive(Resource, Debug)]
 struct HistoryPageState {
     today: NaiveDate,
@@ -73,6 +99,12 @@ struct HistoryPageState {
     page: usize,
     /// Training-day counts of the plans still present in `plans.json`.
     plan_day_totals: BTreeMap<String, usize>,
+    /// Record currently shown in the drill-down inspector.
+    selected: Option<RecordKey>,
+    /// Destructive action waiting for its second confirmation.
+    pending_delete: Option<PendingDelete>,
+    /// Latest delete/export result, shown above the filter bar.
+    notice: Option<PageNotice>,
 }
 
 impl Default for HistoryPageState {
@@ -85,6 +117,9 @@ impl Default for HistoryPageState {
             month: YearMonth::of(today),
             page: 0,
             plan_day_totals: BTreeMap::new(),
+            selected: None,
+            pending_delete: None,
+            notice: None,
         }
     }
 }
@@ -93,19 +128,49 @@ impl Default for HistoryPageState {
 #[derive(Resource, Default)]
 struct HistoryRebuild(bool);
 
+/// Latest note-save result shown under the inspector's text input.
+#[derive(Resource, Default)]
+struct HistoryNoteStatus {
+    text: Option<String>,
+    failed: bool,
+}
+
+/// Marker on the inspector's note-save status line.
+#[derive(Component)]
+struct HistoryNoteStatusText;
+
+/// Marker on the inspector's note text input.
+#[derive(Component)]
+struct HistoryNoteInput;
+
+/// Marker on the "close notice" action.
+#[derive(Component)]
+struct CloseNotice;
+
 pub fn plugin(app: &mut App) {
     app.init_resource::<HistoryPageState>()
         .init_resource::<HistoryRebuild>()
+        .init_resource::<HistoryNoteStatus>()
+        .init_resource::<HistoryExportDialog>()
         .add_systems(OnEnter(Screen::History), setup)
-        .add_systems(Update, rebuild_if_dirty.run_if(in_state(Screen::History)));
+        .add_systems(
+            Update,
+            (rebuild_if_dirty, poll_export, sync_note_status, save_note)
+                .run_if(in_state(Screen::History)),
+        );
 }
 
+#[allow(
+    clippy::too_many_arguments,
+    reason = "Bevy OnEnter setup receives one resource per page concern"
+)]
 fn setup(
     mut commands: Commands,
     session: Res<AppSession>,
     history: Res<TrainingHistoryResource>,
     store: Res<SessionStoreResource>,
     mut state: ResMut<HistoryPageState>,
+    mut note_status: ResMut<HistoryNoteStatus>,
     mut dirty: ResMut<HistoryRebuild>,
     mut next_screen: ResMut<NextState<Screen>>,
 ) {
@@ -121,7 +186,11 @@ fn setup(
         month: YearMonth::of(today),
         page: 0,
         plan_day_totals: plan_day_totals(&store.0),
+        selected: None,
+        pending_delete: None,
+        notice: None,
     };
+    *note_status = HistoryNoteStatus::default();
     dirty.0 = false;
     spawn_history_page(&mut commands, &history.0, &state);
     info!(
@@ -172,11 +241,48 @@ fn spawn_history_page(
 
     let root = shell::spawn_page(commands, NavSection::History, Screen::History, |content| {
         content.spawn(header(&state.filter));
-        spawn_filter_bar(content, &state.filter);
-        spawn_summary_card(content, &stats, &state.filter);
-        spawn_plan_progress_card(content, &progress);
-        spawn_calendar_card(content, &calendar, &state.filter);
-        spawn_timeline_card(content, &page, state.offset, history_empty);
+        if let Some(notice) = &state.notice {
+            spawn_notice(content, notice);
+        }
+        spawn_filter_bar(content, &state.filter, filtered.len());
+        if state.pending_delete.is_some() {
+            spawn_delete_confirm(content, state);
+        }
+        content
+            .spawn(Node {
+                width: percent(100),
+                flex_direction: FlexDirection::Row,
+                align_items: AlignItems::Stretch,
+                column_gap: px(18),
+                ..default()
+            })
+            .with_children(|row| {
+                row.spawn(Node {
+                    flex_grow: 1.0,
+                    flex_basis: px(0.0),
+                    min_width: px(0.0),
+                    flex_direction: FlexDirection::Column,
+                    row_gap: px(18),
+                    ..default()
+                })
+                .with_children(|main| {
+                    spawn_summary_card(main, &stats, &state.filter);
+                    spawn_trend_card(main, history, &state.filter, state.offset);
+                    spawn_plan_progress_card(main, &progress);
+                    spawn_calendar_card(main, &calendar, &state.filter);
+                    spawn_timeline_card(main, &page, state.offset, history_empty, state.selected);
+                });
+                row.spawn(Node {
+                    width: px(342),
+                    flex_shrink: 0.0,
+                    flex_direction: FlexDirection::Column,
+                    row_gap: px(18),
+                    ..default()
+                })
+                .with_children(|side| {
+                    spawn_detail_card(side, history, state);
+                });
+            });
         content.spawn((
             ui::text(
                 "记录只保存在本机，不设条数上限；时间轴每次只展示一页训练日。",
@@ -191,6 +297,642 @@ fn spawn_history_page(
         ));
     });
     commands.entity(root).insert(HistoryPageRoot);
+}
+
+fn spawn_notice(parent: &mut ChildSpawnerCommands<'_>, notice: &PageNotice) {
+    let color = if notice.failed {
+        theme::DANGER
+    } else {
+        theme::ACCENT
+    };
+    parent
+        .spawn((
+            Node {
+                width: percent(100),
+                justify_content: JustifyContent::SpaceBetween,
+                align_items: AlignItems::Center,
+                column_gap: px(12),
+                padding: UiRect::axes(px(16), px(10)),
+                border: UiRect::all(px(1)),
+                border_radius: BorderRadius::all(px(12)),
+                ..default()
+            },
+            BackgroundColor(theme::SURFACE_ALT),
+            BorderColor::all(color),
+        ))
+        .with_children(|row| {
+            row.spawn((
+                ui::text(notice.text.clone(), 14.0, color),
+                TextLayout::new(Justify::Left, LineBreak::AnyCharacter),
+            ));
+            row.spawn((
+                ui::button("知道了", 12.5, ui::ButtonPalette::secondary(), px(92)),
+                CloseNotice,
+            ))
+            .observe(
+                |_: On<PointerClick>,
+                 mut state: ResMut<HistoryPageState>,
+                 mut dirty: ResMut<HistoryRebuild>| {
+                    state.notice = None;
+                    dirty.0 = true;
+                },
+            );
+        });
+}
+
+fn spawn_delete_confirm(parent: &mut ChildSpawnerCommands<'_>, state: &HistoryPageState) {
+    let Some(pending) = state.pending_delete else {
+        return;
+    };
+    let message = match pending {
+        PendingDelete::Record(_) => DELETE_SINGLE_MESSAGE.to_string(),
+        PendingDelete::Filtered { count } => delete_filtered_message(count),
+    };
+    parent
+        .spawn((
+            Node {
+                width: percent(100),
+                flex_direction: FlexDirection::Column,
+                row_gap: px(10),
+                padding: UiRect::all(px(18)),
+                border: UiRect::all(px(1)),
+                border_radius: BorderRadius::all(px(14)),
+                ..default()
+            },
+            BackgroundColor(theme::WARNING_SURFACE),
+            BorderColor::all(theme::WARNING),
+        ))
+        .with_children(|card| {
+            card.spawn(ui::text(DELETE_CONFIRM_TITLE, 18.0, theme::WARNING));
+            card.spawn(ui::paragraph(
+                format!("{message} {DELETE_CONFIRM_HINT}"),
+                14.0,
+                theme::TEXT_PRIMARY,
+            ));
+            card.spawn(Node {
+                flex_direction: FlexDirection::Row,
+                column_gap: px(8),
+                ..default()
+            })
+            .with_children(|row| {
+                row.spawn(ui::button("确认删除", 13.5, danger_palette(), px(120)))
+                    .observe(
+                        |_: On<PointerClick>,
+                         mut history: ResMut<TrainingHistoryResource>,
+                         store: Res<SessionStoreResource>,
+                         mut state: ResMut<HistoryPageState>,
+                         mut dirty: ResMut<HistoryRebuild>| {
+                            let Some(pending) = state.pending_delete.take() else {
+                                return;
+                            };
+                            let removed = match pending {
+                                PendingDelete::Record(key) => usize::from(history.0.remove(key)),
+                                PendingDelete::Filtered { .. } => {
+                                    let filter = state.filter;
+                                    let today = state.today;
+                                    let offset = state.offset;
+                                    history.0.remove_where(|record| {
+                                        filter.matches(record, today, offset)
+                                    })
+                                }
+                            };
+                            if removed == 0 {
+                                state.notice = Some(PageNotice {
+                                    text: DELETE_MISSING.to_string(),
+                                    failed: false,
+                                });
+                                dirty.0 = true;
+                                return;
+                            }
+                            state.selected = None;
+                            let write = persist_history(&history.0, &store);
+                            let text = if write.is_failure() {
+                                delete_write_failed(removed)
+                            } else {
+                                delete_done(removed)
+                            };
+                            state.notice = Some(PageNotice {
+                                text,
+                                failed: write.is_failure(),
+                            });
+                            dirty.0 = true;
+                        },
+                    );
+                row.spawn(ui::button(
+                    "取消",
+                    13.5,
+                    ui::ButtonPalette::secondary(),
+                    px(100),
+                ))
+                .observe(
+                    |_: On<PointerClick>,
+                     mut state: ResMut<HistoryPageState>,
+                     mut dirty: ResMut<HistoryRebuild>| {
+                        state.pending_delete = None;
+                        dirty.0 = true;
+                    },
+                );
+            });
+        });
+}
+
+fn spawn_trend_card(
+    parent: &mut ChildSpawnerCommands<'_>,
+    history: &TrainingHistory,
+    filter: &HistoryFilter,
+    offset: FixedOffset,
+) {
+    parent.spawn(card()).with_children(|card| {
+        card.spawn((
+            Node {
+                width: percent(100),
+                justify_content: JustifyContent::SpaceBetween,
+                align_items: AlignItems::Center,
+                ..default()
+            },
+            children![
+                ui::text("按动作趋势", 20.0, theme::TEXT_PRIMARY),
+                (
+                    Node {
+                        padding: UiRect::axes(px(10), px(4)),
+                        border_radius: BorderRadius::all(px(999)),
+                        ..default()
+                    },
+                    BackgroundColor(theme::SURFACE_ALT),
+                    children![ui::text(
+                        format!("最近 {TREND_WINDOW_SESSIONS} 次"),
+                        12.0,
+                        theme::ACCENT
+                    )],
+                ),
+            ],
+        ));
+        let Some(exercise) = filter.exercise else {
+            card.spawn(ui::paragraph(TREND_SELECT_HINT, 14.0, theme::TEXT_MUTED));
+            return;
+        };
+        let spec = exercise.spec();
+        let trend = history.exercise_trend(spec);
+        if let Some(copy) = trend_empty_copy(&trend) {
+            card.spawn(ui::paragraph(copy, 14.0, theme::TEXT_MUTED));
+        } else {
+            card.spawn(ui::text(
+                format!("{} · 姿态评估 {} 次", spec.name_zh, trend.assessed_sessions),
+                13.5,
+                theme::TEXT_MUTED,
+            ));
+            for index in 0..spec.metrics.len() {
+                card.spawn(Node {
+                    width: percent(100),
+                    flex_direction: FlexDirection::Column,
+                    row_gap: px(6),
+                    padding: UiRect::vertical(px(6)),
+                    ..default()
+                })
+                .with_children(|row| {
+                    row.spawn((
+                        Node {
+                            width: percent(100),
+                            justify_content: JustifyContent::SpaceBetween,
+                            align_items: AlignItems::Center,
+                            column_gap: px(8),
+                            ..default()
+                        },
+                        children![
+                            ui::text(
+                                trend.trends.text_for(spec, index),
+                                13.5,
+                                theme::TEXT_PRIMARY
+                            ),
+                            ui::text(
+                                format!("平均 {}", percent_label(trend.averages.values[index])),
+                                12.5,
+                                theme::ACCENT,
+                            ),
+                        ],
+                    ));
+                    spawn_sparkline(row, &trend.points, index);
+                    if index == 2 {
+                        row.spawn(ui::text(
+                            format!(
+                                "平均下放 {:.1} 秒 · 起身 {:.1} 秒",
+                                trend.averages.average_phase_seconds[0],
+                                trend.averages.average_phase_seconds[1]
+                            ),
+                            12.0,
+                            theme::TEXT_FAINT,
+                        ));
+                    }
+                });
+            }
+        }
+        if trend.demo_only_sessions > 0 {
+            card.spawn(ui::paragraph(
+                format!(
+                    "另有 {} 次无识别伴练记录未进入趋势。",
+                    trend.demo_only_sessions
+                ),
+                12.5,
+                theme::WARNING,
+            ));
+        }
+        if let (Some(first), Some(last)) = (trend.points.first(), trend.points.last()) {
+            card.spawn(ui::text(
+                format!(
+                    "{} → {} · 每个点是一次练习的等权平均",
+                    format_timestamp(first.finished_at_unix_seconds, offset),
+                    format_timestamp(last.finished_at_unix_seconds, offset)
+                ),
+                12.0,
+                theme::TEXT_FAINT,
+            ));
+        }
+        card.spawn(ui::paragraph(TREND_WINDOW_HINT, 12.5, theme::TEXT_FAINT));
+    });
+}
+
+fn spawn_sparkline(
+    parent: &mut ChildSpawnerCommands<'_>,
+    points: &[TrendPoint],
+    metric_index: usize,
+) {
+    parent
+        .spawn(Node {
+            width: percent(100),
+            height: px(46),
+            flex_direction: FlexDirection::Row,
+            align_items: AlignItems::End,
+            column_gap: px(2),
+            padding: UiRect::vertical(px(2)),
+            border_radius: BorderRadius::all(px(8)),
+            ..default()
+        })
+        .with_children(|row| {
+            for point in points {
+                let value = point.values[metric_index].clamp(0.0, 1.0);
+                row.spawn((
+                    Node {
+                        flex_grow: 1.0,
+                        flex_basis: px(0.0),
+                        height: percent(value * 100.0),
+                        min_height: px(2),
+                        border_radius: BorderRadius::all(px(2)),
+                        ..default()
+                    },
+                    BackgroundColor(theme::ACCENT_DARK),
+                ));
+            }
+        });
+}
+
+fn spawn_detail_card(
+    parent: &mut ChildSpawnerCommands<'_>,
+    history: &TrainingHistory,
+    state: &HistoryPageState,
+) {
+    parent.spawn(card()).with_children(|card| {
+        card.spawn((
+            Node {
+                width: percent(100),
+                justify_content: JustifyContent::SpaceBetween,
+                align_items: AlignItems::Center,
+                ..default()
+            },
+            children![
+                ui::text("记录详情", 20.0, theme::TEXT_PRIMARY),
+                ui::text("本机", 12.0, theme::ACCENT),
+            ],
+        ));
+        let Some(key) = state.selected else {
+            card.spawn(ui::paragraph(RECORD_SELECT_HINT, 13.5, theme::TEXT_MUTED));
+            return;
+        };
+        let Some(record) = history.find(key) else {
+            card.spawn(ui::paragraph(RECORD_MISSING, 13.5, theme::TEXT_MUTED));
+            return;
+        };
+        let detail = record_detail(record);
+        card.spawn((
+            Node {
+                width: percent(100),
+                justify_content: JustifyContent::SpaceBetween,
+                align_items: AlignItems::Center,
+                column_gap: px(8),
+                ..default()
+            },
+            children![
+                ui::text(detail.exercise_name, 18.0, theme::TEXT_PRIMARY),
+                badge(
+                    mode_label(record.mode()),
+                    if detail.has_metrics {
+                        theme::ACCENT
+                    } else {
+                        theme::WARNING
+                    },
+                    theme::SURFACE_ALT,
+                ),
+            ],
+        ));
+        card.spawn(ui::text(
+            format_timestamp(record.finished_at_unix_seconds(), state.offset),
+            13.0,
+            theme::ACCENT,
+        ));
+        card.spawn(ui::text(
+            format!(
+                "{} · 训练 {}",
+                record.sets_label(),
+                format_duration(record.duration_seconds())
+            ),
+            13.0,
+            theme::TEXT_MUTED,
+        ));
+        if let Some(plan) = record.plan() {
+            card.spawn(ui::text(
+                crate::history_view::plan_label(plan),
+                12.5,
+                theme::TEXT_MUTED,
+            ));
+        }
+        if let Some(note) = detail.demo_note {
+            card.spawn(ui::paragraph(note, 12.5, theme::WARNING));
+        }
+        card.spawn(ui::divider());
+        card.spawn(ui::text("逐组指标", 15.0, theme::TEXT_PRIMARY));
+        for set in &detail.sets {
+            card.spawn(Node {
+                width: percent(100),
+                flex_direction: FlexDirection::Column,
+                row_gap: px(4),
+                padding: UiRect::vertical(px(5)),
+                ..default()
+            })
+            .with_children(|row| {
+                row.spawn(ui::text(
+                    format!(
+                        "第 {} 组 · 目标 {} 次 · 完成 {} 次",
+                        set.set_number, set.target_reps, set.reps
+                    ),
+                    12.5,
+                    theme::TEXT_MUTED,
+                ));
+                if set.has_metrics {
+                    row.spawn(ui::text(
+                        set.metrics_label.clone(),
+                        13.0,
+                        theme::TEXT_PRIMARY,
+                    ));
+                    row.spawn(ui::paragraph(set.advice.clone(), 12.0, theme::TEXT_FAINT));
+                }
+            });
+        }
+        if detail.has_metrics {
+            card.spawn(ui::divider());
+            card.spawn(ui::text("本次练习趋势", 15.0, theme::TEXT_PRIMARY));
+            for line in &detail.metric_trend_lines {
+                card.spawn(ui::text(line.clone(), 12.5, theme::TEXT_MUTED));
+            }
+        }
+        card.spawn(ui::divider());
+        card.spawn(ui::paragraph(
+            detail.session_advice,
+            13.5,
+            theme::TEXT_PRIMARY,
+        ));
+
+        card.spawn(ui::text("体感", 13.0, theme::TEXT_MUTED));
+        card.spawn(Node {
+            width: percent(100),
+            flex_direction: FlexDirection::Row,
+            flex_wrap: FlexWrap::Wrap,
+            column_gap: px(6),
+            row_gap: px(6),
+            ..default()
+        })
+        .with_children(|row| {
+            for (feel, label) in [
+                (Feel::Easy, "较轻松"),
+                (Feel::Good, "刚刚好"),
+                (Feel::Hard, "略吃力"),
+            ] {
+                row.spawn(ui::button(
+                    label,
+                    12.5,
+                    selected_palette(record.feel() == Some(feel)),
+                    px(88),
+                ))
+                .observe(
+                    move |_: On<PointerClick>,
+                          mut history: ResMut<TrainingHistoryResource>,
+                          store: Res<SessionStoreResource>,
+                          mut state: ResMut<HistoryPageState>,
+                          mut dirty: ResMut<HistoryRebuild>| {
+                        if let Some(key) = state.selected {
+                            state.notice =
+                                Some(apply_feel(&mut history.0, &store, key, Some(feel)));
+                            dirty.0 = true;
+                        }
+                    },
+                );
+            }
+            row.spawn(ui::button(
+                "清除",
+                12.5,
+                ui::ButtonPalette::secondary(),
+                px(88),
+            ))
+            .observe(
+                |_: On<PointerClick>,
+                 mut history: ResMut<TrainingHistoryResource>,
+                 store: Res<SessionStoreResource>,
+                 mut state: ResMut<HistoryPageState>,
+                 mut dirty: ResMut<HistoryRebuild>| {
+                    if let Some(key) = state.selected {
+                        state.notice = Some(apply_feel(&mut history.0, &store, key, None));
+                        dirty.0 = true;
+                    }
+                },
+            );
+        });
+
+        card.spawn(ui::text("个人备注（可选）", 13.0, theme::TEXT_MUTED));
+        card.spawn((
+            Node {
+                width: percent(100),
+                min_height: px(48),
+                padding: UiRect::axes(px(12), px(10)),
+                border: UiRect::all(px(1)),
+                border_radius: BorderRadius::all(px(10)),
+                ..default()
+            },
+            BackgroundColor(theme::SURFACE_ALT),
+            BorderColor::all(theme::SURFACE_BORDER),
+            TextInput,
+            EditableText::new(record.note().unwrap_or("")),
+            TextFont {
+                font: font::ui_font(),
+                font_size: FontSize::Px(14.0),
+                ..default()
+            },
+            TextColor(theme::TEXT_PRIMARY),
+            TextLayout::new(Justify::Left, LineBreak::AnyCharacter),
+            HistoryNoteInput,
+        ));
+        card.spawn((
+            ui::text(NOTE_HINT, 12.0, theme::TEXT_FAINT),
+            HistoryNoteStatusText,
+        ));
+
+        card.spawn(ui::divider());
+        card.spawn(ui::paragraph(RECORD_DELETE_HINT, 11.5, theme::TEXT_FAINT));
+        card.spawn(ui::button(
+            "删除这条记录",
+            13.0,
+            danger_palette(),
+            percent(100),
+        ))
+        .observe(
+            move |_: On<PointerClick>,
+                  mut state: ResMut<HistoryPageState>,
+                  mut dirty: ResMut<HistoryRebuild>| {
+                state.pending_delete = Some(PendingDelete::Record(key));
+                dirty.0 = true;
+            },
+        );
+    });
+}
+
+fn apply_feel(
+    history: &mut TrainingHistory,
+    store: &SessionStoreResource,
+    key: RecordKey,
+    feel: Option<Feel>,
+) -> PageNotice {
+    let Some(mut record) = history.find(key).cloned() else {
+        return PageNotice {
+            text: RECORD_MISSING.to_string(),
+            failed: true,
+        };
+    };
+    record.set_feel(feel);
+    if !history.replace(record) {
+        return PageNotice {
+            text: EDIT_RECORD_MISSING.to_string(),
+            failed: true,
+        };
+    }
+    let write = persist_history(history, store);
+    PageNotice {
+        text: if write.is_failure() {
+            FEEL_WRITE_FAILED.to_string()
+        } else {
+            FEEL_SAVED.to_string()
+        },
+        failed: write.is_failure(),
+    }
+}
+
+fn poll_export(
+    mut dialog: ResMut<HistoryExportDialog>,
+    mut state: ResMut<HistoryPageState>,
+    mut dirty: ResMut<HistoryRebuild>,
+) {
+    let ExportPoll::Finished(result) = dialog.poll() else {
+        return;
+    };
+    let notice = match result {
+        crate::history_export::ExportDialogResult::Saved(path) => PageNotice {
+            text: format!("{EXPORT_SAVED_PREFIX} {}", path.display()),
+            failed: false,
+        },
+        crate::history_export::ExportDialogResult::Cancelled => PageNotice {
+            text: EXPORT_CANCELLED.to_string(),
+            failed: false,
+        },
+        crate::history_export::ExportDialogResult::Failed(message) => PageNotice {
+            text: format!("{EXPORT_FAILED_PREFIX}{message}"),
+            failed: true,
+        },
+    };
+    state.notice = Some(notice);
+    dirty.0 = true;
+}
+
+/// Persists the note after a short idle pause instead of on every keystroke,
+/// exactly like the summary page, so the input keeps focus while typing.
+fn save_note(
+    time: Res<Time>,
+    mut history: ResMut<TrainingHistoryResource>,
+    store: Res<SessionStoreResource>,
+    state: Res<HistoryPageState>,
+    mut status: ResMut<HistoryNoteStatus>,
+    input: Query<&EditableText, With<HistoryNoteInput>>,
+    mut pending: Local<(String, f32)>,
+) {
+    let Ok(editable) = input.single() else {
+        pending.1 = 0.0;
+        return;
+    };
+    let Some(key) = state.selected else {
+        return;
+    };
+    let Some(record) = history.0.find(key).cloned() else {
+        return;
+    };
+    let text = editable.value().to_string();
+    if record.note().unwrap_or("") == text.trim() {
+        pending.1 = 0.0;
+        return;
+    }
+    if pending.0 != text {
+        pending.0 = text.clone();
+        pending.1 = 0.0;
+    }
+    pending.1 += time.delta_secs();
+    if pending.1 < 0.6 {
+        return;
+    }
+    let mut edited = record;
+    edited.set_note(Some(text));
+    let replaced = history.0.replace(edited);
+    let write = persist_history(&history.0, &store);
+    status.text = Some(if !replaced {
+        EDIT_RECORD_MISSING.to_string()
+    } else if write.is_failure() {
+        NOTE_WRITE_FAILED.to_string()
+    } else {
+        NOTE_SAVED.to_string()
+    });
+    status.failed = !replaced || write.is_failure();
+    pending.1 = 0.0;
+}
+
+fn sync_note_status(
+    status: Res<HistoryNoteStatus>,
+    mut texts: Query<(&mut Text, &mut TextColor), With<HistoryNoteStatusText>>,
+) {
+    let message = status.text.as_deref().unwrap_or(NOTE_HINT);
+    let color = if status.failed {
+        theme::DANGER
+    } else {
+        theme::TEXT_FAINT
+    };
+    for (mut text, mut text_color) in &mut texts {
+        if text.as_str() != message {
+            **text = message.to_string();
+        }
+        text_color.0 = color;
+    }
+}
+
+fn danger_palette() -> ui::ButtonPalette {
+    ui::ButtonPalette {
+        normal: theme::SURFACE_ALT,
+        hovered: Color::srgb(0.180, 0.110, 0.110),
+        pressed: theme::SURFACE_BORDER,
+        border: theme::DANGER,
+        text: theme::DANGER,
+    }
 }
 
 fn header(filter: &HistoryFilter) -> impl Bundle {
@@ -271,7 +1013,17 @@ fn selected_palette(selected: bool) -> ui::ButtonPalette {
     }
 }
 
-fn spawn_filter_bar(parent: &mut ChildSpawnerCommands<'_>, filter: &HistoryFilter) {
+fn clear_scope(state: &mut HistoryPageState) {
+    state.page = 0;
+    state.selected = None;
+    state.pending_delete = None;
+}
+
+fn spawn_filter_bar(
+    parent: &mut ChildSpawnerCommands<'_>,
+    filter: &HistoryFilter,
+    filtered_count: usize,
+) {
     parent.spawn(card()).with_children(|card| {
         card.spawn((
             Node {
@@ -299,7 +1051,7 @@ fn spawn_filter_bar(parent: &mut ChildSpawnerCommands<'_>, filter: &HistoryFilte
                           mut state: ResMut<HistoryPageState>,
                           mut dirty: ResMut<HistoryRebuild>| {
                         state.filter.select_range(range);
-                        state.page = 0;
+                        clear_scope(&mut state);
                         dirty.0 = true;
                     },
                 );
@@ -322,7 +1074,7 @@ fn spawn_filter_bar(parent: &mut ChildSpawnerCommands<'_>, filter: &HistoryFilte
                  mut state: ResMut<HistoryPageState>,
                  mut dirty: ResMut<HistoryRebuild>| {
                     state.filter.select_exercise(None);
-                    state.page = 0;
+                    clear_scope(&mut state);
                     dirty.0 = true;
                 },
             );
@@ -342,7 +1094,7 @@ fn spawn_filter_bar(parent: &mut ChildSpawnerCommands<'_>, filter: &HistoryFilte
                           mut state: ResMut<HistoryPageState>,
                           mut dirty: ResMut<HistoryRebuild>| {
                         state.filter.select_exercise(Some(exercise));
-                        state.page = 0;
+                        clear_scope(&mut state);
                         dirty.0 = true;
                     },
                 );
@@ -384,11 +1136,87 @@ fn spawn_filter_bar(parent: &mut ChildSpawnerCommands<'_>, filter: &HistoryFilte
                  mut state: ResMut<HistoryPageState>,
                  mut dirty: ResMut<HistoryRebuild>| {
                     state.filter.day = None;
-                    state.page = 0;
+                    clear_scope(&mut state);
                     dirty.0 = true;
                 },
             );
         }
+
+        card.spawn(ui::divider());
+        card.spawn((
+            Node {
+                width: percent(100),
+                justify_content: JustifyContent::SpaceBetween,
+                align_items: AlignItems::Center,
+                flex_wrap: FlexWrap::Wrap,
+                column_gap: px(10),
+                row_gap: px(8),
+                ..default()
+            },
+            children![ui::text(
+                format!("当前筛选 {filtered_count} 条记录"),
+                14.0,
+                theme::TEXT_MUTED,
+            )],
+        ));
+        card.spawn(Node {
+            width: percent(100),
+            flex_direction: FlexDirection::Row,
+            flex_wrap: FlexWrap::Wrap,
+            column_gap: px(8),
+            row_gap: px(8),
+            ..default()
+        })
+        .with_children(|row| {
+            for format in ExportFormat::ALL {
+                let mut button = row.spawn((ui::button(
+                    format.label_zh(),
+                    13.0,
+                    ui::ButtonPalette::secondary(),
+                    px(120),
+                ),));
+                if filtered_count == 0 {
+                    button.insert(InteractionDisabled);
+                }
+                button.observe(
+                    move |_: On<PointerClick>,
+                          page: Res<HistoryPageState>,
+                          history: Res<TrainingHistoryResource>,
+                          mut dialog: ResMut<HistoryExportDialog>| {
+                        let filtered =
+                            filtered_records(&history.0, &page.filter, page.today, page.offset);
+                        if filtered.is_empty() {
+                            return;
+                        }
+                        let contents =
+                            export_contents(format, &filtered, page.offset, now_unix_seconds());
+                        let name = default_file_name(format, page.today, &page.filter);
+                        dialog.open(format, name, contents);
+                    },
+                );
+            }
+            let mut delete =
+                row.spawn((ui::button("删除当前筛选", 13.0, danger_palette(), px(140)),));
+            if filtered_count == 0 {
+                delete.insert(InteractionDisabled);
+            }
+            delete.observe(
+                |_: On<PointerClick>,
+                 history: Res<TrainingHistoryResource>,
+                 mut state: ResMut<HistoryPageState>,
+                 mut dirty: ResMut<HistoryRebuild>| {
+                    let count =
+                        filtered_records(&history.0, &state.filter, state.today, state.offset)
+                            .len();
+                    if count == 0 {
+                        return;
+                    }
+                    state.pending_delete = Some(PendingDelete::Filtered { count });
+                    dirty.0 = true;
+                },
+            );
+        });
+        card.spawn(ui::paragraph(EXPORT_HINT, 12.5, theme::TEXT_FAINT));
     });
 }
 
@@ -561,6 +1389,8 @@ fn spawn_calendar_card(
                          mut dirty: ResMut<HistoryRebuild>| {
                             state.month = state.month.shift(-1);
                             state.filter.day = None;
+                            state.selected = None;
+                            state.pending_delete = None;
                             dirty.0 = true;
                         },
                     ),
@@ -586,6 +1416,8 @@ fn spawn_calendar_card(
                          mut dirty: ResMut<HistoryRebuild>| {
                             state.month = state.month.shift(1);
                             state.filter.day = None;
+                            state.selected = None;
+                            state.pending_delete = None;
                             dirty.0 = true;
                         },
                     ),
@@ -648,6 +1480,8 @@ fn spawn_calendar_card(
                                       mut dirty: ResMut<HistoryRebuild>| {
                                     state.filter.toggle_day(day.date);
                                     state.page = 0;
+                                    state.selected = None;
+                                    state.pending_delete = None;
                                     dirty.0 = true;
                                 },
                             );
@@ -734,6 +1568,7 @@ fn spawn_timeline_card(
     page: &RecordPage<'_>,
     offset: FixedOffset,
     history_empty: bool,
+    selected: Option<RecordKey>,
 ) {
     parent.spawn(card()).with_children(|card| {
         card.spawn((
@@ -775,7 +1610,7 @@ fn spawn_timeline_card(
         }
 
         for group in page.groups() {
-            spawn_group_card(card, group, offset);
+            spawn_group_card(card, group, offset, selected);
         }
 
         card.spawn(ui::divider());
@@ -845,6 +1680,7 @@ fn spawn_group_card(
     parent: &mut ChildSpawnerCommands<'_>,
     group: &SessionGroupView<'_>,
     offset: FixedOffset,
+    selected: Option<RecordKey>,
 ) {
     parent
         .spawn((
@@ -943,6 +1779,46 @@ fn spawn_group_card(
                             theme::TEXT_FAINT,
                             theme::SURFACE,
                         ));
+                    });
+                    let key = record.key();
+                    let is_selected = selected == Some(key);
+                    line.spawn(Node {
+                        width: percent(100),
+                        flex_direction: FlexDirection::Row,
+                        align_items: AlignItems::Center,
+                        column_gap: px(8),
+                        flex_wrap: FlexWrap::Wrap,
+                        row_gap: px(6),
+                        ..default()
+                    })
+                    .with_children(|actions| {
+                        actions
+                            .spawn(ui::button(
+                                "查看详情",
+                                12.0,
+                                selected_palette(is_selected),
+                                px(96),
+                            ))
+                            .observe(
+                                move |_: On<PointerClick>,
+                                      mut state: ResMut<HistoryPageState>,
+                                      mut dirty: ResMut<HistoryRebuild>| {
+                                    state.selected = Some(key);
+                                    state.pending_delete = None;
+                                    dirty.0 = true;
+                                },
+                            );
+                        actions
+                            .spawn(ui::button("删除", 12.0, danger_palette(), px(72)))
+                            .observe(
+                                move |_: On<PointerClick>,
+                                      mut state: ResMut<HistoryPageState>,
+                                      mut dirty: ResMut<HistoryRebuild>| {
+                                    state.pending_delete = Some(PendingDelete::Record(key));
+                                    state.notice = None;
+                                    dirty.0 = true;
+                                },
+                            );
                     });
                 });
             }

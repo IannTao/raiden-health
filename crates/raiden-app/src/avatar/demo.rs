@@ -195,6 +195,19 @@ impl DemoTimeline {
         false
     }
 
+    /// Advances a looping timeline and restarts it at zero when it completes,
+    /// keeping the playback speed. Returns `true` on the wrap.
+    ///
+    /// The 3D exercise detail loops the squat cycle this way; pausing still
+    /// freezes the clock exactly like [`Self::tick`].
+    pub fn tick_looping(&mut self, delta: std::time::Duration) -> bool {
+        if !self.tick(delta) {
+            return false;
+        }
+        self.reset();
+        true
+    }
+
     /// Seconds played so far.
     pub fn elapsed(&self) -> f32 {
         self.elapsed
@@ -375,6 +388,24 @@ mod tests {
     fn a_zero_duration_finishes_immediately() {
         let mut timeline = DemoTimeline::new(0.0);
         assert!(timeline.tick(Duration::ZERO));
+    }
+
+    #[test]
+    fn the_detail_loops_the_squat_cycle_and_keeps_the_slow_rate() {
+        let mut timeline = DemoTimeline::new(SQUAT_CYCLE_SECONDS);
+        timeline.set_rate(SLOW_MOTION_RATE);
+        // 4 s of wall-clock at 0.75x is 3 s of animation: not done yet.
+        assert!(!timeline.tick_looping(Duration::from_secs(4)));
+        assert!((timeline.elapsed() - 3.0).abs() < f32::EPSILON);
+        // The next 4 s wall-clock crosses the cycle and wraps to 0.
+        assert!(timeline.tick_looping(Duration::from_secs(4)));
+        assert_eq!(timeline.elapsed(), 0.0);
+        assert!(timeline.is_playing());
+        assert!((timeline.rate() - SLOW_MOTION_RATE).abs() < f32::EPSILON);
+        // Pausing still freezes the looping detail clock.
+        timeline.pause();
+        assert!(!timeline.tick_looping(Duration::from_secs(30)));
+        assert_eq!(timeline.elapsed(), 0.0);
     }
 
     #[test]

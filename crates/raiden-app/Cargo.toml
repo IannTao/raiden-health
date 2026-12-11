@@ -31,6 +31,7 @@ sherpa-onnx = { workspace = true }
 ort = { workspace = true }
 crossbeam-channel = { workspace = true }
 rfd = { workspace = true }
+serde_json = { workspace = true }
 
 [target.'cfg(windows)'.dependencies]
 tts = { version = "0.26.3", default-features = false }

@@ -21,12 +21,12 @@ use raiden_avatar::{
     AvatarLoadOutcome, AvatarLoadStatus, AvatarLoader, GlbAvatarLoader, SkeletonProfile,
 };
 
-use crate::screens::Screen;
+use crate::screens::{Screen, in_3d_stage};
 use crate::session::{self, AppSession, SaveStatus, SessionStoreResource};
 use crate::workout::WorkoutState;
 pub use assets::AvatarAssetCache;
 pub use camera::{CameraPreset, OrbitCamera};
-use demo::{DemoOutcome, DemoProgram, DemoTimeline};
+use demo::{DemoOutcome, DemoProgram, DemoTimeline, SQUAT_CYCLE_SECONDS};
 pub use picker::AvatarPicker;
 use picker::PickerEvent;
 use rig::AvatarRig;
@@ -242,11 +242,25 @@ impl Plugin for AvatarPlugin {
             )
             .add_systems(
                 OnEnter(Screen::Demonstration),
-                (begin_demonstration, enter_demo_camera, spawn_demo_stage)
+                (begin_avatar_stage, enter_demo_camera, spawn_demo_stage)
                     .chain()
                     .after(DemoEntrySet),
             )
+            // The 3D exercise detail (#31) reuses the very same avatar, camera
+            // and animation systems; only the clock loops instead of advancing
+            // the opening-demonstration programme.
+            .add_systems(
+                OnEnter(Screen::ExerciseDetail),
+                (
+                    reset_detail_clock,
+                    begin_avatar_stage,
+                    enter_detail_camera,
+                    spawn_detail_stage,
+                )
+                    .chain(),
+            )
             .add_systems(OnExit(Screen::Demonstration), end_demonstration)
+            .add_systems(OnExit(Screen::ExerciseDetail), end_demonstration)
             .add_systems(
                 Update,
                 (
@@ -255,12 +269,13 @@ impl Plugin for AvatarPlugin {
                     watch_scene_load,
                     bind_rig,
                     animate_rig,
-                    tick_demo,
                     persist_avatar_choice,
                 )
                     .chain()
-                    .run_if(in_state(Screen::Demonstration)),
+                    .run_if(in_3d_stage),
             )
+            .add_systems(Update, tick_demo.run_if(in_state(Screen::Demonstration)))
+            .add_systems(Update, loop_detail.run_if(in_state(Screen::ExerciseDetail)))
             .add_systems(Update, sample_fps);
     }
 }
@@ -309,7 +324,17 @@ fn reset_demo_clock(
     *outcome = DemoStatus(DemoOutcome::Playing);
 }
 
-fn begin_demonstration(
+/// The detail page loops one squat cycle; pausing and 0.75x reuse the same
+/// [`DemoTimeline`] controls as the opening demonstration.
+fn reset_detail_clock(mut timeline: ResMut<DemoClock>) {
+    let mut next = DemoTimeline::new(SQUAT_CYCLE_SECONDS);
+    next.set_rate(timeline.0.rate());
+    timeline.0 = next;
+}
+
+/// Resets avatar selection, orbit and notices for a fresh visit to either 3D
+/// page. The persisted 「当前角色」 is restored through the same request queue.
+fn begin_avatar_stage(
     mut state: ResMut<AvatarState>,
     session: Res<AppSession>,
     mut choice: ResMut<AvatarChoice>,
@@ -339,7 +364,16 @@ fn enter_demo_camera(
     cameras_2d: Query<Entity, With<Camera2d>>,
 ) {
     camera::hide_2d_camera(&mut commands, &cameras_2d);
-    camera::spawn_camera(&mut commands, &orbit);
+    camera::spawn_camera(&mut commands, &orbit, Screen::Demonstration);
+}
+
+fn enter_detail_camera(
+    mut commands: Commands,
+    orbit: Res<OrbitCamera>,
+    cameras_2d: Query<Entity, With<Camera2d>>,
+) {
+    camera::hide_2d_camera(&mut commands, &cameras_2d);
+    camera::spawn_camera(&mut commands, &orbit, Screen::ExerciseDetail);
 }
 
 fn spawn_demo_stage(
@@ -347,9 +381,30 @@ fn spawn_demo_stage(
     mut meshes: ResMut<Assets<Mesh>>,
     mut materials: ResMut<Assets<StandardMaterial>>,
 ) {
-    spawn_stage(&mut commands, &mut meshes, &mut materials);
+    spawn_stage(
+        &mut commands,
+        &mut meshes,
+        &mut materials,
+        Screen::Demonstration,
+    );
 }
 
+fn spawn_detail_stage(
+    mut commands: Commands,
+    mut meshes: ResMut<Assets<Mesh>>,
+    mut materials: ResMut<Assets<StandardMaterial>>,
+) {
+    spawn_stage(
+        &mut commands,
+        &mut meshes,
+        &mut materials,
+        Screen::ExerciseDetail,
+    );
+}
+
+/// Leaves the shared 3D stage: clears the runtime avatar and restores the 2D
+/// camera for the navigation pages. Entities stamped with `DespawnOnExit` are
+/// cleaned by Bevy for the page that is leaving.
 fn end_demonstration(
     mut commands: Commands,
     mut state: ResMut<AvatarState>,
@@ -365,6 +420,7 @@ fn spawn_stage(
     commands: &mut Commands,
     meshes: &mut Assets<Mesh>,
     materials: &mut Assets<StandardMaterial>,
+    screen: Screen,
 ) {
     commands.spawn((
         DirectionalLight {
@@ -374,7 +430,7 @@ fn spawn_stage(
         },
         Transform::from_xyz(3.0, 6.5, 4.5).looking_at(Vec3::ZERO, Vec3::Y),
         DemoStage,
-        DespawnOnExit(Screen::Demonstration),
+        DespawnOnExit(screen),
     ));
     commands.spawn((
         DirectionalLight {
@@ -385,7 +441,7 @@ fn spawn_stage(
         },
         Transform::from_xyz(-4.0, 3.0, -3.0).looking_at(Vec3::ZERO, Vec3::Y),
         DemoStage,
-        DespawnOnExit(Screen::Demonstration),
+        DespawnOnExit(screen),
     ));
 
     let floor = meshes.add(Cuboid::new(14.0, 0.06, 14.0));
@@ -399,7 +455,7 @@ fn spawn_stage(
         MeshMaterial3d(floor_material),
         Transform::from_xyz(0.0, -0.06, 0.0),
         DemoStage,
-        DespawnOnExit(Screen::Demonstration),
+        DespawnOnExit(screen),
     ));
 
     // A subtle ring under the character anchors the silhouette without a
@@ -415,7 +471,7 @@ fn spawn_stage(
         MeshMaterial3d(pad_material),
         Transform::from_xyz(0.0, 0.005, 0.0),
         DemoStage,
-        DespawnOnExit(Screen::Demonstration),
+        DespawnOnExit(screen),
     ));
 }
 
@@ -439,6 +495,7 @@ fn poll_file_picker(
 fn handle_avatar_requests(
     mut commands: Commands,
     asset_server: Res<AssetServer>,
+    current: Res<State<Screen>>,
     mut state: ResMut<AvatarState>,
     mut choice: ResMut<AvatarChoice>,
     mut requests: ResMut<AvatarRequests>,
@@ -448,6 +505,7 @@ fn handle_avatar_requests(
         return;
     }
 
+    let screen = *current.get();
     let pending = std::mem::take(&mut requests.0);
     for request in pending {
         let (outcome, next_choice) = match request {
@@ -480,7 +538,14 @@ fn handle_avatar_requests(
         };
 
         *choice = next_choice;
-        activate(&mut commands, &asset_server, &mut state, &mut rig, outcome);
+        activate(
+            &mut commands,
+            &asset_server,
+            &mut state,
+            &mut rig,
+            outcome,
+            screen,
+        );
     }
 }
 
@@ -490,6 +555,7 @@ fn activate(
     state: &mut AvatarState,
     rig: &mut AvatarRig,
     outcome: AvatarLoadOutcome,
+    screen: Screen,
 ) {
     let fallback = match &outcome.status {
         AvatarLoadStatus::Fallback { reason, requested } => {
@@ -550,7 +616,7 @@ fn activate(
             WorldAssetRoot(handle.clone()),
             Transform::from_xyz(0.0, -0.11, 0.0),
             Visibility::default(),
-            DespawnOnExit(Screen::Demonstration),
+            DespawnOnExit(screen),
         ))
         .id();
 
@@ -660,6 +726,12 @@ fn tick_demo(
         state.finish_demonstration();
         next_screen.set(Screen::StationCheck);
     }
+}
+
+/// The exercise detail never advances to another page: the same squat cycle
+/// loops for as long as the user watches it.
+fn loop_detail(time: Res<Time>, mut timeline: ResMut<DemoClock>) {
+    timeline.0.tick_looping(time.delta());
 }
 
 fn sample_fps(time: Res<Time>, mut fps: ResMut<FpsMeter>) {
