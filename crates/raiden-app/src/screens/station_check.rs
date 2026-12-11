@@ -13,6 +13,7 @@ use bevy::ui_widgets::observe;
 
 use crate::pose::{CameraState, ModelState, PoseRuntime, PreviewFrame};
 use crate::screens::Screen;
+use crate::session::AppSession;
 use crate::voice::{self, VoiceRuntime};
 use crate::workout::WorkoutState;
 use crate::{theme, ui};
@@ -57,6 +58,10 @@ struct StartWorkoutButton;
 #[derive(Component)]
 struct StartWorkoutLabel;
 
+/// Root of the translucent human reference figure; hidden by its switch.
+#[derive(Component)]
+struct ReferenceFigureRoot;
+
 /// One part of the translucent human reference figure (head, torso, limbs).
 #[derive(Component)]
 struct ReferenceFigurePart;
@@ -90,6 +95,7 @@ pub fn plugin(app: &mut App) {
                 sync_set_label,
                 sync_start_button,
                 sync_reference_frame,
+                sync_station_metric_visibility,
             )
                 .chain()
                 .run_if(in_state(Screen::StationCheck)),
@@ -246,14 +252,17 @@ fn spawn_preview(parent: &mut ChildSpawnerCommands<'_>, placeholder: Handle<Imag
 /// is in frame.
 fn spawn_reference_figure(parent: &mut ChildSpawnerCommands<'_>) {
     parent
-        .spawn(Node {
-            position_type: PositionType::Absolute,
-            left: percent(29),
-            top: percent(4),
-            width: percent(42),
-            height: percent(92),
-            ..default()
-        })
+        .spawn((
+            Node {
+                position_type: PositionType::Absolute,
+                left: percent(29),
+                top: percent(4),
+                width: percent(42),
+                height: percent(92),
+                ..default()
+            },
+            ReferenceFigureRoot,
+        ))
         .with_children(|figure| {
             figure.spawn(reference_part(Node {
                 left: percent(37),
@@ -756,9 +765,27 @@ fn sync_countdown_overlay(
 }
 
 fn sync_reference_frame(
+    session: Res<AppSession>,
     runtime: Res<PoseRuntime>,
+    mut roots: Query<&mut Node, With<ReferenceFigureRoot>>,
     mut parts: Query<(&mut BackgroundColor, &mut BorderColor), With<ReferenceFigurePart>>,
 ) {
+    // #36: the reference frame switch applies live while the station preview
+    // keeps running, without re-entering the screen.
+    let show_frame = session.show_reference_frame();
+    for mut node in &mut roots {
+        let display = if show_frame {
+            Display::Flex
+        } else {
+            Display::None
+        };
+        if node.display != display {
+            node.display = display;
+        }
+    }
+    if !show_frame {
+        return;
+    }
     let locked = runtime.is_unlocked()
         || runtime.station().is_some_and(|snapshot| {
             matches!(
@@ -804,9 +831,11 @@ fn poll_runtime(mut runtime: ResMut<PoseRuntime>) {
 
 #[allow(
     clippy::type_complexity,
+    clippy::too_many_arguments,
     reason = "Bevy 系统的 Query/ParamSet 参数天生复杂，拆类型别名反而更难读"
 )]
 fn sync_preview(
+    session: Res<AppSession>,
     runtime: Res<PoseRuntime>,
     mut images: ResMut<Assets<Image>>,
     mut preview_nodes: Query<&mut ImageNode, With<CameraPreviewImage>>,
@@ -856,11 +885,16 @@ fn sync_preview(
         });
     }
 
+    let show_keypoints = session.show_keypoints();
     let pose = runtime
         .observation()
         .and_then(|observation| observation.pose.as_ref());
     let threshold = StationConfig::default().visibility_threshold;
     for (dot, mut node, mut color) in &mut dots {
+        if !show_keypoints {
+            node.display = Display::None;
+            continue;
+        }
         let Some(keypoint) = pose.map(|pose| pose.get(dot.0)) else {
             node.display = Display::None;
             continue;
@@ -896,6 +930,25 @@ fn install_preview(images: &mut Assets<Image>, preview: &PreviewFrame) -> Handle
         TextureFormat::Rgba8UnormSrgb,
         RenderAssetUsages::default(),
     ))
+}
+
+/// #36: the FPS / latency line is a debug aid and stays hidden unless the
+/// user turned it on in the settings centre (default off). The switch applies
+/// live on the still-running station preview.
+fn sync_station_metric_visibility(
+    session: Res<AppSession>,
+    mut metrics: Query<&mut Node, With<StationMetricText>>,
+) {
+    let display = if session.show_debug_metrics() {
+        Display::Flex
+    } else {
+        Display::None
+    };
+    for mut node in &mut metrics {
+        if node.display != display {
+            node.display = display;
+        }
+    }
 }
 
 #[allow(

@@ -68,6 +68,10 @@ pub struct PipelineStatus {
     pub model: ModelState,
     pub capture_fps: f32,
     pub inference_fps: f32,
+    /// Width of the newest captured frame (0 before the first frame).
+    pub capture_width: u32,
+    /// Height of the newest captured frame (0 before the first frame).
+    pub capture_height: u32,
     pub last_error: Option<String>,
 }
 
@@ -78,6 +82,8 @@ impl Default for PipelineStatus {
             model: ModelState::Loading,
             capture_fps: 0.0,
             inference_fps: 0.0,
+            capture_width: 0,
+            capture_height: 0,
             last_error: None,
         }
     }
@@ -148,6 +154,10 @@ pub struct PoseRuntime {
     /// is released.
     last_camera: Option<CameraState>,
     mirror: bool,
+    /// Persisted camera chosen in the settings centre; `None` = system default.
+    device: Option<String>,
+    /// Settings-page previews only capture frames; they do not load the model.
+    preview_only: bool,
 }
 
 impl Default for PoseRuntime {
@@ -166,7 +176,21 @@ impl PoseRuntime {
             status: PipelineStatus::default(),
             last_camera: None,
             mirror: true,
+            device: None,
+            preview_only: false,
         }
+    }
+
+    /// Sets the persisted camera used by the next capture start. A running
+    /// pipeline must be restarted (or [`Self::start_preview_only`] called) to
+    /// switch device; mirroring can change live.
+    pub fn set_device(&mut self, device: Option<String>) {
+        self.device = device.filter(|id| !id.trim().is_empty());
+    }
+
+    /// The camera persisted for this runtime.
+    pub fn device(&self) -> Option<&str> {
+        self.device.as_deref()
     }
 
     /// Sets left-right mirroring for the preview and published keypoints.
@@ -198,19 +222,38 @@ impl PoseRuntime {
 
     /// Starts capture + inference. Safe to call again after [`Self::stop`].
     pub fn start(&mut self) {
+        self.start_inner(false);
+    }
+
+    /// Starts capture only, for the settings-page live preview (#36). The ONNX
+    /// model is not loaded and no pose analysis runs.
+    pub fn start_preview_only(&mut self) {
+        self.start_inner(true);
+    }
+
+    fn start_inner(&mut self, preview_only: bool) {
         self.stop();
+        self.preview_only = preview_only;
         let shared = Arc::new(Shared::new(self.mirror));
+        if preview_only {
+            shared.update_status(|status| status.model = ModelState::Stopped);
+        }
+        let device = self.device.clone();
         let capture_shared = Arc::clone(&shared);
-        let inference_shared = Arc::clone(&shared);
         let capture = thread::Builder::new()
             .name("raiden-camera".to_string())
-            .spawn(move || capture_loop(capture_shared))
+            .spawn(move || capture_loop(capture_shared, device))
             .ok();
-        let inference = thread::Builder::new()
-            .name("raiden-pose".to_string())
-            .spawn(move || inference_loop(inference_shared))
-            .ok();
-        if capture.is_none() || inference.is_none() {
+        let inference = if preview_only {
+            None
+        } else {
+            let inference_shared = Arc::clone(&shared);
+            thread::Builder::new()
+                .name("raiden-pose".to_string())
+                .spawn(move || inference_loop(inference_shared))
+                .ok()
+        };
+        if capture.is_none() || (!preview_only && inference.is_none()) {
             shared.stop.store(true, Ordering::Relaxed);
             warn!("无法启动摄像头或姿态线程");
         }
@@ -219,6 +262,11 @@ impl PoseRuntime {
         self.observation = None;
         self.status = shared.status();
         self.shared = Some(shared);
+    }
+
+    /// Whether the running pipeline is the settings-page capture-only preview.
+    pub fn is_preview_only(&self) -> bool {
+        self.preview_only
     }
 
     pub fn is_running(&self) -> bool {
@@ -247,11 +295,14 @@ impl PoseRuntime {
         if !matches!(self.status.camera, CameraState::Stopped) {
             self.last_camera = Some(self.status.camera.clone());
         }
+        self.preview_only = false;
         self.status = PipelineStatus {
             camera: CameraState::Stopped,
             model: ModelState::Stopped,
             capture_fps: 0.0,
             inference_fps: 0.0,
+            capture_width: 0,
+            capture_height: 0,
             last_error: None,
         };
     }
@@ -321,19 +372,20 @@ impl Drop for PoseRuntime {
     }
 }
 
-fn capture_loop(shared: Arc<Shared>) {
-    let mut source: Box<dyn CameraSource> = match camera_windows::from_environment() {
-        Ok(source) => source,
-        Err(error) => {
-            warn!(
-                "摄像头不可用：{}（{}）",
-                error.message_zh(),
-                error.guidance_zh()
-            );
-            shared.update_status(|status| status.camera = CameraState::Failed(error));
-            return;
-        }
-    };
+fn capture_loop(shared: Arc<Shared>, device: Option<String>) {
+    let mut source: Box<dyn CameraSource> =
+        match camera_windows::from_environment_with_device(device.as_deref()) {
+            Ok(source) => source,
+            Err(error) => {
+                warn!(
+                    "摄像头不可用：{}（{}）",
+                    error.message_zh(),
+                    error.guidance_zh()
+                );
+                shared.update_status(|status| status.camera = CameraState::Failed(error));
+                return;
+            }
+        };
 
     let label = source.label();
     info!("采集线程已启动：{label}");
@@ -354,10 +406,20 @@ fn capture_loop(shared: Arc<Shared>) {
                 shared
                     .preview
                     .publish(Arc::new(make_preview(&frame, 640, 480, mirror)));
+                let (width, height) = (frame.width, frame.height);
                 shared.frame.publish(frame);
-                if let Some(fps) = meter.tick() {
-                    shared.update_status(|status| status.capture_fps = fps);
-                }
+                let fps = meter.tick();
+                shared.update_status(|status| {
+                    // Resolution is part of the #36 camera diagnostics; the
+                    // capture FPS still comes from the #24 rate meter.
+                    if status.capture_width != width || status.capture_height != height {
+                        status.capture_width = width;
+                        status.capture_height = height;
+                    }
+                    if let Some(fps) = fps {
+                        status.capture_fps = fps;
+                    }
+                });
             }
             Err(CameraError::EndOfStream) => {
                 shared.update_status(|status| {

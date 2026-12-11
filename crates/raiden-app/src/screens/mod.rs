@@ -9,6 +9,7 @@ mod rest;
 mod safety_gate;
 mod settings;
 mod settings_avatar;
+mod settings_camera;
 mod shell;
 mod station_check;
 mod summary;
@@ -110,9 +111,10 @@ impl Screen {
 
 /// One group inside the settings centre.
 ///
-/// The home status lights route to [`Self::Camera`] and [`Self::Voice`]; those
-/// two panels stay placeholders until #36/#37 replace them. A new group only
-/// needs one variant, one label and one panel builder.
+/// The home status lights route to [`Self::Camera`] and [`Self::Voice`]. The
+/// camera panel is delivered by #36; the voice panel stays a placeholder until
+/// #37 replaces it. A new group only needs one variant, one label and one panel
+/// builder.
 #[derive(Resource, Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
 pub enum SettingsSection {
     /// Training defaults and flow switches (#34).
@@ -122,7 +124,7 @@ pub enum SettingsSection {
     Avatar,
     /// Window, far-reading text and shortcut reference (#34).
     Interface,
-    /// Camera device and preview (placeholder until #36).
+    /// Camera device, live preview and picture switches (#36).
     Camera,
     /// Voice coach controls (placeholder until #37).
     Voice,
@@ -159,7 +161,9 @@ impl SettingsSection {
             Self::Training => "默认组数、目标次数、休息与示范策略会带进下一次开练。",
             Self::Avatar => "校验并记住本地 .glb 示范角色，管理已用角色缓存与内置 CC0 默认角色。",
             Self::Interface => "窗口模式、远距大字与只读快捷键速查。",
-            Self::Camera => "摄像头选择与画面排查；完整设置随后续版本开放。",
+            Self::Camera => {
+                "选择内置或外接摄像头，确认分辨率与采集帧率，并开关镜像、骨架、参考框与调试行。"
+            }
             Self::Voice => "语音教练的分项开关与试听；完整设置随后续版本开放。",
             Self::Safety => "应用版本、完整安全条款、离线承诺与随包素材许可。",
         }
@@ -188,6 +192,7 @@ pub fn plugin(app: &mut App) {
     history::plugin(app);
     settings::plugin(app);
     settings_avatar::plugin(app);
+    settings_camera::plugin(app);
     demonstration::plugin(app);
     exercise_detail::plugin(app);
     station_check::plugin(app);

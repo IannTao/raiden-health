@@ -4,7 +4,7 @@ use raiden_store::{LoadStatus, SessionStore};
 
 use crate::avatar::{AvatarAssetCache, AvatarPlugin, AvatarState};
 use crate::history::{self, SummaryState, TrainingHistoryResource};
-use crate::screens;
+use crate::screens::{self, SettingsSection};
 use crate::session::{self, AppSession, ConfigNotice, SaveStatus, SessionStoreResource};
 use crate::{font, perf, theme, ui, voice};
 
@@ -35,6 +35,21 @@ pub fn run() {
     } else {
         SaveStatus::Idle
     };
+    // Developer switch for the acceptance record: open the settings centre on
+    // a specific group without moving the owner's mouse/keyboard. It only
+    // selects a tab and never bypasses the safety gate.
+    let initial_settings_section = std::env::var("RAIDEN_START_SETTINGS_SECTION")
+        .ok()
+        .and_then(|value| match value.as_str() {
+            "training" => Some(SettingsSection::Training),
+            "avatar" => Some(SettingsSection::Avatar),
+            "interface" => Some(SettingsSection::Interface),
+            "camera" => Some(SettingsSection::Camera),
+            "voice" => Some(SettingsSection::Voice),
+            "safety" => Some(SettingsSection::Safety),
+            _ => None,
+        })
+        .unwrap_or_default();
 
     // Avatar bytes are validated and copied into this directory before Bevy
     // loads them. Making it the asset root means user models never need to be
@@ -79,6 +94,7 @@ pub fn run() {
         .insert_resource(TrainingHistoryResource(training_history))
         .insert_resource(SummaryState::default())
         .insert_resource(initial_save_status)
+        .insert_resource(initial_settings_section)
         .insert_resource(ConfigNotice::from_status(outcome.status))
         .insert_resource(AvatarState::with_cache(avatar_cache))
         .insert_state(initial_screen)

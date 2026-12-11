@@ -8,19 +8,29 @@
 //! - `RAIDEN_CAMERA_SOURCE=fault:permission-denied`
 //! - `RAIDEN_CAMERA_SOURCE=video:C:\path\to\clip.y4m`
 //!
-//! With no variable the production Windows backend is used.
+//! With no variable the production Windows backend is used, opening the
+//! camera persisted by the settings centre (#36) or the system default.
 
 use bevy::prelude::*;
 use raiden_pose::camera::{CameraError, CameraSource, FaultyCameraSource, VideoFileCameraSource};
 
-/// Builds the configured source.
+/// Builds the configured source with the system default camera.
 pub fn from_environment() -> Result<Box<dyn CameraSource>, CameraError> {
+    from_environment_with_device(None)
+}
+
+/// Builds the configured source, preferring the persisted camera when the
+/// developer switch is not set. A device that disappeared falls back to the
+/// first available camera instead of failing the whole pipeline.
+pub fn from_environment_with_device(
+    device_id: Option<&str>,
+) -> Result<Box<dyn CameraSource>, CameraError> {
     let Ok(requested) = std::env::var("RAIDEN_CAMERA_SOURCE") else {
-        return open_default();
+        return open_default(device_id);
     };
     let requested = requested.trim();
     if requested.is_empty() || requested.eq_ignore_ascii_case("camera") {
-        return open_default();
+        return open_default(device_id);
     }
     if let Some(fault) = requested.strip_prefix("fault:") {
         let error = match fault {
@@ -55,12 +65,12 @@ pub fn from_environment() -> Result<Box<dyn CameraSource>, CameraError> {
 }
 
 #[cfg(windows)]
-fn open_default() -> Result<Box<dyn CameraSource>, CameraError> {
-    Ok(Box::new(WindowsCameraSource::open()?))
+fn open_default(device_id: Option<&str>) -> Result<Box<dyn CameraSource>, CameraError> {
+    Ok(Box::new(WindowsCameraSource::open(device_id)?))
 }
 
 #[cfg(not(windows))]
-fn open_default() -> Result<Box<dyn CameraSource>, CameraError> {
+fn open_default(_device_id: Option<&str>) -> Result<Box<dyn CameraSource>, CameraError> {
     Err(CameraError::UnsupportedPlatform)
 }
 
@@ -85,10 +95,19 @@ mod windows_backend {
     }
 
     impl WindowsCameraSource {
-        pub fn open() -> Result<Self, CameraError> {
+        /// Opens the persisted camera, falling back to the first available one
+        /// when that device disappeared. `None` uses the system default.
+        pub fn open(device_id: Option<&str>) -> Result<Self, CameraError> {
             let cameras = query(ApiBackend::Auto).map_err(|error| classify(&error))?;
-            let first = cameras.first().ok_or(CameraError::NoCamera)?;
-            let index: CameraIndex = first.index().clone();
+            let index: CameraIndex = device_id
+                .and_then(|id| {
+                    cameras
+                        .iter()
+                        .find(|camera| crate::pose::devices::camera_id(camera.index()) == id.trim())
+                        .map(|camera| camera.index().clone())
+                })
+                .or_else(|| cameras.first().map(|camera| camera.index().clone()))
+                .ok_or(CameraError::NoCamera)?;
             let requested =
                 RequestedFormat::new::<RgbFormat>(RequestedFormatType::AbsoluteHighestFrameRate);
             let mut camera = Camera::new(index, requested).map_err(|error| classify(&error))?;
