@@ -14,10 +14,14 @@ fn at(millis: u64) -> Duration {
 }
 
 fn summary(reps: u8, reason: SetEndReason) -> SetSummary {
+    summary_with_target(reps, 10, reason)
+}
+
+fn summary_with_target(reps: u8, target_reps: u8, reason: SetEndReason) -> SetSummary {
     SetSummary {
         exercise_id: ExerciseId::GobletSquat,
         reps,
-        target_reps: 10,
+        target_reps,
         reason,
         attempts: u32::from(reps),
         metrics: [
@@ -585,6 +589,245 @@ fn events_outside_their_stage_are_ignored() {
     assert_stage(&flow, Stage::Demonstration);
     assert!(flow.handle(at(0), FlowEvent::RecordSaved).is_empty());
     assert_stage(&flow, Stage::Demonstration);
+}
+
+fn milestones(prompts: &[FlowPrompt]) -> Vec<u8> {
+    prompts
+        .iter()
+        .filter_map(|prompt| match prompt {
+            FlowPrompt::RepMilestone { reps, .. } => Some(*reps),
+            _ => None,
+        })
+        .collect()
+}
+
+fn rest_tick(flow: &mut FlowMachine, seconds: u64) -> Vec<FlowPrompt> {
+    flow.handle(at(0), FlowEvent::RestTick(Duration::from_secs(seconds)))
+}
+
+#[test]
+fn a_ten_rep_set_only_speaks_at_three_five_eight_and_the_last_two() {
+    let mut flow = FlowMachine::new(FlowConfig::new(1, 10, 60));
+    start_training(&mut flow);
+
+    let mut spoken = Vec::new();
+    for _ in 0..10 {
+        spoken.extend(milestones(&flow.handle(at(1_000), FlowEvent::RepCompleted)));
+    }
+    assert_eq!(
+        spoken,
+        vec![3, 5, 8, 9, 10],
+        "the product spec speaks 3/5/8 plus the last two reps, not every rep"
+    );
+}
+
+#[test]
+fn the_last_two_milestones_are_derived_from_the_configured_target() {
+    let mut flow = FlowMachine::new(FlowConfig::new(1, 12, 60));
+    start_training(&mut flow);
+
+    let mut spoken = Vec::new();
+    for _ in 0..12 {
+        spoken.extend(milestones(&flow.handle(at(1_000), FlowEvent::RepCompleted)));
+    }
+    assert_eq!(spoken, vec![3, 5, 8, 11, 12]);
+}
+
+#[test]
+fn reps_outside_training_never_produce_a_milestone() {
+    let mut flow = FlowMachine::new(FlowConfig::new(1, 10, 60));
+    flow.handle(at(0), FlowEvent::DemonstrationFinished);
+    for _ in 0..10 {
+        assert!(flow.handle(at(0), FlowEvent::RepCompleted).is_empty());
+    }
+}
+
+#[test]
+fn rest_reminders_fire_once_at_ten_and_five_seconds() {
+    let mut flow = FlowMachine::new(FlowConfig::new(2, 10, 60));
+    start_training(&mut flow);
+    flow.handle(
+        at(20_000),
+        FlowEvent::SetFinished(summary(10, SetEndReason::TargetReached)),
+    );
+
+    assert_eq!(rest_tick(&mut flow, 50), vec![FlowPrompt::RestTenSeconds]);
+    assert!(
+        rest_tick(&mut flow, 1).is_empty(),
+        "re-entering the ten-second range must not repeat the reminder"
+    );
+    assert_eq!(rest_tick(&mut flow, 4), vec![FlowPrompt::RestFiveSeconds]);
+    assert!(
+        rest_tick(&mut flow, 4).is_empty(),
+        "the five-second reminder is spoken once"
+    );
+    assert_eq!(rest_tick(&mut flow, 1), vec![FlowPrompt::RestFinished]);
+}
+
+#[test]
+fn one_tick_that_crosses_both_thresholds_speaks_only_the_five_second_line() {
+    let mut flow = FlowMachine::new(FlowConfig::new(2, 10, 60));
+    start_training(&mut flow);
+    flow.handle(
+        at(20_000),
+        FlowEvent::SetFinished(summary(10, SetEndReason::TargetReached)),
+    );
+
+    assert_eq!(
+        rest_tick(&mut flow, 56),
+        vec![FlowPrompt::RestFiveSeconds],
+        "the arbiter allows one sentence; the more urgent line wins"
+    );
+    assert!(
+        rest_tick(&mut flow, 1).is_empty(),
+        "the skipped ten-second line must not arrive late"
+    );
+}
+
+#[test]
+fn pausing_freezes_rest_reminders_without_repeating_them() {
+    let mut flow = FlowMachine::new(FlowConfig::new(2, 10, 60));
+    start_training(&mut flow);
+    flow.handle(
+        at(20_000),
+        FlowEvent::SetFinished(summary(10, SetEndReason::TargetReached)),
+    );
+
+    assert_eq!(rest_tick(&mut flow, 50), vec![FlowPrompt::RestTenSeconds]);
+    flow.handle(at(21_000), FlowEvent::Pause);
+    assert!(
+        rest_tick(&mut flow, 120).is_empty(),
+        "a paused rest timer does not move and cannot remind"
+    );
+    assert_eq!(flow.rest_remaining_seconds(), 10);
+    flow.handle(at(22_000), FlowEvent::Resume);
+    assert!(
+        rest_tick(&mut flow, 1).is_empty(),
+        "resuming below the threshold must not repeat the ten-second line"
+    );
+    assert_eq!(rest_tick(&mut flow, 4), vec![FlowPrompt::RestFiveSeconds]);
+}
+
+#[test]
+fn extending_rest_resets_the_reminder_thresholds_for_the_new_countdown() {
+    let mut flow = FlowMachine::new(FlowConfig::new(2, 10, 60));
+    start_training(&mut flow);
+    flow.handle(
+        at(20_000),
+        FlowEvent::SetFinished(summary(10, SetEndReason::TargetReached)),
+    );
+
+    assert_eq!(rest_tick(&mut flow, 50), vec![FlowPrompt::RestTenSeconds]);
+    assert_eq!(
+        flow.handle(at(21_000), FlowEvent::RestExtended),
+        vec![FlowPrompt::RestExtended {
+            remaining_seconds: 25
+        }]
+    );
+    assert!(
+        rest_tick(&mut flow, 1).is_empty(),
+        "above the thresholds nothing is spoken"
+    );
+    assert_eq!(
+        rest_tick(&mut flow, 14),
+        vec![FlowPrompt::RestTenSeconds],
+        "+15 seconds created a genuinely new ten-second crossing"
+    );
+    assert_eq!(rest_tick(&mut flow, 5), vec![FlowPrompt::RestFiveSeconds]);
+}
+
+#[test]
+fn adjusting_the_next_target_only_changes_that_one_upcoming_set() {
+    let mut flow = FlowMachine::new(FlowConfig::new(3, 10, 60));
+    assert_eq!(flow.target_reps(), 10);
+    start_training(&mut flow);
+    flow.handle(
+        at(20_000),
+        FlowEvent::SetFinished(summary(10, SetEndReason::TargetReached)),
+    );
+
+    let prompts = flow.handle(at(21_000), FlowEvent::NextTargetAdjusted(12));
+    assert_eq!(
+        prompts,
+        vec![FlowPrompt::NextTargetAdjusted {
+            set: 2,
+            target_reps: 12
+        }]
+    );
+    assert_eq!(flow.target_reps(), 12);
+    assert_eq!(
+        flow.summaries()[0].target_reps,
+        10,
+        "the finished set's record is never rewritten"
+    );
+
+    flow.handle(at(22_000), FlowEvent::RestSkipped);
+    let prompts = flow.handle(at(23_000), FlowEvent::StationLocked);
+    assert_eq!(
+        prompts,
+        vec![FlowPrompt::TrainingStarted {
+            set: 2,
+            target_reps: 12
+        }]
+    );
+    assert_eq!(
+        milestones(&flow.handle(at(24_000), FlowEvent::RepCompleted)),
+        Vec::<u8>::new(),
+        "the fixed milestones still start at three reps"
+    );
+    flow.handle(
+        at(40_000),
+        FlowEvent::SetFinished(summary_with_target(12, 12, SetEndReason::TargetReached)),
+    );
+    assert_eq!(
+        flow.target_reps(),
+        10,
+        "the override covers exactly one set, then the configured target returns"
+    );
+
+    flow.handle(at(41_000), FlowEvent::RestSkipped);
+    let prompts = flow.handle(at(42_000), FlowEvent::StationLocked);
+    assert_eq!(
+        prompts,
+        vec![FlowPrompt::TrainingStarted {
+            set: 3,
+            target_reps: 10
+        }]
+    );
+    flow.handle(
+        at(60_000),
+        FlowEvent::SetFinished(summary(10, SetEndReason::TargetReached)),
+    );
+    let record = flow.pending_record().expect("three sets");
+    assert_eq!(
+        record
+            .sets
+            .iter()
+            .map(|set| set.target_reps)
+            .collect::<Vec<_>>(),
+        vec![10, 12, 10]
+    );
+}
+
+#[test]
+fn the_next_target_adjustment_is_clamped_and_rest_only() {
+    let mut flow = FlowMachine::new(FlowConfig::new(2, 10, 60));
+    start_training(&mut flow);
+    assert!(
+        flow.handle(at(1_000), FlowEvent::NextTargetAdjusted(12))
+            .is_empty(),
+        "outside rest the stepper has no effect"
+    );
+    assert_eq!(flow.target_reps(), 10);
+
+    flow.handle(
+        at(20_000),
+        FlowEvent::SetFinished(summary(10, SetEndReason::TargetReached)),
+    );
+    flow.handle(at(21_000), FlowEvent::NextTargetAdjusted(0));
+    assert_eq!(flow.target_reps(), 1);
+    flow.handle(at(22_000), FlowEvent::NextTargetAdjusted(200));
+    assert_eq!(flow.target_reps(), 99);
 }
 
 #[test]

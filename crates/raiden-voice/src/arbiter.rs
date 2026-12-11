@@ -429,6 +429,97 @@ mod tests {
     }
 
     #[test]
+    fn a_rep_count_yields_to_a_correction_and_is_never_replayed() {
+        let coach = RecordingCoach::default();
+        let recorder = coach.clone();
+        let mut arbiter = CueArbiter::new(coach);
+
+        // The count starts, then a same-cycle correction preempts it.
+        let rep = match arbiter.submit("八次", CuePriority::RepCount) {
+            SubmitOutcome::Started(id) => id,
+            other => panic!("expected start, got {other:?}"),
+        };
+        assert!(matches!(
+            arbiter.submit("膝盖方向再稳一点", CuePriority::Correction),
+            SubmitOutcome::Preempted { stopped, .. } if stopped == rep
+        ));
+
+        // Finishing the correction leaves the arbiter idle. The preempted
+        // count is gone, not queued or replayed.
+        assert!(arbiter.finish(arbiter.current_id().expect("correction id")));
+        assert!(!arbiter.is_speaking());
+        assert_eq!(
+            recorder.speak_count(),
+            2,
+            "only the count and the correction may reach the coach"
+        );
+        assert_eq!(
+            recorder.calls().last(),
+            Some(&CoachCall::Speak {
+                id: CueId::new(2),
+                text: "膝盖方向再稳一点".to_string(),
+                priority: CuePriority::Correction,
+            })
+        );
+    }
+
+    #[test]
+    fn a_rep_count_arriving_while_a_correction_speaks_is_dropped_outright() {
+        let coach = RecordingCoach::default();
+        let recorder = coach.clone();
+        let mut arbiter = CueArbiter::new(coach);
+
+        arbiter.submit("下放慢一点", CuePriority::Correction);
+        for count in ["三次", "五次", "八次"] {
+            assert_eq!(
+                arbiter.submit(count, CuePriority::RepCount),
+                SubmitOutcome::Dropped(DropReason::Busy),
+                "a lower-priority count must never interrupt or queue"
+            );
+        }
+        assert_eq!(recorder.speak_count(), 1);
+        assert_eq!(recorder.stop_count(), 0);
+
+        assert!(arbiter.finish(arbiter.current_id().expect("correction id")));
+        assert!(!arbiter.is_speaking());
+        assert_eq!(
+            recorder.speak_count(),
+            1,
+            "the dropped counts are not replayed later"
+        );
+    }
+
+    #[test]
+    fn rest_reminders_share_the_single_sentence_arbiter() {
+        let coach = RecordingCoach::default();
+        let recorder = coach.clone();
+        let mut arbiter = CueArbiter::new(coach);
+
+        assert!(matches!(
+            arbiter.submit("休息还剩十秒", CuePriority::RestReminder),
+            SubmitOutcome::Started(_)
+        ));
+        assert_eq!(
+            arbiter.submit("休息还剩五秒", CuePriority::RestReminder),
+            SubmitOutcome::Dropped(DropReason::Busy),
+            "the second reminder cannot overlap the first"
+        );
+        assert_eq!(
+            arbiter.submit("九次", CuePriority::RepCount),
+            SubmitOutcome::Dropped(DropReason::Busy)
+        );
+        assert_eq!(
+            arbiter.submit("请回到画面中", CuePriority::Emergency),
+            SubmitOutcome::Preempted {
+                started: CueId::new(4),
+                stopped: CueId::new(1),
+            },
+            "an emergency still preempts the reminder"
+        );
+        assert_eq!(recorder.active_utterances(), 1);
+    }
+
+    #[test]
     fn empty_text_is_not_sent_to_the_backend() {
         let coach = RecordingCoach::default();
         let recorder = coach.clone();

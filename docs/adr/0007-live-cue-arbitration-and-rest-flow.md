@@ -145,7 +145,7 @@ V1 的语音不再只有跟练轻提示一种来源。站位引导、自动倒�
 | `Correction` | 下放过快、膝盖内扣、深度不足 | 其余 `LiveIssue` |
 | `StationGuidance` | 4 秒未入框引导、3 秒自动倒数 | `PendingVoice` / 站位页 |
 | `RestReminder` | 休息剩 10 / 5 秒（#28 接线） | `FlowPrompt::RestTenSeconds` / `RestFiveSeconds` |
-| `RepCount` | 第 3/5/8 次与最后两次报数（#28 接线） | `FlowPrompt::RepCounted` |
+| `RepCount` | 第 3/5/8 次与最后两次报数（#28 接线） | `FlowPrompt::RepMilestone` |
 | `Narration` | 开场示范讲解 | `DEMO_NARRATION` |
 
 不变量（与 MVP-6 相同，只是比较范围扩到全部音源）：
@@ -157,6 +157,37 @@ V1 的语音不再只有跟练轻提示一种来源。站位引导、自动倒�
 实现上 `raiden-voice` 不再自己定义优先级，而是 `pub use raiden_cue::SpeechPriority as CuePriority`，这样界面轻提示表与语音仲裁表不会各写一份。`raiden-cue` 的 `LiveIssue::ALL` 仍只负责**同帧多问题**选一条显示；全序负责**跨来源**的语音让路。
 
 站位引导额外受时间约束：连续未入框满 **4 秒**才说一句，之后同一段未入框至少间隔 **20 秒**；一旦重新入框，4 秒计时清零。自动倒数使用同一档位，按 `准备，三 → 二 → 一` 逐秒提交，来不及播出的数字同样丢弃而不排队。
+
+## 里程碑报数、休息收尾与下一组微调（#28）
+
+### 里程碑报数
+
+`raiden-flow` 在每次 `RepCompleted` 时仍发出逐次 `RepCounted`（HUD 需要），只有命中下列条件时才额外发出 `RepMilestone`：
+
+```text
+{3, 5, 8} ∪ {target - 1, target}
+```
+
+- 目标 10 次：第 3、5、8、9、10 次各一句；第 1、2、4、6、7 次完全安静。
+- “最后两次”按**本组实际目标**倒推。目标 12 次即 11、12；目标 8 次时与固定档重合，只报一次。
+- 报数文案为 `三次 / 五次 / 八次 / 九次 / 十次`（`rep_count_text`），统一走 `SpeechPriority::RepCount`。
+- 被同周期纠偏、失框或站位引导抢占，或碰上静音/跳过/急停时，`CueArbiter` 直接丢弃；flow 与 app 都不保留重播队列，结束当前句后不会补播。`raiden-voice` 的仲裁测试覆盖“报数被抢占/被挡住后只播一句”。
+
+### 休息收尾提醒
+
+休息倒计时首次进入 `≤ 10` 与 `≤ 5` 秒时各发一次 `RestTenSeconds` / `RestFiveSeconds`，由 app 映射为 `SpeechPriority::RestReminder`，与全部音源共用同一个 `CueArbiter`（同刻最多一句）。
+
+- 同一阈值只报一次：持续停在 10 秒或 5 秒不会重复。
+- 暂停时 `RestTick` 不推进，因此不会产生提醒；恢复后从原剩余秒数继续，已报过的阈值不重复。
+- “+15 秒”把剩余时间推过阈值时，重置该阈值；之后再次倒数到 10 / 5 秒属于新的倒计时穿越，可以再报一次。若一次 tick 同时跨过两个阈值，只报更紧急的 5 秒句，10 秒句标记已报、不在下一帧迟到补播。
+
+### 下一组目标微调
+
+休息页新增“下一组目标有效次数”步进器，`FlowEvent::NextTargetAdjusted` 只改 `FlowMachine` 内的下一组目标：
+
+- 必须处于休息阶段；app 先按动作安全范围（深蹲 8–12）钳制，flow 再以 1–99 兜底。
+- 下一组的 `TrainingStarted`、HUD 与分析器都使用新目标；该覆盖只作用于即将开始的一组，这一组结束后恢复配置的目标，已完成组的 `SetSummary.target_reps` 原样保留。
+- 不写 `AppSession`、不写 `session.json`，因此重启后默认训练参数不变；会话结束/重置后微调自然消失。若用户想连续几组都用新目标，需要在每个休息页各自再调一次。
 
 ## 验收与默认值来源
 
