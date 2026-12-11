@@ -11,12 +11,14 @@ use bevy::ui_widgets::observe;
 use crate::screens::Screen;
 use crate::voice::{self, VoiceRuntime};
 use crate::workout::{self, Interrupt, WorkoutState, interrupt_training};
-use crate::{theme, ui};
+use crate::{demo_only, theme, ui};
 use raiden_exercise::SetSummary;
 
 /// Copy for the rest-page next-set stepper. Kept together so the wording test
 /// sees exactly what the page renders.
 pub const TARGET_ADJUST_TITLE: &str = "下一组目标有效次数";
+/// Companion-mode wording: the unit is a manually completed rep.
+pub const DEMO_ONLY_TARGET_ADJUST_TITLE: &str = "下一组目标完成次数";
 pub const TARGET_ADJUST_SAVED_HINT: &str = "只影响接下来这一组，不会改变首页的默认参数。";
 
 #[derive(Component)]
@@ -69,6 +71,7 @@ fn ensure_resting(state: Res<WorkoutState>, mut next_screen: ResMut<NextState<Sc
 
 fn setup(mut commands: Commands, state: Res<WorkoutState>) {
     let rep_range = state.exercise_id().spec().rep_range;
+    let demo_only = state.is_demo_only();
     commands
         .spawn((
             ui::screen_root(),
@@ -84,7 +87,7 @@ fn setup(mut commands: Commands, state: Res<WorkoutState>) {
                 ..default()
             })
             .with_children(|page| {
-                page.spawn(header());
+                page.spawn(header(demo_only));
                 page.spawn(Node {
                     width: percent(100),
                     flex_direction: FlexDirection::Row,
@@ -93,8 +96,8 @@ fn setup(mut commands: Commands, state: Res<WorkoutState>) {
                     ..default()
                 })
                 .with_children(|row| {
-                    spawn_countdown(row, rep_range.min, rep_range.max);
-                    spawn_summary(row);
+                    spawn_countdown(row, rep_range.min, rep_range.max, demo_only);
+                    spawn_summary(row, demo_only);
                 });
                 page.spawn(ui::paragraph(
                     "组间休息时可以喝水、调整站姿。倒计时结束会自动进入下一组站位准备；\
@@ -107,7 +110,7 @@ fn setup(mut commands: Commands, state: Res<WorkoutState>) {
         });
 }
 
-fn header() -> impl Bundle {
+fn header(companion: bool) -> impl Bundle {
     (
         Node {
             width: percent(100),
@@ -128,6 +131,15 @@ fn header() -> impl Bundle {
                         RestSetText
                     ),
                     ui::text("上一组已完成 · 休息一下", 30.0, theme::TEXT_PRIMARY),
+                    (ui::text(
+                        if companion {
+                            demo_only::DEMO_ONLY_BADGE
+                        } else {
+                            ""
+                        },
+                        13.0,
+                        theme::ACCENT,
+                    ),),
                 ],
             ),
             voice::mute_button(),
@@ -135,7 +147,12 @@ fn header() -> impl Bundle {
     )
 }
 
-fn spawn_countdown(parent: &mut ChildSpawnerCommands<'_>, target_min: u8, target_max: u8) {
+fn spawn_countdown(
+    parent: &mut ChildSpawnerCommands<'_>,
+    target_min: u8,
+    target_max: u8,
+    companion: bool,
+) {
     parent
         .spawn((
             Node {
@@ -177,7 +194,11 @@ fn spawn_countdown(parent: &mut ChildSpawnerCommands<'_>, target_min: u8, target
                 )],
             ));
             panel.spawn(ui::paragraph(
-                "倒计时结束会自动进入下一组的站位自检；如果还想多休息一会儿，可以点「+15 秒」。",
+                if companion {
+                    "倒计时结束会直接进入下一组手动计数；如果还想多休息一会儿，可以点「+15 秒」。"
+                } else {
+                    "倒计时结束会自动进入下一组的站位自检；如果还想多休息一会儿，可以点「+15 秒」。"
+                },
                 14.0,
                 theme::TEXT_MUTED,
             ));
@@ -198,7 +219,15 @@ fn spawn_countdown(parent: &mut ChildSpawnerCommands<'_>, target_min: u8, target
                             ..default()
                         },
                         children![
-                            ui::text(TARGET_ADJUST_TITLE, 15.0, theme::TEXT_MUTED),
+                            ui::text(
+                                if companion {
+                                    DEMO_ONLY_TARGET_ADJUST_TITLE
+                                } else {
+                                    TARGET_ADJUST_TITLE
+                                },
+                                15.0,
+                                theme::TEXT_MUTED
+                            ),
                             (ui::text("", 26.0, theme::ACCENT), RestTargetText),
                         ],
                     ),
@@ -285,7 +314,7 @@ fn spawn_countdown(parent: &mut ChildSpawnerCommands<'_>, target_min: u8, target
         });
 }
 
-fn spawn_summary(parent: &mut ChildSpawnerCommands<'_>) {
+fn spawn_summary(parent: &mut ChildSpawnerCommands<'_>, companion: bool) {
     parent
         .spawn((
             Node {
@@ -301,6 +330,22 @@ fn spawn_summary(parent: &mut ChildSpawnerCommands<'_>) {
             BorderColor::all(theme::SURFACE_BORDER),
         ))
         .with_children(|panel| {
+            if companion {
+                panel.spawn(ui::text("上一组完成情况", 15.0, theme::ACCENT));
+                panel.spawn((ui::text("", 18.0, theme::TEXT_MUTED), RestSummaryText));
+                panel.spawn(ui::divider());
+                panel.spawn(ui::paragraph(
+                    demo_only::DEMO_ONLY_REST_NOTE,
+                    15.0,
+                    theme::TEXT_PRIMARY,
+                ));
+                panel.spawn(ui::paragraph(
+                    "以上只是上一组的完成记录，不替代专业指导；如有疼痛或不适请立即停止。",
+                    13.0,
+                    theme::TEXT_MUTED,
+                ));
+                return;
+            }
             // Card titles come from the exercise spec's metric names; for
             // the goblet squat they are exactly the pre-refactor labels.
             let spec = raiden_exercise::ExerciseId::GobletSquat.spec();
@@ -468,9 +513,21 @@ fn sync_rest(
     }
 
     let summary = state.last_summary();
-    let summary_line = summary
-        .map(format_summary)
-        .unwrap_or_else(|| "上一组总结暂不可用。".to_string());
+    let summary_line = if state.is_demo_only() {
+        summary.map_or_else(
+            || "上一组完成次数暂不可用。".to_string(),
+            |summary| {
+                format!(
+                    "这一组完成 {} 次，目标 {} 次。",
+                    summary.reps, summary.target_reps
+                )
+            },
+        )
+    } else {
+        summary
+            .map(format_summary)
+            .unwrap_or_else(|| "上一组总结暂不可用。".to_string())
+    };
     for mut text in &mut texts.p2() {
         if text.as_str() != summary_line {
             **text = summary_line.clone();
@@ -539,6 +596,7 @@ mod tests {
         let banned = ["标准", "错误", "不达标", "诊断", "治疗", "处方", "打分"];
         let texts = [
             TARGET_ADJUST_TITLE.to_string(),
+            DEMO_ONLY_TARGET_ADJUST_TITLE.to_string(),
             TARGET_ADJUST_SAVED_HINT.to_string(),
             format!("{TARGET_ADJUST_SAVED_HINT}可调范围 8–12 次。"),
         ];

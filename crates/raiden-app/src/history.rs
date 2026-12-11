@@ -186,6 +186,60 @@ mod tests {
     }
 
     #[test]
+    fn a_demo_only_record_round_trips_with_no_metrics() {
+        let directory = tempdir().unwrap();
+        let store = SessionStoreResource(SessionStore::new(directory.path().join("session.json")));
+        let mut history = TrainingHistory::new();
+        let demo = TrainingRecord::new(
+            1,
+            100,
+            220,
+            ExerciseId::GobletSquat,
+            None,
+            RecordMode::DemoOnly,
+            2,
+            vec![
+                SetMetrics {
+                    target_reps: 10,
+                    reps: 8,
+                    values: [0.0; 3],
+                    average_phase_seconds: [0.0; 2],
+                },
+                SetMetrics {
+                    target_reps: 10,
+                    reps: 10,
+                    values: [0.0; 3],
+                    average_phase_seconds: [0.0; 2],
+                },
+            ],
+        )
+        .unwrap();
+        assert_eq!(save_record(&mut history, &store, demo), HistoryWrite::Saved);
+
+        let restarted = load_history(&store.0);
+        let stored = restarted.latest().unwrap();
+        assert_eq!(stored.mode(), RecordMode::DemoOnly);
+        assert_eq!(stored.completed_sets(), 2);
+        assert_eq!(stored.total_reps(), 18);
+        assert_eq!(stored.duration_seconds(), 120);
+        assert!(
+            stored
+                .sets()
+                .iter()
+                .all(|set| set.values == [0.0; 3] && set.average_phase_seconds == [0.0; 2])
+        );
+        let summary = restarted.summary(ExerciseId::GobletSquat.spec());
+        assert_eq!(summary.sessions, 1, "a companion practice still counts");
+        assert_eq!(summary.trend_sessions, 0, "it never feeds the trend");
+        assert_eq!(
+            restarted
+                .exercise_trend(ExerciseId::GobletSquat.spec())
+                .demo_only_sessions,
+            1
+        );
+    }
+
+    #[test]
     fn a_feel_and_note_edit_survives_a_restart() {
         let directory = tempdir().unwrap();
         let store = SessionStoreResource(SessionStore::new(directory.path().join("session.json")));

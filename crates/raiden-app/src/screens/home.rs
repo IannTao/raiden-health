@@ -26,6 +26,7 @@ use crate::screens::{NavSection, Screen, SettingsSection, shell};
 use crate::session::{AppSession, SaveStatus, SessionStoreResource, persist};
 use crate::ui::ButtonPalette;
 use crate::voice::VoiceRuntime;
+use crate::workout::WorkoutLaunch;
 use crate::{theme, ui};
 
 #[derive(Component)]
@@ -56,8 +57,16 @@ enum QuickStartValue {
 #[derive(Component, Clone, Copy)]
 struct QuickStartRangeText(QuickStartField);
 
+/// Home entry for the no-recognition companion mode (#30).
+const DEMO_ONLY_START_LABEL: &str = "无识别伴练（不启用姿态评估）";
+const DEMO_ONLY_START_HINT: &str =
+    "没有摄像头、拒绝授权或画面中断时用这个入口：3D 节拍演示与语音照常，手动完成每一次和每一组。";
+
 #[derive(Component)]
 struct HomeStartButton;
+
+#[derive(Component)]
+struct HomeDemoOnlyButton;
 
 #[derive(Component)]
 struct HomeStartLabel;
@@ -480,10 +489,12 @@ fn spawn_quick_start_card(
                 observe(
                     |_: On<PointerClick>,
                      session: Res<AppSession>,
+                     mut launch: ResMut<WorkoutLaunch>,
                      mut next_screen: ResMut<NextState<Screen>>| {
                         if !session.can_start_workout() {
                             next_screen.set(Screen::SafetyGate);
                         } else if session.quick_start().can_start() {
+                            launch.request(session.quick_start());
                             // 自动跳过策略直接进入站位自检，不再经过示范页。
                             next_screen.set(session.workout_entry_screen());
                         }
@@ -491,6 +502,36 @@ fn spawn_quick_start_card(
                 ),
             ))
             .insert(InteractionDisabled);
+
+            card.spawn((
+                ui::button(
+                    DEMO_ONLY_START_LABEL,
+                    16.0,
+                    ui::ButtonPalette::secondary(),
+                    percent(100),
+                ),
+                HomeDemoOnlyButton,
+                observe(
+                    |_: On<PointerClick>,
+                     session: Res<AppSession>,
+                     mut launch: ResMut<WorkoutLaunch>,
+                     mut next_screen: ResMut<NextState<Screen>>| {
+                        if !session.can_start_workout() {
+                            next_screen.set(Screen::SafetyGate);
+                        } else if session.quick_start().can_start() {
+                            launch.request_demo_only(session.quick_start());
+                            let entry = if session.demo_mode() == raiden_exercise::DemoMode::Skip {
+                                Screen::WorkoutPreview
+                            } else {
+                                session.workout_entry_screen()
+                            };
+                            next_screen.set(entry);
+                        }
+                    },
+                ),
+            ))
+            .insert(InteractionDisabled);
+            card.spawn(ui::paragraph(DEMO_ONLY_START_HINT, 12.5, theme::TEXT_FAINT));
 
             card.spawn((
                 ui::paragraph(save_status.message(), 12.5, save_status_color(save_status)),
@@ -866,6 +907,7 @@ fn sync_start_button(
     session: Res<AppSession>,
     mut commands: Commands,
     buttons: Query<(Entity, Has<InteractionDisabled>), With<HomeStartButton>>,
+    demo_buttons: Query<(Entity, Has<InteractionDisabled>), With<HomeDemoOnlyButton>>,
     mut labels: Query<&mut Text, (With<HomeStartLabel>, Without<HomeStartHintText>)>,
     mut hints: Query<&mut Text, (With<HomeStartHintText>, Without<HomeStartLabel>)>,
 ) {
@@ -891,6 +933,13 @@ fn sync_start_button(
         }
     }
     for (entity, disabled) in &buttons {
+        if enabled && disabled {
+            commands.entity(entity).remove::<InteractionDisabled>();
+        } else if !enabled && !disabled {
+            commands.entity(entity).insert(InteractionDisabled);
+        }
+    }
+    for (entity, disabled) in &demo_buttons {
         if enabled && disabled {
             commands.entity(entity).remove::<InteractionDisabled>();
         } else if !enabled && !disabled {
@@ -1025,6 +1074,8 @@ mod tests {
             home_status::Light::Idle.label(),
             home_data::greeting(8),
             home_data::greeting(20),
+            DEMO_ONLY_START_LABEL,
+            DEMO_ONLY_START_HINT,
         ];
         for text in copies {
             for word in banned {

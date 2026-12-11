@@ -13,6 +13,8 @@ use bevy::ui::InteractionDisabled;
 use bevy::ui_widgets::observe;
 
 use super::workout_companion;
+use crate::beat::BeatSoundRuntime;
+use crate::demo_only;
 use crate::hud::WorkoutHud;
 use crate::pose::{CameraState, PoseRuntime, PreviewFrame};
 use crate::screens::Screen;
@@ -77,6 +79,27 @@ struct LiveCueText;
 struct MetricText;
 
 #[derive(Component)]
+struct RepCaptionText;
+
+#[derive(Component)]
+struct DemoModeBadge;
+
+#[derive(Component)]
+struct DemoOnlyControls;
+
+#[derive(Component)]
+struct BeatToggleLabel;
+
+#[derive(Component)]
+struct CameraFaultCard;
+
+#[derive(Component)]
+struct CameraFaultTitleText;
+
+#[derive(Component)]
+struct CameraFaultGuidanceText;
+
+#[derive(Component)]
 struct PauseButtonLabel;
 
 #[derive(Component)]
@@ -93,6 +116,9 @@ pub fn plugin(app: &mut App) {
                 sync_overlays,
                 sync_header,
                 sync_pause_label,
+                sync_demo_only_ui,
+                sync_camera_fault_card,
+                handle_demo_only_shortcuts,
             )
                 .chain()
                 .run_if(in_state(Screen::WorkoutPreview)),
@@ -196,6 +222,17 @@ fn header() -> impl Bundle {
                         ui::text("哑铃高脚杯深蹲 · 本组进行中", 34.0, theme::TEXT_PRIMARY),
                         WorkoutHeaderTitle,
                     ),
+                    (
+                        Node {
+                            padding: UiRect::axes(px(10), px(4)),
+                            border_radius: BorderRadius::all(px(999)),
+                            display: Display::None,
+                            ..default()
+                        },
+                        BackgroundColor(theme::SURFACE_ALT),
+                        children![(ui::text(demo_only::DEMO_ONLY_BADGE, 13.0, theme::ACCENT),)],
+                        DemoModeBadge,
+                    ),
                 ],
             ),
             voice::mute_button(),
@@ -282,7 +319,10 @@ fn spawn_live_panel(parent: &mut ChildSpawnerCommands<'_>) {
             LivePanel,
         ))
         .with_children(|panel| {
-            panel.spawn(ui::text("有效次数 / 目标次数", 20.0, theme::TEXT_MUTED));
+            panel.spawn((
+                ui::text("有效次数 / 目标次数", 20.0, theme::TEXT_MUTED),
+                RepCaptionText,
+            ));
             panel.spawn((ui::text("0 / 10", REP_FONT, theme::TEXT_PRIMARY), RepText));
             panel.spawn((
                 Node {
@@ -339,6 +379,7 @@ fn spawn_live_panel(parent: &mut ChildSpawnerCommands<'_>) {
                     GroupProgressFill,
                 )],
             ));
+            spawn_demo_only_controls(panel);
             panel.spawn((
                 ui::text("正在等待画面…", 26.0, theme::TEXT_PRIMARY),
                 StatusText,
@@ -365,6 +406,7 @@ fn spawn_live_panel(parent: &mut ChildSpawnerCommands<'_>) {
                 )],
             ));
 
+            spawn_camera_fault_card(panel);
             panel.spawn((ui::paragraph("", 16.0, theme::WARNING), GuidanceText));
             // Debug line: hidden unless `camera.show_debug_metrics` is on
             // (`sync_live` only flips it; the settings centre is #34).
@@ -466,6 +508,126 @@ fn spawn_live_panel(parent: &mut ChildSpawnerCommands<'_>) {
         });
 }
 
+fn spawn_demo_only_controls(parent: &mut ChildSpawnerCommands<'_>) {
+    parent
+        .spawn((
+            Node {
+                width: percent(100),
+                flex_direction: FlexDirection::Column,
+                row_gap: px(8),
+                display: Display::None,
+                ..default()
+            },
+            DemoOnlyControls,
+        ))
+        .with_children(|controls| {
+            controls.spawn((ui::paragraph(
+                "未启用姿态评估：每完成一次点「完成一次」，做完这一组点「完成本组」。",
+                14.0,
+                theme::TEXT_MUTED,
+            ),));
+            controls
+                .spawn(Node {
+                    width: percent(100),
+                    flex_direction: FlexDirection::Row,
+                    column_gap: px(8),
+                    ..default()
+                })
+                .with_children(|row| {
+                    row.spawn((
+                        ui::button(
+                            demo_only::DEMO_ONLY_ADD_REP_LABEL,
+                            22.0,
+                            ui::ButtonPalette::primary(),
+                            percent(56),
+                        ),
+                        observe(|_: On<PointerClick>, mut state: ResMut<WorkoutState>| {
+                            state.manual_rep();
+                        }),
+                    ));
+                    row.spawn((
+                        ui::button(
+                            demo_only::DEMO_ONLY_FINISH_SET_LABEL,
+                            20.0,
+                            ui::ButtonPalette::secondary(),
+                            percent(44),
+                        ),
+                        observe(|_: On<PointerClick>, mut state: ResMut<WorkoutState>| {
+                            state.finish_manual_set();
+                        }),
+                    ));
+                });
+            controls.spawn((
+                ui::button(
+                    demo_only::BEAT_SOUND_OFF_LABEL,
+                    15.0,
+                    ui::ButtonPalette::secondary(),
+                    percent(100),
+                ),
+                BeatToggleLabel,
+                observe(|_: On<PointerClick>, mut beat: ResMut<BeatSoundRuntime>| {
+                    beat.toggle();
+                }),
+            ));
+        });
+}
+
+fn spawn_camera_fault_card(parent: &mut ChildSpawnerCommands<'_>) {
+    parent
+        .spawn((
+            Node {
+                width: percent(100),
+                flex_direction: FlexDirection::Column,
+                row_gap: px(6),
+                padding: UiRect::all(px(12)),
+                border: UiRect::all(px(1)),
+                border_radius: BorderRadius::all(px(12)),
+                display: Display::None,
+                ..default()
+            },
+            BackgroundColor(theme::WARNING_SURFACE),
+            BorderColor::all(theme::DANGER),
+            CameraFaultCard,
+        ))
+        .with_children(|card| {
+            card.spawn((ui::text("", 16.0, theme::DANGER), CameraFaultTitleText));
+            card.spawn((
+                ui::paragraph("", 13.0, theme::TEXT_MUTED),
+                CameraFaultGuidanceText,
+            ));
+            card.spawn(Node {
+                width: percent(100),
+                flex_direction: FlexDirection::Row,
+                column_gap: px(8),
+                ..default()
+            })
+            .with_children(|row| {
+                row.spawn((
+                    ui::button(
+                        demo_only::RETRY_CAMERA_LABEL,
+                        15.0,
+                        ui::ButtonPalette::secondary(),
+                        percent(50),
+                    ),
+                    observe(|_: On<PointerClick>, mut runtime: ResMut<PoseRuntime>| {
+                        runtime.start();
+                    }),
+                ));
+                row.spawn((
+                    ui::button(
+                        demo_only::SWITCH_TO_DEMO_LABEL,
+                        15.0,
+                        ui::ButtonPalette::primary(),
+                        percent(50),
+                    ),
+                    observe(|_: On<PointerClick>, mut state: ResMut<WorkoutState>| {
+                        state.switch_to_demo_only();
+                    }),
+                ));
+            });
+        });
+}
+
 fn spawn_pause_overlay(parent: &mut ChildSpawnerCommands<'_>) {
     parent
         .spawn((
@@ -560,10 +722,110 @@ fn spawn_pause_overlay(parent: &mut ChildSpawnerCommands<'_>) {
 
 #[allow(
     clippy::type_complexity,
+    reason = "Bevy 系统的 Query 参数天生复杂，拆类型别名反而更难读"
+)]
+fn sync_demo_only_ui(
+    state: Res<WorkoutState>,
+    beat: Res<BeatSoundRuntime>,
+    mut nodes: ParamSet<(
+        Query<&mut Node, With<DemoModeBadge>>,
+        Query<&mut Node, With<DemoOnlyControls>>,
+        Query<&mut Node, With<EndSetButton>>,
+    )>,
+    mut texts: ParamSet<(
+        Query<&mut Text, With<RepCaptionText>>,
+        Query<&mut Text, With<BeatToggleLabel>>,
+    )>,
+) {
+    let demo = state.is_demo_only();
+    for mut node in &mut nodes.p0() {
+        node.display = if demo { Display::Flex } else { Display::None };
+    }
+    for mut node in &mut nodes.p1() {
+        node.display = if demo { Display::Flex } else { Display::None };
+    }
+    for mut node in &mut nodes.p2() {
+        node.display = if demo { Display::None } else { Display::Flex };
+    }
+    for mut text in &mut texts.p0() {
+        let label = if demo {
+            demo_only::DEMO_ONLY_COUNTER_LABEL
+        } else {
+            "有效次数 / 目标次数"
+        };
+        if text.as_str() != label {
+            **text = label.to_string();
+        }
+    }
+    let beat_label = if beat.is_enabled() {
+        demo_only::BEAT_SOUND_ON_LABEL
+    } else {
+        demo_only::BEAT_SOUND_OFF_LABEL
+    };
+    for mut text in &mut texts.p1() {
+        if text.as_str() != beat_label {
+            **text = beat_label.to_string();
+        }
+    }
+}
+
+fn sync_camera_fault_card(
+    runtime: Res<PoseRuntime>,
+    state: Res<WorkoutState>,
+    mut cards: Query<&mut Node, With<CameraFaultCard>>,
+    mut titles: Query<&mut Text, With<CameraFaultTitleText>>,
+    mut guidances: Query<&mut Text, (With<CameraFaultGuidanceText>, Without<CameraFaultTitleText>)>,
+) {
+    let failure = match &runtime.status().camera {
+        CameraState::Failed(error) if !state.is_demo_only() => Some(error),
+        _ => None,
+    };
+    for mut node in &mut cards {
+        node.display = if failure.is_some() {
+            Display::Flex
+        } else {
+            Display::None
+        };
+    }
+    let (title, guidance) = failure.map_or_else(
+        || (String::new(), String::new()),
+        |error| {
+            (
+                demo_only::fault_title(error),
+                demo_only::fault_guidance(error),
+            )
+        },
+    );
+    for mut text in &mut titles {
+        if text.as_str() != title {
+            **text = title.clone();
+        }
+    }
+    for mut text in &mut guidances {
+        if text.as_str() != guidance {
+            **text = guidance.clone();
+        }
+    }
+}
+
+/// Enter finishes a manually counted set; Space stays the global pause key.
+fn handle_demo_only_shortcuts(keys: Res<ButtonInput<KeyCode>>, mut state: ResMut<WorkoutState>) {
+    if state.is_demo_only()
+        && state.stage_is_active()
+        && !state.is_paused()
+        && keys.just_pressed(KeyCode::Enter)
+    {
+        state.finish_manual_set();
+    }
+}
+
+#[allow(
+    clippy::type_complexity,
     reason = "Bevy 系统的 Query/ParamSet 参数天生复杂，拆类型别名反而更难读"
 )]
 fn sync_preview(
     runtime: Res<PoseRuntime>,
+    state: Res<WorkoutState>,
     mut images: ResMut<Assets<Image>>,
     mut preview_nodes: Query<&mut ImageNode, With<WorkoutPreviewImage>>,
     mut overlays: ParamSet<(
@@ -585,11 +847,15 @@ fn sync_preview(
         }
     }
 
-    let placeholder_text = match &runtime.status().camera {
-        CameraState::Failed(error) => format!("{}\n{}", error.message_zh(), error.guidance_zh()),
-        CameraState::Starting => "正在打开摄像头…".to_string(),
-        _ if runtime.preview().is_some() => String::new(),
-        _ => "正在等待摄像头画面…".to_string(),
+    let placeholder_text = if state.is_demo_only() {
+        "无识别伴练模式 · 不使用摄像头".to_string()
+    } else {
+        match &runtime.status().camera {
+            CameraState::Failed(error) => demo_only::fault_guidance(error),
+            CameraState::Starting => "正在打开摄像头…".to_string(),
+            _ if runtime.preview().is_some() => String::new(),
+            _ => "正在等待摄像头画面…".to_string(),
+        }
     };
     for (mut text, mut node) in &mut overlays.p0() {
         if text.as_str() != placeholder_text {
@@ -649,7 +915,7 @@ fn sync_live(
     buttons: Query<(Entity, Has<InteractionDisabled>), With<EndSetButton>>,
     mut commands: Commands,
 ) {
-    let can_end_set = state.stage_is_active() && !state.is_paused();
+    let can_end_set = state.stage_is_active() && !state.is_paused() && !state.is_demo_only();
     for (entity, disabled) in &buttons {
         if !can_end_set && !disabled {
             commands.entity(entity).insert(InteractionDisabled);
@@ -686,6 +952,11 @@ fn sync_live(
             "训练已暂停 · 计次与倒计时已停止".to_string(),
             theme::WARNING,
         )
+    } else if state.is_demo_only() {
+        (
+            "无识别伴练 · 手动计数中（未启用姿态评估）".to_string(),
+            theme::ACCENT,
+        )
     } else if camera_failed {
         ("摄像头不可用 · 计数已停止".to_string(), theme::DANGER)
     } else if runtime.observation().is_none() {
@@ -700,10 +971,12 @@ fn sync_live(
         text_color.0 = color;
     }
 
-    let guidance_text = if let CameraState::Failed(error) = &runtime.status().camera {
-        error.guidance_zh().to_string()
-    } else if state.is_paused() {
+    let guidance_text = if state.is_paused() {
         "按 Space 或「继续训练」恢复；暂停期间的动作不会补算。".to_string()
+    } else if state.is_demo_only() {
+        demo_only::DEMO_ONLY_TRAINING_HINT.to_string()
+    } else if let CameraState::Failed(error) = &runtime.status().camera {
+        demo_only::fault_guidance(error)
     } else {
         state.guidance().unwrap_or("").to_string()
     };
@@ -717,6 +990,9 @@ fn sync_live(
     let (cue_text, cue_color) = match cue {
         Some(cue) => (cue.text.to_string(), theme::ACCENT),
         None if state.is_paused() => ("训练已暂停，提示已收起。".to_string(), theme::TEXT_MUTED),
+        None if state.is_demo_only() => {
+            (demo_only::DEMO_ONLY_LIVE_CUE.to_string(), theme::TEXT_MUTED)
+        }
         None => ("暂无提示，保持稳定节奏。".to_string(), theme::TEXT_MUTED),
     };
     for (mut text, mut text_color) in &mut texts.p4() {
@@ -796,6 +1072,8 @@ fn sync_header(
         "哑铃高脚杯深蹲 · 训练完成"
     } else if state.is_paused() {
         "哑铃高脚杯深蹲 · 已暂停"
+    } else if state.is_demo_only() {
+        "无识别伴练 · 本组进行中"
     } else {
         "哑铃高脚杯深蹲 · 本组进行中"
     };

@@ -11,6 +11,7 @@ use bevy::prelude::*;
 
 use crate::screens::Screen;
 use crate::session::AppSession;
+use crate::workout::WorkoutState;
 
 pub use worker::{CameraState, ModelState, Observation, PipelineStatus, PoseRuntime, PreviewFrame};
 
@@ -25,16 +26,41 @@ impl Plugin for PosePlugin {
             .add_systems(OnEnter(Screen::WorkoutPreview), start_pipeline_if_stopped)
             .add_systems(OnEnter(Screen::Home), stop_pipeline)
             .add_systems(OnEnter(Screen::Demonstration), stop_pipeline)
-            .add_systems(OnEnter(Screen::SafetyGate), stop_pipeline);
+            .add_systems(OnEnter(Screen::SafetyGate), stop_pipeline)
+            .add_systems(Update, stop_pipeline_in_companion_mode);
     }
 }
 
-fn start_pipeline(session: Res<AppSession>, mut runtime: ResMut<PoseRuntime>) {
+/// `demo_only` (#30) must never open or keep the camera: the companion is
+/// manual and its record carries no posture metrics. This also covers the
+/// screen-entry ordering where `prepare_*` initialises the flow after the
+/// pipeline's `OnEnter` system ran.
+fn stop_pipeline_in_companion_mode(state: Res<WorkoutState>, mut runtime: ResMut<PoseRuntime>) {
+    if state.is_demo_only() && runtime.is_running() {
+        runtime.stop();
+    }
+}
+
+fn start_pipeline(
+    session: Res<AppSession>,
+    state: Res<WorkoutState>,
+    mut runtime: ResMut<PoseRuntime>,
+) {
+    if state.is_demo_only() {
+        return;
+    }
     runtime.set_mirror(session.camera_mirror());
     runtime.start();
 }
 
-fn start_pipeline_if_stopped(session: Res<AppSession>, mut runtime: ResMut<PoseRuntime>) {
+fn start_pipeline_if_stopped(
+    session: Res<AppSession>,
+    state: Res<WorkoutState>,
+    mut runtime: ResMut<PoseRuntime>,
+) {
+    if state.is_demo_only() {
+        return;
+    }
     runtime.set_mirror(session.camera_mirror());
     runtime.start_if_stopped();
 }

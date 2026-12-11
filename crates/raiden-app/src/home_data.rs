@@ -11,7 +11,7 @@ use std::path::Path;
 
 use chrono::{Datelike, Duration as ChronoDuration, FixedOffset, NaiveDate, TimeZone, Timelike};
 use raiden_exercise::ExerciseId;
-use raiden_history::{HistorySummary, TrainingHistory};
+use raiden_history::{HistorySummary, RecordMode, TrainingHistory};
 
 /// Monday-to-Sunday view of the current week.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -55,7 +55,12 @@ pub fn weekly_rhythm(
         groups.insert(record.session_group());
         rhythm.records += 1;
         rhythm.completed_sets += u32::from(record.completed_sets());
-        rhythm.total_reps += record.total_reps();
+        if record.mode() == RecordMode::Assessed {
+            // The home card calls this 「累计有效次数」. `demo_only` stores
+            // completed reps, not effective reps, so it never adds here; the
+            // session, duration and set volume still count as training.
+            rhythm.total_reps += record.total_reps();
+        }
     }
     rhythm.sessions = groups.len();
     rhythm
@@ -286,6 +291,45 @@ mod tests {
         assert_eq!(rhythm.records, 3);
         assert_eq!(rhythm.completed_sets, 3);
         assert_eq!(rhythm.total_reps, 32);
+    }
+
+    #[test]
+    fn a_demo_only_record_counts_training_but_not_effective_reps() {
+        let timestamp = unix("2026-12-09", 9, 0);
+        let demo = TrainingRecord::new(
+            9,
+            timestamp,
+            timestamp,
+            ExerciseId::GobletSquat,
+            None,
+            RecordMode::DemoOnly,
+            3,
+            vec![SetMetrics {
+                target_reps: 10,
+                reps: 12,
+                values: [0.0; 3],
+                average_phase_seconds: [0.0; 2],
+            }],
+        )
+        .expect("one completed companion set");
+        let assessed = record(
+            10,
+            unix("2026-12-09", 10, 0),
+            ExerciseId::GobletSquat,
+            0.7,
+            9,
+        );
+        let history = TrainingHistory::from_records([demo, assessed]);
+        let today = NaiveDate::parse_from_str("2026-12-10", "%Y-%m-%d").unwrap();
+        let rhythm = weekly_rhythm(&history, today, offset());
+
+        assert_eq!(rhythm.sessions, 2, "the companion practice counts");
+        assert_eq!(rhythm.records, 2);
+        assert_eq!(rhythm.completed_sets, 2);
+        assert_eq!(
+            rhythm.total_reps, 9,
+            "only assessed effective reps feed the home counter"
+        );
     }
 
     #[test]
