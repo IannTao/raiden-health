@@ -43,6 +43,24 @@ pub const MAX_TOTAL_SETS: u8 = 12;
 /// three-second voice + visual countdown before the first set starts.
 pub const AUTO_COUNTDOWN_SECONDS: u64 = 3;
 
+/// Rep indices that always get a short spoken count (#28). The last two reps
+/// are added on top of these, derived from the set target.
+pub const REP_MILESTONES: [u8; 3] = [3, 5, 8];
+
+/// Range the rest page's "next set target" stepper may reach. The app clamps
+/// to the exercise's own safe range first; this is the last line of defence so
+/// a bad caller can never create a zero- or absurd-target set.
+pub const TARGET_REPS_MIN: u8 = 1;
+/// Upper bound for the rest page's next-set target adjustment.
+pub const TARGET_REPS_MAX: u8 = 99;
+
+/// Whether `reps` is one of the spoken milestones for a set targeting
+/// `target_reps`: the fixed 3/5/8 marks plus the last two reps.
+pub fn is_rep_milestone(reps: u8, target_reps: u8) -> bool {
+    REP_MILESTONES.contains(&reps)
+        || (target_reps > 0 && (reps == target_reps || reps.saturating_add(1) == target_reps))
+}
+
 /// One stage of a single exercise practice.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Stage {
@@ -185,6 +203,10 @@ pub enum FlowEvent {
     RestExtended,
     /// "提前开始下一组".
     RestSkipped,
+    /// Rest-page stepper: change the next set's target effective reps. The
+    /// override covers that one upcoming set; the persisted defaults are
+    /// never written.
+    NextTargetAdjusted(u8),
     /// Freeze counting, the countdown and voice.
     Pause,
     /// Continue without backfilling the paused interval.
@@ -239,6 +261,15 @@ pub enum FlowPrompt {
         /// Target reps for this set.
         target_reps: u8,
     },
+    /// One effective rep landed on a spoken milestone (3/5/8 or the last two
+    /// reps). The caller submits it with [`raiden_cue::SpeechPriority::RepCount`];
+    /// a dropped milestone is never replayed.
+    RepMilestone {
+        /// Reps counted so far in the set.
+        reps: u8,
+        /// Target reps for this set.
+        target_reps: u8,
+    },
     /// A set finished and was added to the pending record.
     SetFinished {
         /// 1-based set number.
@@ -262,6 +293,13 @@ pub enum FlowPrompt {
     },
     /// The rest countdown was skipped.
     RestSkipped,
+    /// The next set's target effective reps changed from the rest page.
+    NextTargetAdjusted {
+        /// 1-based set number that will use the new target.
+        set: u8,
+        /// New target effective reps for that set.
+        target_reps: u8,
+    },
     /// Ten seconds of rest remain (voice reminder).
     RestTenSeconds,
     /// Five seconds of rest remain (voice reminder).
@@ -342,6 +380,13 @@ pub struct FlowMachine {
     paused: bool,
     pause_started_at: Option<Duration>,
     current_reps: u8,
+    /// Target for the current set, or the next set while resting. Adjusted
+    /// only through [`FlowEvent::NextTargetAdjusted`]; the original
+    /// configuration in [`Self::config`] is never rewritten.
+    target_reps: u8,
+    /// Whether the upcoming set received a rest-page target override. The
+    /// override covers exactly one set, then the configured target returns.
+    next_target_adjusted: bool,
     sets: Vec<SetSummary>,
     rest: Option<RestTimer>,
     rest_ten_announced: bool,
@@ -370,6 +415,8 @@ impl FlowMachine {
             paused: false,
             pause_started_at: None,
             current_reps: 0,
+            target_reps: config.target_reps,
+            next_target_adjusted: false,
             sets: Vec::new(),
             rest: None,
             rest_ten_announced: false,
@@ -423,8 +470,14 @@ impl FlowMachine {
                     self.current_reps = self.current_reps.saturating_add(1);
                     prompts.push(FlowPrompt::RepCounted {
                         reps: self.current_reps,
-                        target_reps: self.config.target_reps,
+                        target_reps: self.target_reps,
                     });
+                    if is_rep_milestone(self.current_reps, self.target_reps) {
+                        prompts.push(FlowPrompt::RepMilestone {
+                            reps: self.current_reps,
+                            target_reps: self.target_reps,
+                        });
+                    }
                 }
             }
             FlowEvent::SetFinished(summary) => {
@@ -461,6 +514,16 @@ impl FlowMachine {
                     }
                     self.leave_rest();
                     prompts.push(FlowPrompt::RestSkipped);
+                }
+            }
+            FlowEvent::NextTargetAdjusted(target_reps) => {
+                if self.stage == Stage::Rest {
+                    self.target_reps = target_reps.clamp(TARGET_REPS_MIN, TARGET_REPS_MAX);
+                    self.next_target_adjusted = true;
+                    prompts.push(FlowPrompt::NextTargetAdjusted {
+                        set: self.completed_sets().saturating_add(1),
+                        target_reps: self.target_reps,
+                    });
                 }
             }
             FlowEvent::Pause => {
@@ -516,7 +579,7 @@ impl FlowMachine {
             self.stage = Stage::Training;
             prompts.push(FlowPrompt::TrainingStarted {
                 set: self.current_set(),
-                target_reps: self.config.target_reps,
+                target_reps: self.target_reps,
             });
         } else {
             self.stage = Stage::Countdown;
@@ -537,7 +600,7 @@ impl FlowMachine {
             self.stage = Stage::Training;
             prompts.push(FlowPrompt::TrainingStarted {
                 set: self.current_set(),
-                target_reps: self.config.target_reps,
+                target_reps: self.target_reps,
             });
             return;
         }
@@ -567,6 +630,12 @@ impl FlowMachine {
             reason: summary.reason,
         });
         self.sets.push(summary);
+        // A rest-page adjustment covers exactly the set that just finished;
+        // the following rest page shows the configured target again.
+        if self.next_target_adjusted {
+            self.target_reps = self.config.target_reps;
+            self.next_target_adjusted = false;
+        }
         if self.completed_sets() >= self.config.total_sets {
             self.begin_save(prompts);
         } else {
@@ -591,13 +660,19 @@ impl FlowMachine {
             return;
         }
         let remaining = self.rest_remaining_seconds();
-        if !self.rest_ten_announced && remaining <= 10 {
+        let five_due = !self.rest_five_announced && remaining <= 5;
+        let ten_due = !self.rest_ten_announced && remaining <= 10;
+        if five_due {
+            // One frame may jump over both thresholds (for example after a
+            // stalled render loop). The arbiter allows at most one sentence,
+            // so the more urgent five-second line wins and the ten-second one
+            // is marked spoken instead of arriving late on the next tick.
             self.rest_ten_announced = true;
-            prompts.push(FlowPrompt::RestTenSeconds);
-        }
-        if !self.rest_five_announced && remaining <= 5 {
             self.rest_five_announced = true;
             prompts.push(FlowPrompt::RestFiveSeconds);
+        } else if ten_due {
+            self.rest_ten_announced = true;
+            prompts.push(FlowPrompt::RestTenSeconds);
         }
     }
 
@@ -771,9 +846,11 @@ impl FlowMachine {
         self.config.total_sets
     }
 
-    /// Requested effective reps per set.
+    /// Target effective reps for the current set (or the upcoming set while
+    /// resting). Starts from the configured target; a rest-page adjustment
+    /// overrides exactly the next set, then the configured target returns.
     pub fn target_reps(&self) -> u8 {
-        self.config.target_reps
+        self.target_reps
     }
 
     /// Whether the practice records assessed metrics or the companion mode.

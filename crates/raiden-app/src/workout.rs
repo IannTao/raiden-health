@@ -73,6 +73,30 @@ fn countdown_number_zh(seconds: u8) -> String {
     }
 }
 
+/// Short Chinese number used by the milestone rep count. The exercise registry
+/// keeps targets within 8–15 in V1; anything beyond 20 falls back to digits,
+/// which the offline Chinese voice still reads naturally.
+fn rep_count_number_zh(reps: u8) -> String {
+    const DIGITS: [&str; 10] = ["零", "一", "二", "三", "四", "五", "六", "七", "八", "九"];
+    match reps {
+        0..=9 => DIGITS[usize::from(reps)].to_string(),
+        10 => "十".to_string(),
+        11..=19 => format!("十{}", DIGITS[usize::from(reps - 10)]),
+        20 => "二十".to_string(),
+        other => other.to_string(),
+    }
+}
+
+/// Spoken milestone text, for example `三次`.
+pub fn rep_count_text(reps: u8) -> String {
+    format!("{}次", rep_count_number_zh(reps))
+}
+
+/// Rest-tail reminder lines. They share the single-sentence arbiter with every
+/// other spoken cue.
+pub const REST_TEN_SECONDS_TEXT: &str = "休息还剩十秒";
+pub const REST_FIVE_SECONDS_TEXT: &str = "休息还剩五秒";
+
 #[derive(Debug, Default)]
 struct LiveCueRuntime {
     arbitrator: LiveCueArbitrator,
@@ -344,13 +368,20 @@ impl WorkoutState {
         prompts
     }
 
-    /// Maps the machine's prompt events onto log lines and the station voice
-    /// queue. Rest reminders and rep milestones stay log-only in #26; the
-    /// priority table already has their final slots (#28).
+    /// Maps the machine's prompt events onto log lines and the shared voice
+    /// queue. Rest reminders and rep milestones are submitted to the same
+    /// arbiter as every other cue (#28); a dropped line is never replayed.
     fn log_prompts(&mut self, prompts: &[FlowPrompt]) {
         for prompt in prompts {
             match prompt {
                 FlowPrompt::DemonstrationFinished | FlowPrompt::RepCounted { .. } => {}
+                FlowPrompt::RepMilestone { reps, target_reps } => {
+                    info!("里程碑报数：第 {reps} / {target_reps} 次");
+                    self.pending_voice = Some(PendingVoice {
+                        text: rep_count_text(*reps),
+                        priority: SpeechPriority::RepCount,
+                    });
+                }
                 FlowPrompt::CountdownStarted { seconds } => {
                     info!("站位已锁定：{seconds} 秒后自动开始跟练");
                     // Short on purpose: the next countdown number arrives one
@@ -387,8 +418,23 @@ impl WorkoutState {
                 FlowPrompt::RestSkipped => {
                     info!("提前开始下一组：进入第 {} 组站位准备", self.current_set())
                 }
-                FlowPrompt::RestTenSeconds => debug!("组间休息剩余 10 秒"),
-                FlowPrompt::RestFiveSeconds => debug!("组间休息剩余 5 秒"),
+                FlowPrompt::NextTargetAdjusted { set, target_reps } => {
+                    info!("第 {set} 组目标有效次数调整为 {target_reps} 次（仅本次训练）")
+                }
+                FlowPrompt::RestTenSeconds => {
+                    debug!("组间休息剩余 10 秒");
+                    self.pending_voice = Some(PendingVoice {
+                        text: REST_TEN_SECONDS_TEXT.to_string(),
+                        priority: SpeechPriority::RestReminder,
+                    });
+                }
+                FlowPrompt::RestFiveSeconds => {
+                    debug!("组间休息剩余 5 秒");
+                    self.pending_voice = Some(PendingVoice {
+                        text: REST_FIVE_SECONDS_TEXT.to_string(),
+                        priority: SpeechPriority::RestReminder,
+                    });
+                }
                 FlowPrompt::RestFinished => {
                     info!("组间休息结束，进入第 {} 组站位准备", self.current_set())
                 }
@@ -775,6 +821,26 @@ impl WorkoutState {
         self.send(FlowEvent::RestSkipped);
     }
 
+    /// Rest-page stepper for the next set's target effective reps.
+    ///
+    /// Clamped to the exercise's safe range, applies to this session's next
+    /// set only and never touches the stored quick-start defaults or any
+    /// already-finished set. Returns whether the value changed.
+    pub fn adjust_next_target(&mut self, delta: i16) -> bool {
+        if !self.is_resting() {
+            return false;
+        }
+        let range = self.exercise_id.spec().rep_range;
+        let current = i32::from(self.target_reps());
+        let next = (current + i32::from(delta)).clamp(i32::from(range.min), i32::from(range.max));
+        let next = u8::try_from(next).unwrap_or(self.target_reps());
+        if next == self.target_reps() {
+            return false;
+        }
+        self.send(FlowEvent::NextTargetAdjusted(next));
+        true
+    }
+
     /// "重做本组": discard the in-progress set and return to the station check.
     /// Completed sets are kept; the set index does not advance.
     pub fn redo_set(&mut self) -> bool {
@@ -902,7 +968,7 @@ impl Plugin for WorkoutPlugin {
             .add_systems(Update, (finalize_flow, drive_flow_screen).chain())
             .add_systems(
                 Update,
-                (advance_workout, forward_live_cue)
+                (advance_workout, forward_live_cue, forward_workout_voice)
                     .chain()
                     .run_if(in_state(Screen::WorkoutPreview)),
             )
@@ -1077,6 +1143,15 @@ fn advance_workout(
 fn forward_live_cue(mut state: ResMut<WorkoutState>, mut voice: ResMut<VoiceRuntime>) {
     if let Some(cue) = state.take_pending_cue() {
         voice.submit_live_cue(cue.text, cue.priority, cue.detected_at, cue.issue);
+    }
+}
+
+/// Sends the rep-count / rest-reminder line produced this frame through the
+/// same arbiter as the live cues. The station screen keeps its own forwarder
+/// for the countdown.
+pub fn forward_workout_voice(mut state: ResMut<WorkoutState>, mut voice: ResMut<VoiceRuntime>) {
+    if let Some(prompt) = state.take_pending_voice() {
+        voice.speak_priority(&prompt.text, prompt.priority);
     }
 }
 
@@ -1660,5 +1735,177 @@ mod tests {
         assert_eq!(summary.exercise_id, ExerciseId::GobletSquat);
         assert_eq!(summary.metrics.len(), 3);
         assert_eq!(summary.advice.len(), 3);
+    }
+
+    #[test]
+    fn milestone_reps_are_voiced_with_the_rep_count_priority() {
+        let mut state = active_state();
+        let mut spoken = Vec::new();
+        for _ in 0..10 {
+            state.send(FlowEvent::RepCompleted);
+            if let Some(voice) = state.take_pending_voice() {
+                assert_eq!(voice.priority, SpeechPriority::RepCount);
+                spoken.push(voice.text);
+            }
+        }
+        assert_eq!(
+            spoken,
+            vec!["三次", "五次", "八次", "九次", "十次"],
+            "only 3/5/8 and the last two reps may be spoken"
+        );
+        assert!(
+            state.take_pending_voice().is_none(),
+            "the voice queue never accumulates a backlog"
+        );
+    }
+
+    #[test]
+    fn pausing_or_stopping_clears_a_pending_rep_count() {
+        let mut state = active_state();
+        for _ in 0..3 {
+            state.send(FlowEvent::RepCompleted);
+        }
+        assert_eq!(
+            state.take_pending_voice().map(|voice| voice.text),
+            Some("三次".to_string())
+        );
+
+        state.send(FlowEvent::RepCompleted);
+        assert!(
+            state.take_pending_voice().is_none(),
+            "rep four is not a milestone"
+        );
+        state.pause();
+        assert!(
+            state.take_pending_voice().is_none(),
+            "pause goes through the immediate-stop path"
+        );
+
+        state.resume();
+        for _ in 0..2 {
+            state.send(FlowEvent::RepCompleted);
+        }
+        assert!(state.take_pending_voice().is_some());
+        state.stop();
+        assert!(
+            state.take_pending_voice().is_none(),
+            "emergency stop never leaves a queued sentence"
+        );
+    }
+
+    #[test]
+    fn rest_tail_reminders_are_voiced_once_each_through_the_same_arbiter() {
+        let mut state = active_state();
+        state.end_set().expect("first set ends");
+        assert!(state.is_resting());
+        assert!(state.take_pending_voice().is_none());
+
+        state.tick_rest(Duration::from_secs(50));
+        let ten = state.take_pending_voice().expect("ten-second reminder");
+        assert_eq!(ten.text, REST_TEN_SECONDS_TEXT);
+        assert_eq!(ten.priority, SpeechPriority::RestReminder);
+
+        state.tick_rest(Duration::from_secs(1));
+        assert!(state.take_pending_voice().is_none(), "no repeat");
+
+        state.tick_rest(Duration::from_secs(4));
+        let five = state.take_pending_voice().expect("five-second reminder");
+        assert_eq!(five.text, REST_FIVE_SECONDS_TEXT);
+        assert_eq!(five.priority, SpeechPriority::RestReminder);
+
+        state.tick_rest(Duration::from_secs(4));
+        assert!(state.take_pending_voice().is_none(), "no repeat");
+    }
+
+    #[test]
+    fn the_rest_target_change_is_session_only_and_survives_a_store_roundtrip() {
+        use crate::session::AppSession;
+        use raiden_domain::WorkoutPreferences;
+        use raiden_store::SessionSnapshot;
+
+        let directory = tempdir().unwrap();
+        let path = directory.path().join("session.json");
+        let store = SessionStore::new(&path);
+        let mut snapshot = SessionSnapshot::new(true, WorkoutPreferences::default());
+        snapshot.training.target_reps = 10;
+        store.save(&snapshot).unwrap();
+
+        let session = AppSession::from_snapshot(store.load().session);
+        assert_eq!(session.quick_start().target_reps(), 10);
+
+        let mut state = WorkoutState::default();
+        state.begin_quick_start_with(session.quick_start(), false);
+        state.finish_demonstration();
+        state.mark_station_ready();
+        state.start_set();
+        let first = state.end_set().expect("first set ends");
+        assert_eq!(first.target_reps, 10);
+
+        assert!(state.adjust_next_target(2));
+        assert_eq!(state.target_reps(), 12, "the next set uses the new target");
+        assert_eq!(
+            session.quick_start().target_reps(),
+            10,
+            "the stored defaults are never rewritten by the rest page"
+        );
+        assert_eq!(
+            state.last_summary().expect("finished set").target_reps,
+            10,
+            "an already-finished set keeps its original target"
+        );
+        assert!(!state.adjust_next_target(1), "the safe range clamps at 12");
+
+        state.skip_rest();
+        state.mark_station_ready();
+        state.start_set();
+        let second = state.end_set().expect("second set ends");
+        assert_eq!(second.target_reps, 12);
+        assert_eq!(
+            state.target_reps(),
+            10,
+            "the override covered only the set that just finished"
+        );
+
+        state.skip_rest();
+        state.mark_station_ready();
+        state.start_set();
+        let third = state.end_set().expect("third set ends");
+        assert_eq!(third.target_reps, 10);
+        let record = state.training_record(1, 0, 0).expect("record");
+        assert_eq!(
+            record
+                .sets()
+                .iter()
+                .map(|set| set.target_reps)
+                .collect::<Vec<_>>(),
+            vec![10, 12, 10]
+        );
+
+        let reloaded = SessionStore::new(&path).load().session;
+        assert_eq!(
+            reloaded.training.target_reps, 10,
+            "session.json still carries the default target after the session"
+        );
+        assert_eq!(reloaded.training.sets, session.quick_start().sets());
+    }
+
+    #[test]
+    fn new_spoken_copy_avoids_absolute_and_medical_wording() {
+        let banned = ["标准", "错误", "不达标", "诊断", "治疗", "处方", "打分"];
+        let mut texts = vec![
+            REST_TEN_SECONDS_TEXT.to_string(),
+            REST_FIVE_SECONDS_TEXT.to_string(),
+        ];
+        for reps in 1..=20 {
+            texts.push(rep_count_text(reps));
+        }
+        for text in texts {
+            for word in banned {
+                assert!(!text.contains(word), "{text:?} contains banned word {word}");
+            }
+        }
+        assert_eq!(rep_count_text(3), "三次");
+        assert_eq!(rep_count_text(10), "十次");
+        assert_eq!(rep_count_text(12), "十二次");
     }
 }

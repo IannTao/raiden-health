@@ -10,12 +10,20 @@ use bevy::ui_widgets::observe;
 
 use crate::screens::Screen;
 use crate::voice::{self, VoiceRuntime};
-use crate::workout::{Interrupt, WorkoutState, interrupt_training};
+use crate::workout::{self, Interrupt, WorkoutState, interrupt_training};
 use crate::{theme, ui};
 use raiden_exercise::SetSummary;
 
+/// Copy for the rest-page next-set stepper. Kept together so the wording test
+/// sees exactly what the page renders.
+pub const TARGET_ADJUST_TITLE: &str = "下一组目标有效次数";
+pub const TARGET_ADJUST_SAVED_HINT: &str = "只影响接下来这一组，不会改变首页的默认参数。";
+
 #[derive(Component)]
 struct RestSetText;
+
+#[derive(Component)]
+struct RestTargetText;
 
 #[derive(Component)]
 struct RestCountdownText;
@@ -39,7 +47,15 @@ pub fn plugin(app: &mut App) {
     app.add_systems(OnEnter(Screen::Rest), (setup, ensure_resting).chain())
         .add_systems(
             Update,
-            (tick_rest, sync_rest, sync_pause_overlay, sync_pause_label)
+            (
+                tick_rest,
+                // Same frame as the 10/5-second text colour change: the
+                // reminder voice is submitted through the shared arbiter.
+                workout::forward_workout_voice,
+                sync_rest,
+                sync_pause_overlay,
+                sync_pause_label,
+            )
                 .chain()
                 .run_if(in_state(Screen::Rest)),
         );
@@ -51,7 +67,8 @@ fn ensure_resting(state: Res<WorkoutState>, mut next_screen: ResMut<NextState<Sc
     }
 }
 
-fn setup(mut commands: Commands) {
+fn setup(mut commands: Commands, state: Res<WorkoutState>) {
+    let rep_range = state.exercise_id().spec().rep_range;
     commands
         .spawn((
             ui::screen_root(),
@@ -76,7 +93,7 @@ fn setup(mut commands: Commands) {
                     ..default()
                 })
                 .with_children(|row| {
-                    spawn_countdown(row);
+                    spawn_countdown(row, rep_range.min, rep_range.max);
                     spawn_summary(row);
                 });
                 page.spawn(ui::paragraph(
@@ -118,7 +135,7 @@ fn header() -> impl Bundle {
     )
 }
 
-fn spawn_countdown(parent: &mut ChildSpawnerCommands<'_>) {
+fn spawn_countdown(parent: &mut ChildSpawnerCommands<'_>, target_min: u8, target_max: u8) {
     parent
         .spawn((
             Node {
@@ -163,6 +180,56 @@ fn spawn_countdown(parent: &mut ChildSpawnerCommands<'_>) {
                 "倒计时结束会自动进入下一组的站位自检；如果还想多休息一会儿，可以点「+15 秒」。",
                 14.0,
                 theme::TEXT_MUTED,
+            ));
+            panel.spawn(ui::divider());
+            panel.spawn((
+                Node {
+                    width: percent(100),
+                    justify_content: JustifyContent::SpaceBetween,
+                    align_items: AlignItems::Center,
+                    column_gap: px(12),
+                    ..default()
+                },
+                children![
+                    (
+                        Node {
+                            flex_direction: FlexDirection::Column,
+                            row_gap: px(2),
+                            ..default()
+                        },
+                        children![
+                            ui::text(TARGET_ADJUST_TITLE, 15.0, theme::TEXT_MUTED),
+                            (ui::text("", 26.0, theme::ACCENT), RestTargetText),
+                        ],
+                    ),
+                    (
+                        Node {
+                            flex_direction: FlexDirection::Row,
+                            column_gap: px(8),
+                            flex_shrink: 0.0,
+                            ..default()
+                        },
+                        children![
+                            (
+                                ui::stepper_button("-", ui::ButtonPalette::secondary()),
+                                observe(|_: On<PointerClick>, mut state: ResMut<WorkoutState>| {
+                                    state.adjust_next_target(-1);
+                                },),
+                            ),
+                            (
+                                ui::stepper_button("+", ui::ButtonPalette::secondary()),
+                                observe(|_: On<PointerClick>, mut state: ResMut<WorkoutState>| {
+                                    state.adjust_next_target(1);
+                                },),
+                            ),
+                        ],
+                    ),
+                ],
+            ));
+            panel.spawn(ui::paragraph(
+                format!("{TARGET_ADJUST_SAVED_HINT}可调范围 {target_min}–{target_max} 次。"),
+                13.0,
+                theme::TEXT_FAINT,
             ));
             panel.spawn(ui::divider());
             panel.spawn((
@@ -355,17 +422,31 @@ fn sync_rest(
     state: Res<WorkoutState>,
     mut progress: Query<&mut Node, With<RestProgressFill>>,
     mut texts: ParamSet<(
-        Query<&mut Text, With<RestCountdownText>>,
+        Query<(&mut Text, &mut TextColor), With<RestCountdownText>>,
         Query<&mut Text, With<RestSetText>>,
         Query<&mut Text, With<RestSummaryText>>,
         Query<(&RestAdviceText, &mut Text)>,
+        Query<&mut Text, With<RestTargetText>>,
     )>,
 ) {
     let remaining = state.rest_remaining_seconds();
     let countdown_text = format!("{:02}:{:02}", remaining / 60, remaining % 60);
-    for mut text in &mut texts.p0() {
+    let countdown_color = if remaining <= 10 {
+        theme::WARNING
+    } else {
+        theme::TEXT_PRIMARY
+    };
+    for (mut text, mut color) in &mut texts.p0() {
         if text.as_str() != countdown_text {
             **text = countdown_text.clone();
+        }
+        color.0 = countdown_color;
+    }
+
+    let target_line = format!("{} 次", state.target_reps());
+    for mut text in &mut texts.p4() {
+        if text.as_str() != target_line {
+            **text = target_line.clone();
         }
     }
 
@@ -445,6 +526,26 @@ fn sync_pause_label(
     for mut text in &mut labels {
         if text.as_str() != label {
             **text = label.to_string();
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn next_target_copy_avoids_absolute_and_medical_wording() {
+        let banned = ["标准", "错误", "不达标", "诊断", "治疗", "处方", "打分"];
+        let texts = [
+            TARGET_ADJUST_TITLE.to_string(),
+            TARGET_ADJUST_SAVED_HINT.to_string(),
+            format!("{TARGET_ADJUST_SAVED_HINT}可调范围 8–12 次。"),
+        ];
+        for text in texts {
+            for word in banned {
+                assert!(!text.contains(word), "{text:?} contains banned word {word}");
+            }
         }
     }
 }
