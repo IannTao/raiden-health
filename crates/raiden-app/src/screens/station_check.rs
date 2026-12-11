@@ -15,7 +15,7 @@ use crate::pose::{CameraState, ModelState, PoseRuntime, PreviewFrame};
 use crate::screens::Screen;
 use crate::voice::{self, VoiceRuntime};
 use crate::workout::WorkoutState;
-use crate::{theme, ui};
+use crate::{demo_only, theme, ui};
 use raiden_flow::Stage;
 use raiden_pose::keypoint::KeypointKind;
 use raiden_pose::station::{StationConfig, StationState};
@@ -472,6 +472,28 @@ fn spawn_panel(parent: &mut ChildSpawnerCommands<'_>) {
             ));
             panel.spawn((
                 ui::button(
+                    demo_only::SWITCH_TO_DEMO_LABEL,
+                    16.0,
+                    ui::ButtonPalette::primary(),
+                    percent(100),
+                ),
+                observe(
+                    |_: On<PointerClick>,
+                     mut state: ResMut<WorkoutState>,
+                     mut next_screen: ResMut<NextState<Screen>>| {
+                        if state.switch_to_demo_only() {
+                            next_screen.set(Screen::WorkoutPreview);
+                        }
+                    },
+                ),
+            ));
+            panel.spawn(ui::paragraph(
+                demo_only::FAULT_STILL_AVAILABLE,
+                12.5,
+                theme::TEXT_MUTED,
+            ));
+            panel.spawn((
+                ui::button(
                     "重新观看开场示范",
                     16.0,
                     ui::ButtonPalette::secondary(),
@@ -829,9 +851,7 @@ fn sync_preview(
     }
 
     let placeholder_text = match (&runtime.status().camera, runtime.preview().is_some()) {
-        (CameraState::Failed(error), _) => {
-            format!("{}\n{}", error.message_zh(), error.guidance_zh())
-        }
+        (CameraState::Failed(error), _) => demo_only::fault_guidance(error),
         (CameraState::Starting, false) => "正在打开摄像头…".to_string(),
         (_, true) => String::new(),
         _ => "正在等待摄像头画面…".to_string(),
@@ -931,8 +951,8 @@ fn sync_status(
     } else {
         match (&status.camera, &status.model) {
             (CameraState::Failed(error), _) => (
-                format!("摄像头不可用：{}", error.message_zh()),
-                error.guidance_zh(),
+                demo_only::fault_title(error),
+                demo_only::fault_guidance(error),
                 String::new(),
             ),
             (_, ModelState::Failed(reason)) => (

@@ -32,7 +32,7 @@
 use std::time::Duration;
 
 use raiden_domain::{REST_EXTEND_SECONDS, REST_SECONDS_MAX, REST_SECONDS_MIN, RestTimer};
-use raiden_exercise::{ExerciseId, SetEndReason, SetSummary};
+use raiden_exercise::{ExerciseId, MetricValue, SetEndReason, SetSummary};
 use raiden_history::{Feel, PlanSnapshot, RecordMode, TrainingRecord};
 
 /// Upper bound accepted for the configured set count. The UI only offers 1–5,
@@ -124,9 +124,13 @@ pub enum SaveStatus {
 /// Configuration for one single-exercise practice.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct FlowConfig {
-    /// Assessed practice or the no-recognition companion mode (#30). The flow
-    /// only records the mode; the UI entry for `demo_only` is out of scope.
+    /// Assessed practice or the no-recognition companion mode (#30). In
+    /// `demo_only` the flow itself counts manual completions, skips the
+    /// station check/countdown and never accepts analyzer metrics.
     pub mode: RecordMode,
+    /// Exercise being practiced. Assessed summaries carry their own id; the
+    /// manual companion summary uses this one.
+    pub exercise_id: ExerciseId,
     /// Requested set count, clamped to 1–[`MAX_TOTAL_SETS`].
     pub total_sets: u8,
     /// Target effective reps per set (the analyzer enforces its own range).
@@ -145,6 +149,7 @@ impl FlowConfig {
     pub fn new(total_sets: u8, target_reps: u8, rest_seconds: u16) -> Self {
         Self {
             mode: RecordMode::Assessed,
+            exercise_id: ExerciseId::GobletSquat,
             total_sets,
             target_reps,
             rest_seconds,
@@ -153,8 +158,15 @@ impl FlowConfig {
         }
     }
 
-    /// No-recognition companion mode entry (#30). Only the record mode
-    /// changes; the UI for it is out of scope.
+    /// Selects the exercise whose manual companion summary is recorded.
+    pub fn with_exercise(mut self, exercise_id: ExerciseId) -> Self {
+        self.exercise_id = exercise_id;
+        self
+    }
+
+    /// No-recognition companion mode entry (#30). Manual "完成一次" / "完成本组"
+    /// events drive the set; the finished record stores `mode = demo_only` and
+    /// no posture metrics.
     pub fn demo_only(mut self) -> Self {
         self.mode = RecordMode::DemoOnly;
         self
@@ -194,9 +206,18 @@ pub enum FlowEvent {
     CountdownCancelled,
     /// One effective rep was counted by the analyzer.
     RepCompleted,
+    /// One manually completed rep in `demo_only` mode.
+    ManualRepCompleted,
     /// The current set ended, at the target or manually. The analyzer's
     /// summary rides on the event so the flow owns the pending record.
     SetFinished(SetSummary),
+    /// The user tapped "完成本组" in `demo_only` mode. The flow builds the
+    /// zero-metric summary from the manual completion count.
+    ManualSetFinished,
+    /// Switch this practice to the no-recognition companion mode (#30)
+    /// without losing the sets already finished. Used when the camera is
+    /// missing, permission is denied or the device disconnects mid-session.
+    SwitchToDemoOnly,
     /// Advance the between-set rest countdown by the carried delta.
     RestTick(Duration),
     /// "+15 秒".
@@ -333,6 +354,8 @@ pub enum FlowPrompt {
     },
     /// The practice ended without a single completed set.
     SessionDiscarded,
+    /// The practice switched to the no-recognition companion mode.
+    DemoOnlyEnabled,
 }
 
 /// The record content the flow produces before the app stamps wall-clock
@@ -439,12 +462,19 @@ impl FlowMachine {
         match event {
             FlowEvent::DemonstrationFinished | FlowEvent::DemonstrationSkipped => {
                 if self.stage == Stage::Demonstration {
-                    self.stage = Stage::StationCheck;
                     prompts.push(FlowPrompt::DemonstrationFinished);
+                    if self.is_demo_only() {
+                        // No station check without a camera: the manual
+                        // companion starts counting immediately.
+                        self.stage = Stage::StationCheck;
+                        self.start_set(&mut prompts);
+                    } else {
+                        self.stage = Stage::StationCheck;
+                    }
                 }
             }
             FlowEvent::ReviewDemonstration => {
-                if self.stage == Stage::StationCheck {
+                if self.stage == Stage::StationCheck && !self.is_demo_only() {
                     self.stage = Stage::Demonstration;
                 }
             }
@@ -466,22 +496,28 @@ impl FlowMachine {
                 }
             }
             FlowEvent::RepCompleted => {
-                if self.stage == Stage::Training && !self.paused {
-                    self.current_reps = self.current_reps.saturating_add(1);
-                    prompts.push(FlowPrompt::RepCounted {
-                        reps: self.current_reps,
-                        target_reps: self.target_reps,
-                    });
-                    if is_rep_milestone(self.current_reps, self.target_reps) {
-                        prompts.push(FlowPrompt::RepMilestone {
-                            reps: self.current_reps,
-                            target_reps: self.target_reps,
-                        });
-                    }
+                if self.stage == Stage::Training && !self.paused && !self.is_demo_only() {
+                    self.count_rep(&mut prompts);
+                }
+            }
+            FlowEvent::ManualRepCompleted => {
+                if self.stage == Stage::Training && !self.paused && self.is_demo_only() {
+                    self.count_rep(&mut prompts);
                 }
             }
             FlowEvent::SetFinished(summary) => {
-                self.finish_set(summary, &mut prompts);
+                if !self.is_demo_only() {
+                    self.finish_set(summary, &mut prompts);
+                }
+            }
+            FlowEvent::ManualSetFinished => {
+                if self.stage == Stage::Training && !self.paused && self.is_demo_only() {
+                    let summary = self.manual_summary();
+                    self.finish_set(summary, &mut prompts);
+                }
+            }
+            FlowEvent::SwitchToDemoOnly => {
+                self.switch_to_demo_only(&mut prompts);
             }
             FlowEvent::RestTick(delta) => {
                 if self.stage == Stage::Rest {
@@ -512,8 +548,8 @@ impl FlowMachine {
                     if let Some(rest) = self.rest.as_mut() {
                         rest.finish_early();
                     }
-                    self.leave_rest();
                     prompts.push(FlowPrompt::RestSkipped);
+                    self.leave_rest(&mut prompts);
                 }
             }
             FlowEvent::NextTargetAdjusted(target_reps) => {
@@ -573,9 +609,62 @@ impl FlowMachine {
         prompts
     }
 
+    fn count_rep(&mut self, prompts: &mut Vec<FlowPrompt>) {
+        self.current_reps = self.current_reps.saturating_add(1);
+        prompts.push(FlowPrompt::RepCounted {
+            reps: self.current_reps,
+            target_reps: self.target_reps,
+        });
+        if is_rep_milestone(self.current_reps, self.target_reps) {
+            prompts.push(FlowPrompt::RepMilestone {
+                reps: self.current_reps,
+                target_reps: self.target_reps,
+            });
+        }
+    }
+
+    /// Zero-metric summary for a manually finished companion set.
+    fn manual_summary(&self) -> SetSummary {
+        SetSummary {
+            exercise_id: self.config.exercise_id,
+            reps: self.current_reps,
+            target_reps: self.target_reps,
+            reason: SetEndReason::Manual,
+            attempts: u32::from(self.current_reps),
+            metrics: [MetricValue { value: 0.0 }; 3],
+            average_phase_seconds: [0.0; 2],
+            advice: [String::new(), String::new(), String::new()],
+        }
+    }
+
+    fn switch_to_demo_only(&mut self, prompts: &mut Vec<FlowPrompt>) {
+        if self.stage.is_terminal() || self.stage == Stage::AwaitingSave {
+            return;
+        }
+        if self.is_demo_only() {
+            return;
+        }
+        self.config.mode = RecordMode::DemoOnly;
+        prompts.push(FlowPrompt::DemoOnlyEnabled);
+        match self.stage {
+            Stage::Demonstration | Stage::StationCheck | Stage::Countdown => {
+                // The station check needs a camera; the companion starts at
+                // the next set immediately and keeps the completed sets.
+                self.stage = Stage::StationCheck;
+                self.countdown = Duration::ZERO;
+                self.start_set(prompts);
+            }
+            Stage::Training | Stage::Rest => {
+                // Keep the current stage and count; the next taps use the
+                // manual "完成一次 / 完成本组" controls.
+            }
+            Stage::AwaitingSave | Stage::Summary | Stage::Ended => {}
+        }
+    }
+
     fn start_set(&mut self, prompts: &mut Vec<FlowPrompt>) {
         self.current_reps = 0;
-        if self.config.countdown.is_zero() {
+        if self.is_demo_only() || self.config.countdown.is_zero() {
             self.stage = Stage::Training;
             prompts.push(FlowPrompt::TrainingStarted {
                 set: self.current_set(),
@@ -655,8 +744,8 @@ impl FlowMachine {
         }
         let finished = self.rest.as_mut().is_some_and(|rest| rest.tick(delta));
         if finished {
-            self.leave_rest();
             prompts.push(FlowPrompt::RestFinished);
+            self.leave_rest(prompts);
             return;
         }
         let remaining = self.rest_remaining_seconds();
@@ -676,11 +765,15 @@ impl FlowMachine {
         }
     }
 
-    fn leave_rest(&mut self) {
-        self.stage = Stage::StationCheck;
+    fn leave_rest(&mut self, prompts: &mut Vec<FlowPrompt>) {
         self.rest = None;
         self.paused = false;
         self.pause_started_at = None;
+        self.stage = Stage::StationCheck;
+        if self.is_demo_only() {
+            // No camera to frame: the next set starts manually right away.
+            self.start_set(prompts);
+        }
     }
 
     fn pause(&mut self, at: Duration, prompts: &mut Vec<FlowPrompt>) {
@@ -720,10 +813,15 @@ impl FlowMachine {
         self.paused = false;
         self.pause_started_at = None;
         self.rest = None;
-        self.stage = Stage::StationCheck;
         prompts.push(FlowPrompt::SetDiscarded {
             set: self.current_set(),
         });
+        if self.is_demo_only() {
+            self.stage = Stage::StationCheck;
+            self.start_set(prompts);
+        } else {
+            self.stage = Stage::StationCheck;
+        }
     }
 
     fn end_session(&mut self, prompts: &mut Vec<FlowPrompt>) {
@@ -856,6 +954,12 @@ impl FlowMachine {
     /// Whether the practice records assessed metrics or the companion mode.
     pub fn mode(&self) -> RecordMode {
         self.config.mode
+    }
+
+    /// Whether this practice currently runs in the no-recognition companion
+    /// mode (`demo_only`, #30).
+    pub fn is_demo_only(&self) -> bool {
+        self.config.mode == RecordMode::DemoOnly
     }
 
     /// Configured between-set rest in seconds, clamped to 60–90.

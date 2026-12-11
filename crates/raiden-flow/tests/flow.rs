@@ -543,13 +543,26 @@ fn the_same_event_sequence_is_deterministic() {
 
 #[test]
 fn demo_only_is_an_entry_point_and_records_no_assessed_metrics() {
-    let mut flow = FlowMachine::new(FlowConfig::new(1, 10, 60).demo_only());
-    flow.handle(at(0), FlowEvent::DemonstrationFinished);
-    flow.handle(at(0), FlowEvent::StationLocked);
-    flow.handle(
-        at(60_000),
-        FlowEvent::SetFinished(summary(10, SetEndReason::Manual)),
+    let mut flow = FlowMachine::new(
+        FlowConfig::new(1, 10, 60)
+            .with_exercise(ExerciseId::GobletSquat)
+            .demo_only(),
     );
+    // The companion skips the station check and starts the set directly.
+    let prompts = flow.handle(at(0), FlowEvent::DemonstrationFinished);
+    assert_stage(&flow, Stage::Training);
+    assert_eq!(
+        prompts.last(),
+        Some(&FlowPrompt::TrainingStarted {
+            set: 1,
+            target_reps: 10
+        })
+    );
+    for _ in 0..10 {
+        flow.handle(at(1_000), FlowEvent::ManualRepCompleted);
+    }
+    assert_eq!(flow.current_reps(), 10);
+    flow.handle(at(60_000), FlowEvent::ManualSetFinished);
     flow.handle(at(60_000), FlowEvent::RecordSaved);
 
     let record = flow.pending_record().expect("companion-mode record");
@@ -558,11 +571,124 @@ fn demo_only_is_an_entry_point_and_records_no_assessed_metrics() {
         .to_training_record(1, 0, 60, None)
         .expect("record converts");
     assert_eq!(persisted.mode(), RecordMode::DemoOnly);
+    assert_eq!(persisted.total_reps(), 10);
     assert_eq!(
         persisted.sets()[0].values,
         [0.0; 3],
         "companion mode stores no assessed metric"
     );
+}
+
+#[test]
+fn a_demo_only_practice_with_zero_sets_never_writes_a_record() {
+    let mut flow = FlowMachine::new(FlowConfig::new(3, 10, 60).demo_only());
+    flow.handle(at(0), FlowEvent::DemonstrationFinished);
+    assert_stage(&flow, Stage::Training);
+    let prompts = flow.handle(at(10_000), FlowEvent::EndSession);
+    assert_stage(&flow, Stage::Ended);
+    assert!(flow.pending_record().is_none());
+    assert_eq!(prompts, vec![FlowPrompt::SessionDiscarded]);
+}
+
+#[test]
+fn switching_to_demo_only_mid_session_keeps_finished_sets_and_manual_taps() {
+    let mut flow = FlowMachine::new(FlowConfig::new(3, 10, 60));
+    start_training(&mut flow);
+    // First set is assessed and completed.
+    for _ in 0..10 {
+        flow.handle(at(1_000), FlowEvent::RepCompleted);
+    }
+    flow.handle(
+        at(20_000),
+        FlowEvent::SetFinished(summary(10, SetEndReason::TargetReached)),
+    );
+    assert_stage(&flow, Stage::Rest);
+    assert_eq!(flow.completed_sets(), 1);
+
+    // The camera disconnects while resting; the user continues without it.
+    let prompts = flow.handle(at(21_000), FlowEvent::SwitchToDemoOnly);
+    assert_eq!(prompts, vec![FlowPrompt::DemoOnlyEnabled]);
+    assert_eq!(flow.mode(), RecordMode::DemoOnly);
+    assert_eq!(flow.completed_sets(), 1, "finished sets are kept");
+
+    // Rest finishes: the companion starts the second set at once.
+    let prompts = flow.handle(at(22_000), FlowEvent::RestTick(Duration::from_secs(60)));
+    assert_eq!(
+        prompts,
+        vec![
+            FlowPrompt::RestFinished,
+            FlowPrompt::TrainingStarted {
+                set: 2,
+                target_reps: 10
+            }
+        ]
+    );
+    assert_stage(&flow, Stage::Training);
+    for _ in 0..8 {
+        flow.handle(at(23_000), FlowEvent::ManualRepCompleted);
+    }
+    flow.handle(at(30_000), FlowEvent::ManualSetFinished);
+    assert_stage(&flow, Stage::Rest);
+    flow.handle(at(31_000), FlowEvent::EndSession);
+    assert_stage(&flow, Stage::AwaitingSave);
+
+    let record = flow.pending_record().expect("two finished sets");
+    assert_eq!(record.mode, RecordMode::DemoOnly);
+    assert_eq!(record.sets.len(), 2);
+    let persisted = record
+        .to_training_record(1, 0, 60, None)
+        .expect("record converts");
+    assert_eq!(persisted.completed_sets(), 2);
+    assert_eq!(persisted.total_reps(), 18);
+    assert!(
+        persisted.sets().iter().all(|set| set.values == [0.0; 3]),
+        "a switched practice never keeps posture metrics"
+    );
+}
+
+#[test]
+fn switching_to_demo_only_from_the_station_starts_the_first_set() {
+    let mut flow = FlowMachine::new(FlowConfig::new(2, 10, 60));
+    flow.handle(at(0), FlowEvent::DemonstrationFinished);
+    assert_stage(&flow, Stage::StationCheck);
+    let prompts = flow.handle(at(1_000), FlowEvent::SwitchToDemoOnly);
+    assert_eq!(
+        prompts,
+        vec![
+            FlowPrompt::DemoOnlyEnabled,
+            FlowPrompt::TrainingStarted {
+                set: 1,
+                target_reps: 10
+            }
+        ]
+    );
+    assert_stage(&flow, Stage::Training);
+    assert_eq!(flow.mode(), RecordMode::DemoOnly);
+}
+
+#[test]
+fn a_manual_companion_set_records_completed_reps_without_metrics() {
+    let mut flow = FlowMachine::new(
+        FlowConfig::new(1, 10, 60)
+            .with_exercise(ExerciseId::BicepsCurl)
+            .demo_only(),
+    );
+    flow.handle(at(0), FlowEvent::DemonstrationSkipped);
+    for _ in 0..7 {
+        flow.handle(at(1_000), FlowEvent::ManualRepCompleted);
+    }
+    flow.handle(at(9_000), FlowEvent::ManualSetFinished);
+    assert_stage(&flow, Stage::AwaitingSave);
+    let record = flow.pending_record().expect("one manual set");
+    let persisted = record
+        .to_training_record(1, 0, 60, None)
+        .expect("record converts");
+    assert_eq!(persisted.exercise_id(), ExerciseId::BicepsCurl);
+    assert_eq!(persisted.mode(), RecordMode::DemoOnly);
+    assert_eq!(persisted.sets()[0].reps, 7);
+    assert_eq!(persisted.sets()[0].target_reps, 10);
+    assert_eq!(persisted.sets()[0].values, [0.0; 3]);
+    assert_eq!(persisted.sets()[0].average_phase_seconds, [0.0; 2]);
 }
 
 #[test]

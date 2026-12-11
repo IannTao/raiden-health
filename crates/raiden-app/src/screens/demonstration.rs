@@ -111,10 +111,15 @@ fn setup(
         info!("开场示范策略为自动跳过：直接进入站位自检");
         voice.stop(StopReason::Skipped);
         workout.skip_demonstration();
-        next_screen.set(Screen::StationCheck);
+        next_screen.set(if workout.is_demo_only() {
+            Screen::WorkoutPreview
+        } else {
+            Screen::StationCheck
+        });
         return;
     };
 
+    let companion = workout.is_demo_only();
     commands
         .spawn((
             Node {
@@ -129,7 +134,7 @@ fn setup(
             DespawnOnExit(Screen::Demonstration),
         ))
         .with_children(|root| {
-            root.spawn(top_bar(&state, active));
+            root.spawn(top_bar(&state, active, companion));
             root.spawn(bottom_bar());
         });
 }
@@ -151,7 +156,7 @@ fn strategy_label(program: DemoProgram) -> String {
     }
 }
 
-fn top_bar(state: &AvatarState, program: DemoProgram) -> impl Bundle {
+fn top_bar(state: &AvatarState, program: DemoProgram, companion: bool) -> impl Bundle {
     (
         Node {
             width: percent(100),
@@ -187,6 +192,15 @@ fn top_bar(state: &AvatarState, program: DemoProgram) -> impl Bundle {
                                 ui::text(strategy_label(program), 13.0, theme::TEXT_MUTED),
                                 DemoStrategyText,
                             ),
+                            (ui::text(
+                                if companion {
+                                    crate::demo_only::DEMO_ONLY_BADGE
+                                } else {
+                                    ""
+                                },
+                                13.0,
+                                theme::ACCENT,
+                            ),),
                         ],
                     ),
                     (
@@ -507,7 +521,11 @@ fn skip_demonstration(
     voice.stop_playback(commands);
     status.0 = DemoOutcome::Skipped;
     workout.skip_demonstration();
-    next_screen.set(Screen::StationCheck);
+    next_screen.set(if workout.is_demo_only() {
+        Screen::WorkoutPreview
+    } else {
+        Screen::StationCheck
+    });
 }
 
 fn sync_progress(timeline: Res<DemoClock>, mut fills: Query<&mut Node, With<DemoProgressFill>>) {

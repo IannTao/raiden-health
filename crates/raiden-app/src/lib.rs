@@ -6,7 +6,9 @@
 
 mod app;
 mod avatar;
+mod beat;
 mod companion;
+mod demo_only;
 mod exercise_catalog;
 mod font;
 mod history;
