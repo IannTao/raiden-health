@@ -851,9 +851,7 @@ fn sync_preview(
         "无识别伴练模式 · 不使用摄像头".to_string()
     } else {
         match &runtime.status().camera {
-            CameraState::Failed(error) => {
-                format!("{}\n{}", error.message_zh(), error.guidance_zh())
-            }
+            CameraState::Failed(error) => demo_only::fault_guidance(error),
             CameraState::Starting => "正在打开摄像头…".to_string(),
             _ if runtime.preview().is_some() => String::new(),
             _ => "正在等待摄像头画面…".to_string(),
@@ -978,7 +976,7 @@ fn sync_live(
     } else if state.is_demo_only() {
         demo_only::DEMO_ONLY_TRAINING_HINT.to_string()
     } else if let CameraState::Failed(error) = &runtime.status().camera {
-        error.guidance_zh().to_string()
+        demo_only::fault_guidance(error)
     } else {
         state.guidance().unwrap_or("").to_string()
     };
