@@ -86,6 +86,19 @@ pub struct SafetyReview {
     pub policy_version: u32,
 }
 
+/// Read-only camera picture switches shared by the station and workout screens.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CameraViewSettings {
+    /// Preview mirroring.
+    pub mirror: bool,
+    /// Draw detected keypoints over the preview.
+    pub show_keypoints: bool,
+    /// Draw the human station reference frame.
+    pub show_reference_frame: bool,
+    /// Show the FPS / latency line.
+    pub show_debug_metrics: bool,
+}
+
 /// Runtime view of everything restored from and written to the local store.
 ///
 /// The gate, quick-start parameters and the editable v1 settings partitions
@@ -273,6 +286,56 @@ impl AppSession {
         self.partitions.camera.mirror
     }
 
+    /// Replaces the preview mirroring switch (#36).
+    pub fn set_camera_mirror(&mut self, mirror: bool) {
+        self.partitions.camera.mirror = mirror;
+    }
+
+    /// Persisted camera id (`None` = system default).
+    pub fn camera_device_id(&self) -> Option<&str> {
+        self.partitions.camera.device_id.as_deref()
+    }
+
+    /// Remembers the selected camera. An empty/whitespace id clears the choice
+    /// and restores the system default.
+    pub fn set_camera_device_id(&mut self, device_id: Option<String>) {
+        self.partitions.camera.device_id = device_id
+            .map(|id| id.trim().to_string())
+            .filter(|id| !id.is_empty());
+    }
+
+    /// Draw detected keypoints over the station preview (#36, off by default).
+    pub fn show_keypoints(&self) -> bool {
+        self.partitions.camera.show_keypoints
+    }
+
+    /// Replaces the skeleton-keypoint switch.
+    pub fn set_show_keypoints(&mut self, show: bool) {
+        self.partitions.camera.show_keypoints = show;
+    }
+
+    /// Draw the human station reference frame (#36, on by default).
+    pub fn show_reference_frame(&self) -> bool {
+        self.partitions.camera.show_reference_frame
+    }
+
+    /// Replaces the station-reference-frame switch.
+    pub fn set_show_reference_frame(&mut self, show: bool) {
+        self.partitions.camera.show_reference_frame = show;
+    }
+
+    /// The one snapshot consumed by the station and workout screens, so the
+    /// settings page and every picture always read the same values (#36).
+    pub fn camera_view_settings(&self) -> CameraViewSettings {
+        let camera = &self.partitions.camera;
+        CameraViewSettings {
+            mirror: camera.mirror,
+            show_keypoints: camera.show_keypoints,
+            show_reference_frame: camera.show_reference_frame,
+            show_debug_metrics: camera.show_debug_metrics,
+        }
+    }
+
     /// Default state of the 3D rhythm companion window
     /// (`training.companion_window`, on by default). #27 reads it; the
     /// settings centre (#34) writes the persisted default.
@@ -332,9 +395,14 @@ impl AppSession {
 
     /// Whether the FPS / latency debug line is shown
     /// (`camera.show_debug_metrics`, off by default). Hidden unless the user
-    /// turns it on in the settings centre (#34).
+    /// turns it on in the settings centre (#34/#36).
     pub fn show_debug_metrics(&self) -> bool {
         self.partitions.camera.show_debug_metrics
+    }
+
+    /// Replaces the debug performance line switch.
+    pub fn set_show_debug_metrics(&mut self, show: bool) {
+        self.partitions.camera.show_debug_metrics = show;
     }
 
     /// The most recently practiced exercise becomes the quick-start default.

@@ -4,6 +4,7 @@
 //! camera backend, the ONNX Runtime session and the two background workers.
 
 pub mod camera_windows;
+pub mod devices;
 pub mod engine;
 pub mod worker;
 
@@ -27,7 +28,16 @@ impl Plugin for PosePlugin {
             .add_systems(OnEnter(Screen::Home), stop_pipeline)
             .add_systems(OnEnter(Screen::Demonstration), stop_pipeline)
             .add_systems(OnEnter(Screen::SafetyGate), stop_pipeline)
-            .add_systems(Update, stop_pipeline_in_companion_mode);
+            // The settings camera group owns a capture-only preview; leaving
+            // the page must always release it, including when navigating to a
+            // page that does not stop the pipeline on entry.
+            .add_systems(OnExit(Screen::Settings), stop_pipeline)
+            // Companion mode must never use the camera; mirroring is a live
+            // preference that flips the current preview without a restart.
+            .add_systems(
+                Update,
+                (stop_pipeline_in_companion_mode, sync_camera_mirror),
+            );
     }
 }
 
@@ -49,6 +59,7 @@ fn start_pipeline(
     if state.is_demo_only() {
         return;
     }
+    runtime.set_device(session.camera_device_id().map(str::to_string));
     runtime.set_mirror(session.camera_mirror());
     runtime.start();
 }
@@ -61,8 +72,15 @@ fn start_pipeline_if_stopped(
     if state.is_demo_only() {
         return;
     }
+    runtime.set_device(session.camera_device_id().map(str::to_string));
     runtime.set_mirror(session.camera_mirror());
     runtime.start_if_stopped();
+}
+
+fn sync_camera_mirror(session: Res<AppSession>, mut runtime: ResMut<PoseRuntime>) {
+    if session.is_changed() {
+        runtime.set_mirror(session.camera_mirror());
+    }
 }
 
 fn stop_pipeline(mut runtime: ResMut<PoseRuntime>) {
