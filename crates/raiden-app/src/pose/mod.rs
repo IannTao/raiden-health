@@ -12,7 +12,7 @@ use bevy::prelude::*;
 use crate::screens::Screen;
 use crate::session::AppSession;
 
-pub use worker::{CameraState, ModelState, Observation, PoseRuntime, PreviewFrame};
+pub use worker::{CameraState, ModelState, Observation, PipelineStatus, PoseRuntime, PreviewFrame};
 
 pub struct PosePlugin;
 

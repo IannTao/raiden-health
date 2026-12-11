@@ -8,19 +8,24 @@
 //! `WorkoutState`.
 
 use bevy::ecs::hierarchy::ChildSpawnerCommands;
+use bevy::picking::Pickable;
 use bevy::picking::events::PointerClick;
+use bevy::picking::hover::Hovered;
 use bevy::prelude::*;
 use bevy::ui::InteractionDisabled;
-use bevy::ui_widgets::observe;
+use bevy::ui_widgets::{Button, observe};
 use raiden_domain::REST_SECONDS_STEP;
 use raiden_exercise::ExerciseId;
 
 use crate::history::TrainingHistoryResource;
 use crate::home_data::{self, RecentTrend, WeeklyRhythm};
+use crate::home_status::{self, Light};
+use crate::pose::PoseRuntime;
 use crate::quick_start::{QUICK_START_SETS_MAX, QUICK_START_SETS_MIN, QuickStart};
-use crate::screens::{NavSection, Screen, shell};
+use crate::screens::{NavSection, Screen, SettingsSection, shell};
 use crate::session::{AppSession, SaveStatus, SessionStoreResource, persist};
 use crate::ui::ButtonPalette;
+use crate::voice::VoiceRuntime;
 use crate::{theme, ui};
 
 #[derive(Component)]
@@ -63,6 +68,25 @@ struct HomeStartHintText;
 #[derive(Component)]
 struct HomeSaveStatusText;
 
+#[derive(Component)]
+struct HeaderAvatarText;
+
+/// Which device a header status light reports.
+#[derive(Component, Clone, Copy, PartialEq, Eq)]
+enum HeaderStatusKind {
+    Camera,
+    Voice,
+}
+
+#[derive(Component)]
+struct HeaderStatusDot(HeaderStatusKind);
+
+#[derive(Component)]
+struct HeaderStatusLabel(HeaderStatusKind);
+
+#[derive(Component)]
+struct HeaderStatusState(HeaderStatusKind);
+
 pub fn plugin(app: &mut App) {
     app.add_systems(OnEnter(Screen::Home), setup).add_systems(
         Update,
@@ -72,6 +96,7 @@ pub fn plugin(app: &mut App) {
             sync_exercise_buttons,
             sync_start_button,
             sync_save_status,
+            sync_header_status,
         ),
     );
 }
@@ -81,6 +106,8 @@ fn setup(
     session: Res<AppSession>,
     save_status: Res<SaveStatus>,
     history: Res<TrainingHistoryResource>,
+    voice: Res<VoiceRuntime>,
+    pose: Res<PoseRuntime>,
     mut next_screen: ResMut<NextState<Screen>>,
 ) {
     if !session.can_start_workout() {
@@ -90,12 +117,18 @@ fn setup(
 
     let quick = session.quick_start();
     let records = &history.0;
-    let (today, offset) = home_data::local_today();
+    let (today, offset, hour) = home_data::local_now();
     let rhythm = home_data::weekly_rhythm(records, today, offset);
     let trend = home_data::recent_trend(records);
 
     shell::spawn_page(&mut commands, NavSection::Home, Screen::Home, |page| {
-        page.spawn(header());
+        page.spawn(header(
+            &session,
+            &voice,
+            &pose,
+            home_data::greeting(hour),
+            &home_data::date_label(today),
+        ));
         spawn_quick_start_card(page, quick, *save_status);
 
         page.spawn(Node {
@@ -127,12 +160,25 @@ fn setup(
     });
 }
 
-fn header() -> impl Bundle {
+fn header(
+    session: &AppSession,
+    voice: &VoiceRuntime,
+    pose: &PoseRuntime,
+    greeting: &str,
+    date: &str,
+) -> impl Bundle {
+    let (camera_light, camera_detail) = home_status::camera_status(&pose.header_camera_status());
+    let (voice_light, voice_detail) =
+        home_status::voice_status(voice.engine_kind(), voice.is_muted());
+    let avatar = home_data::avatar_display_name(session.selected_avatar().as_deref());
+
     (
         Node {
             width: percent(100),
             justify_content: JustifyContent::SpaceBetween,
             align_items: AlignItems::End,
+            column_gap: px(20),
+            flex_wrap: FlexWrap::Wrap,
             ..default()
         },
         children![
@@ -144,27 +190,137 @@ fn header() -> impl Bundle {
                 },
                 children![
                     ui::text("RAIDEN HEALTH", 13.0, theme::ACCENT),
-                    ui::text("今天想练点什么？", 32.0, theme::TEXT_PRIMARY),
                     ui::text(
-                        "快速开练 · 按自己的节奏开始，不必追赶任何人。",
-                        15.0,
-                        theme::TEXT_MUTED
+                        format!("{greeting}，今天想练点什么？"),
+                        32.0,
+                        theme::TEXT_PRIMARY
+                    ),
+                    ui::text(date, 14.0, theme::TEXT_MUTED),
+                    (
+                        ui::text(format!("当前示范角色：{avatar}"), 13.0, theme::TEXT_FAINT),
+                        HeaderAvatarText,
                     ),
                 ],
             ),
             (
                 Node {
-                    padding: UiRect::axes(px(12), px(6)),
-                    border: UiRect::all(px(1)),
-                    border_radius: BorderRadius::all(px(999)),
+                    flex_direction: FlexDirection::Column,
+                    align_items: AlignItems::End,
+                    row_gap: px(8),
                     ..default()
                 },
-                BackgroundColor(theme::SURFACE),
-                BorderColor::all(theme::SURFACE_BORDER),
-                children![ui::text("100% 离线", 13.0, theme::ACCENT)],
+                children![
+                    (
+                        Node {
+                            flex_direction: FlexDirection::Row,
+                            align_items: AlignItems::Center,
+                            column_gap: px(8),
+                            flex_wrap: FlexWrap::Wrap,
+                            justify_content: JustifyContent::End,
+                            ..default()
+                        },
+                        children![
+                            status_light_button(
+                                SettingsSection::for_camera_light(),
+                                HeaderStatusKind::Camera,
+                                camera_light,
+                                camera_detail,
+                            ),
+                            status_light_button(
+                                SettingsSection::for_voice_light(),
+                                HeaderStatusKind::Voice,
+                                voice_light,
+                                voice_detail,
+                            ),
+                            (
+                                Node {
+                                    padding: UiRect::axes(px(12), px(6)),
+                                    border: UiRect::all(px(1)),
+                                    border_radius: BorderRadius::all(px(999)),
+                                    ..default()
+                                },
+                                BackgroundColor(theme::SURFACE),
+                                BorderColor::all(theme::SURFACE_BORDER),
+                                children![ui::text("100% 离线", 13.0, theme::ACCENT)],
+                            ),
+                        ],
+                    ),
+                    ui::text("点状态灯可直达对应的设置分组", 11.0, theme::TEXT_FAINT),
+                ],
             ),
         ],
     )
+}
+
+fn status_light_button(
+    target: SettingsSection,
+    kind: HeaderStatusKind,
+    light: Light,
+    detail: String,
+) -> impl Bundle {
+    let color = light_color(light);
+    (
+        Button,
+        Pickable::default(),
+        Hovered::default(),
+        Node {
+            flex_direction: FlexDirection::Row,
+            align_items: AlignItems::Center,
+            column_gap: px(8),
+            padding: UiRect::axes(px(10), px(6)),
+            border: UiRect::all(px(1)),
+            border_radius: BorderRadius::all(px(999)),
+            ..default()
+        },
+        BackgroundColor(theme::SURFACE),
+        BorderColor::all(theme::SURFACE_BORDER),
+        children![
+            (
+                Node {
+                    width: px(9),
+                    height: px(9),
+                    flex_shrink: 0.0,
+                    border_radius: BorderRadius::all(px(999)),
+                    ..default()
+                },
+                BackgroundColor(color),
+                HeaderStatusDot(kind),
+            ),
+            (
+                Node {
+                    flex_direction: FlexDirection::Column,
+                    row_gap: px(1),
+                    ..default()
+                },
+                children![
+                    (
+                        ui::text(detail, 12.5, theme::TEXT_MUTED),
+                        HeaderStatusLabel(kind)
+                    ),
+                    (
+                        ui::text(light.label(), 11.0, color),
+                        HeaderStatusState(kind),
+                    ),
+                ],
+            ),
+        ],
+        observe(
+            move |_: On<PointerClick>,
+                  mut section: ResMut<SettingsSection>,
+                  mut next_screen: ResMut<NextState<Screen>>| {
+                *section = target;
+                next_screen.set(Screen::Settings);
+            },
+        ),
+    )
+}
+
+const fn light_color(light: Light) -> Color {
+    match light {
+        Light::Ready => theme::ACCENT,
+        Light::Attention => theme::WARNING,
+        Light::Idle => theme::TEXT_FAINT,
+    }
 }
 
 fn spawn_quick_start_card(
@@ -765,6 +921,74 @@ const fn save_status_color(status: SaveStatus) -> Color {
     }
 }
 
+/// Keeps the header device lights and the character name in sync with the
+/// runtime. The camera worker is stopped while on the home page, so its light
+/// reports the last measured state (`待机` until the first station check).
+#[allow(
+    clippy::type_complexity,
+    reason = "one query per header marker keeps each update independent"
+)]
+fn sync_header_status(
+    session: Res<AppSession>,
+    voice: Res<VoiceRuntime>,
+    pose: Res<PoseRuntime>,
+    mut dots: Query<(&HeaderStatusDot, &mut BackgroundColor)>,
+    mut labels: Query<
+        (&HeaderStatusLabel, &mut Text),
+        (Without<HeaderStatusState>, Without<HeaderAvatarText>),
+    >,
+    mut states: Query<
+        (&HeaderStatusState, &mut Text, &mut TextColor),
+        (Without<HeaderStatusLabel>, Without<HeaderAvatarText>),
+    >,
+    mut avatars: Query<
+        &mut Text,
+        (
+            With<HeaderAvatarText>,
+            Without<HeaderStatusLabel>,
+            Without<HeaderStatusState>,
+        ),
+    >,
+) {
+    if !session.is_changed() && !voice.is_changed() && !pose.is_changed() {
+        return;
+    }
+
+    let camera = home_status::camera_status(&pose.header_camera_status());
+    let voice_status = home_status::voice_status(voice.engine_kind(), voice.is_muted());
+    let status_for = |kind: HeaderStatusKind| match kind {
+        HeaderStatusKind::Camera => &camera,
+        HeaderStatusKind::Voice => &voice_status,
+    };
+
+    for (dot, mut background) in &mut dots {
+        background.0 = light_color(status_for(dot.0).0);
+    }
+    for (label, mut text) in &mut labels {
+        let next = &status_for(label.0).1;
+        if text.as_str() != next {
+            **text = next.clone();
+        }
+    }
+    for (state, mut text, mut color) in &mut states {
+        let (light, _) = status_for(state.0);
+        if text.as_str() != light.label() {
+            **text = light.label().to_string();
+        }
+        color.0 = light_color(*light);
+    }
+
+    for mut text in &mut avatars {
+        let next = format!(
+            "当前示范角色：{}",
+            home_data::avatar_display_name(session.selected_avatar().as_deref())
+        );
+        if text.as_str() != next {
+            **text = next;
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -786,5 +1010,26 @@ mod tests {
         assert!(text.contains("疼痛"));
         assert!(text.contains("立即停止"));
         assert!(text.contains("不构成医疗建议"));
+    }
+
+    #[test]
+    fn the_header_copy_is_gentle_and_non_medical() {
+        let banned = ["标准", "错误", "不达标", "诊断", "治疗", "处方"];
+        let copies = [
+            "点状态灯可直达对应的设置分组",
+            "当前示范角色",
+            "内置 CC0 示范角色",
+            "100% 离线",
+            home_status::Light::Ready.label(),
+            home_status::Light::Attention.label(),
+            home_status::Light::Idle.label(),
+            home_data::greeting(8),
+            home_data::greeting(20),
+        ];
+        for text in copies {
+            for word in banned {
+                assert!(!text.contains(word), "{text:?} contains {word}");
+            }
+        }
     }
 }

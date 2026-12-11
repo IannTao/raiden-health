@@ -3,6 +3,7 @@ use bevy::picking::hover::Hovered;
 use bevy::prelude::*;
 use bevy::ui_widgets::Button;
 
+use crate::safety_copy::SAFETY_CLAUSES;
 use crate::screens::Screen;
 use crate::session::{AppSession, SaveStatus, SessionStoreResource, persist};
 use crate::{theme, ui};
@@ -89,21 +90,9 @@ fn setup(
 
                 card.spawn(ui::divider());
 
-                card.spawn(safety_item(
-                    "01",
-                    "本应用只提供一般健身动作示范与练习提示，\
-                     不构成医疗建议、诊断或治疗方案。",
-                ));
-                card.spawn(safety_item(
-                    "02",
-                    "孕期，或存在膝、髋、腰伤及疼痛不适的人群，\
-                     请勿使用本应用；如有基础疾病，请先咨询医生。",
-                ));
-                card.spawn(safety_item(
-                    "03",
-                    "训练中若感到疼痛、眩晕、胸闷或呼吸异常，\
-                     请立即停止，并视情况寻求专业帮助。",
-                ));
+                for clause in SAFETY_CLAUSES {
+                    card.spawn(safety_item(clause.index, clause.body));
+                }
 
                 card.spawn((
                     Button,

@@ -3,21 +3,91 @@ use std::path::PathBuf;
 use bevy::prelude::*;
 use raiden_domain::{GateError, SafetyGate};
 use raiden_exercise::{DemoMode, ExerciseId};
-use raiden_store::{SAFETY_POLICY_VERSION, SessionSnapshot, SessionStore};
+use raiden_store::{LoadStatus, SAFETY_POLICY_VERSION, SessionSnapshot, SessionStore, UiSettings};
 
 use crate::quick_start::QuickStart;
 use crate::screens::Screen;
+
+/// Default rest between two exercises of one training day, in seconds.
+pub const INTER_EXERCISE_REST_DEFAULT: u16 = 90;
+/// Smallest configurable inter-exercise rest.
+pub const INTER_EXERCISE_REST_MIN: u16 = 60;
+/// Largest configurable inter-exercise rest (matches the store's clamp).
+pub const INTER_EXERCISE_REST_MAX: u16 = 600;
+/// Stepper step for the inter-exercise rest.
+pub const INTER_EXERCISE_REST_STEP: u16 = 15;
 
 /// Bevy resource wrapper around the UI-independent store.
 #[derive(Resource)]
 pub struct SessionStoreResource(pub SessionStore);
 
+/// Why the session file did not load as written.
+///
+/// The store already falls back to defaults and keeps a `.corrupt.bak`; this
+/// resource only carries the user-visible reason into the settings centre so
+/// the fallback is never silent.
+#[derive(Resource, Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ConfigNotice {
+    /// The file loaded, was missing (first launch) or defaults are expected.
+    #[default]
+    Ok,
+    /// The file existed but could not be read.
+    Unreadable,
+    /// The file was not valid JSON or had invalid fields; it was moved aside.
+    Corrupt,
+    /// The file came from a newer schema version; it was moved aside.
+    UnsupportedVersion,
+}
+
+impl ConfigNotice {
+    /// Maps a store load status onto the settings notice.
+    pub const fn from_status(status: LoadStatus) -> Self {
+        match status {
+            LoadStatus::Loaded | LoadStatus::Missing => Self::Ok,
+            LoadStatus::Unreadable => Self::Unreadable,
+            LoadStatus::Corrupt => Self::Corrupt,
+            LoadStatus::UnsupportedVersion => Self::UnsupportedVersion,
+        }
+    }
+
+    /// Whether the user should be told that defaults were restored.
+    pub const fn is_problem(self) -> bool {
+        !matches!(self, Self::Ok)
+    }
+
+    /// Gentle, non-technical explanation shown in the settings centre.
+    pub const fn message(self) -> Option<&'static str> {
+        match self {
+            Self::Ok => None,
+            Self::Unreadable => {
+                Some("本地配置这次没能读取，已按默认值启动；修改任意设置会重新写入本机配置。")
+            }
+            Self::Corrupt => Some(
+                "本地配置内容异常，已按默认值启动，原文件已留档为 .corrupt.bak；修改设置会写入新的配置。",
+            ),
+            Self::UnsupportedVersion => Some(
+                "本地配置来自更新的版本，已按默认值启动并留档原文件；升级应用后可继续使用原配置。",
+            ),
+        }
+    }
+}
+
+/// Read-only snapshot of the safety acknowledgement, for 「安全与关于」.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SafetyReview {
+    /// Whether the user confirmed the gate at least once.
+    pub acknowledged: bool,
+    /// Policy version the user last acknowledged.
+    pub acknowledged_version: u32,
+    /// Policy version published by this build.
+    pub policy_version: u32,
+}
+
 /// Runtime view of everything restored from and written to the local store.
 ///
-/// The gate and the quick-start parameters are edited live; the rest of the v2
-/// partitions (camera/voice/avatar/ui and the remaining training switches) are
-/// carried through untouched so saving never resets settings this build does
-/// not edit yet.
+/// The gate, quick-start parameters and the editable v1 settings partitions
+/// are edited live; every other partition is carried through untouched so
+/// saving never resets settings this build does not edit yet.
 #[derive(Resource)]
 pub struct AppSession {
     gate: SafetyGate,
@@ -59,10 +129,15 @@ impl AppSession {
     }
 
     /// Opening-demonstration strategy restored from `session.json`
-    /// (`training.demo_mode`). This build only reads it; the settings centre
-    /// (#34) is where the user changes it.
+    /// (`training.demo_mode`). The settings centre (#34) writes it and the
+    /// demonstration programme/entry routing consume it.
     pub fn demo_mode(&self) -> DemoMode {
         self.partitions.training.demo_mode
+    }
+
+    /// Replaces the stored opening-demonstration strategy.
+    pub fn set_demo_mode(&mut self, mode: DemoMode) {
+        self.partitions.training.demo_mode = mode;
     }
 
     /// Where a workout starts: the demonstration screen, or straight to the
@@ -72,6 +147,25 @@ impl AppSession {
             DemoMode::Full | DemoMode::Brief => Screen::Demonstration,
             DemoMode::Skip => Screen::StationCheck,
         }
+    }
+
+    /// Rest between two exercises of one training day, in seconds.
+    pub fn inter_exercise_rest_seconds(&self) -> u16 {
+        self.partitions.training.inter_exercise_rest_seconds
+    }
+
+    /// Moves the inter-exercise rest by `delta` steps and clamps it.
+    pub fn adjust_inter_exercise_rest(&mut self, delta: i16) {
+        let step = i32::from(INTER_EXERCISE_REST_STEP);
+        let next = i32::from(self.partitions.training.inter_exercise_rest_seconds)
+            + i32::from(delta) * step;
+        self.partitions.training.inter_exercise_rest_seconds = next
+            .clamp(
+                i32::from(INTER_EXERCISE_REST_MIN),
+                i32::from(INTER_EXERCISE_REST_MAX),
+            )
+            .try_into()
+            .unwrap_or(INTER_EXERCISE_REST_DEFAULT);
     }
 
     /// The persisted 「当前角色」: the user's own `.glb`, or `None` for the
@@ -95,10 +189,15 @@ impl AppSession {
     }
 
     /// Whether a locked station starts the 3-second countdown automatically.
-    /// `false` is the manual-click mode (#26); the settings screen that edits
-    /// this switch belongs to #34.
+    /// `false` is the manual-click mode (#26); the settings centre (#34)
+    /// writes this switch.
     pub fn auto_countdown(&self) -> bool {
         self.partitions.training.auto_countdown
+    }
+
+    /// Replaces the automatic-countdown switch.
+    pub fn set_auto_countdown(&mut self, enabled: bool) {
+        self.partitions.training.auto_countdown = enabled;
     }
 
     /// Mirror the camera preview left-to-right. Defaults to `true` (#26).
@@ -108,9 +207,59 @@ impl AppSession {
 
     /// Default state of the 3D rhythm companion window
     /// (`training.companion_window`, on by default). #27 reads it; the
-    /// settings centre (#34) is where the user changes the stored default.
+    /// settings centre (#34) writes the persisted default.
     pub fn companion_window(&self) -> bool {
         self.partitions.training.companion_window
+    }
+
+    /// Replaces the 3D companion-window default.
+    pub fn set_companion_window(&mut self, enabled: bool) {
+        self.partitions.training.companion_window = enabled;
+    }
+
+    /// UI switches restored from `session.json` (`ui` partition).
+    pub fn ui_settings(&self) -> UiSettings {
+        self.partitions.ui
+    }
+
+    /// Whether the window should start in fullscreen.
+    pub fn fullscreen(&self) -> bool {
+        self.partitions.ui.fullscreen
+    }
+
+    /// Toggles the window/fullscreen preference.
+    pub fn toggle_fullscreen(&mut self) {
+        self.partitions.ui.fullscreen = !self.partitions.ui.fullscreen;
+    }
+
+    /// Whether entering the immersive workout flow switches to fullscreen.
+    pub fn fullscreen_on_workout(&self) -> bool {
+        self.partitions.ui.fullscreen_on_workout
+    }
+
+    /// Replaces the 「进入运动自动全屏」 switch.
+    pub fn set_fullscreen_on_workout(&mut self, enabled: bool) {
+        self.partitions.ui.fullscreen_on_workout = enabled;
+    }
+
+    /// Whether the far-reading large-text mode is on.
+    pub fn large_text(&self) -> bool {
+        self.partitions.ui.large_text
+    }
+
+    /// Replaces the far-reading large-text switch.
+    pub fn set_large_text(&mut self, enabled: bool) {
+        self.partitions.ui.large_text = enabled;
+    }
+
+    /// Read-only view of the acknowledgement shown in 「安全与关于」.
+    /// Reading it never changes any acknowledgement field.
+    pub fn safety_review(&self) -> SafetyReview {
+        SafetyReview {
+            acknowledged: self.partitions.safety.acknowledged,
+            acknowledged_version: self.partitions.safety.acknowledged_version,
+            policy_version: self.partitions.safety.policy_version,
+        }
     }
 
     /// Whether the FPS / latency debug line is shown
@@ -446,5 +595,171 @@ mod tests {
             reloaded.avatar.cached_file, None,
             "per-run cache names are not persisted"
         );
+    }
+
+    fn acknowledged_session() -> AppSession {
+        AppSession::from_snapshot(SessionSnapshot::new(true, WorkoutPreferences::default()))
+    }
+
+    #[test]
+    fn training_number_preferences_survive_a_restart() {
+        let directory = tempdir().unwrap();
+        let path = directory.path().join("session.json");
+        {
+            let store = SessionStore::new(&path);
+            let mut session = acknowledged_session();
+            session.adjust_sets(2);
+            session.adjust_target_reps(2);
+            session.adjust_rest_seconds(30);
+            session.adjust_inter_exercise_rest(4);
+            store.save(&session.snapshot()).unwrap();
+        }
+
+        let restarted = AppSession::from_snapshot(SessionStore::new(&path).load().session);
+        assert_eq!(restarted.quick_start().sets(), 5);
+        assert_eq!(restarted.quick_start().target_reps(), 12);
+        assert_eq!(restarted.quick_start().rest_seconds(), 90);
+        assert_eq!(restarted.inter_exercise_rest_seconds(), 150);
+    }
+
+    #[test]
+    fn training_switches_and_demo_strategy_survive_a_restart() {
+        let directory = tempdir().unwrap();
+        let path = directory.path().join("session.json");
+        {
+            let store = SessionStore::new(&path);
+            let mut session = acknowledged_session();
+            session.set_demo_mode(DemoMode::Brief);
+            session.set_auto_countdown(false);
+            session.set_companion_window(false);
+            store.save(&session.snapshot()).unwrap();
+        }
+
+        let restarted = AppSession::from_snapshot(SessionStore::new(&path).load().session);
+        assert_eq!(restarted.demo_mode(), DemoMode::Brief);
+        assert!(!restarted.auto_countdown());
+        assert!(!restarted.companion_window());
+    }
+
+    #[test]
+    fn interface_preferences_survive_a_restart() {
+        let directory = tempdir().unwrap();
+        let path = directory.path().join("session.json");
+        {
+            let store = SessionStore::new(&path);
+            let mut session = acknowledged_session();
+            session.toggle_fullscreen();
+            session.set_fullscreen_on_workout(false);
+            session.set_large_text(true);
+            store.save(&session.snapshot()).unwrap();
+        }
+
+        let restarted = AppSession::from_snapshot(SessionStore::new(&path).load().session);
+        assert!(restarted.fullscreen());
+        assert!(!restarted.fullscreen_on_workout());
+        assert!(restarted.large_text());
+        assert_eq!(
+            restarted.ui_settings(),
+            UiSettings {
+                fullscreen: true,
+                fullscreen_on_workout: false,
+                large_text: true,
+            }
+        );
+    }
+
+    #[test]
+    fn the_inter_exercise_rest_clamps_to_the_supported_range() {
+        let mut session = acknowledged_session();
+        assert_eq!(session.inter_exercise_rest_seconds(), 90);
+        session.adjust_inter_exercise_rest(i16::MAX);
+        assert_eq!(session.inter_exercise_rest_seconds(), 600);
+        session.adjust_inter_exercise_rest(i16::MIN);
+        assert_eq!(session.inter_exercise_rest_seconds(), 60);
+    }
+
+    #[test]
+    fn the_next_flow_starts_from_the_changed_preferences() {
+        let directory = tempdir().unwrap();
+        let path = directory.path().join("session.json");
+        let store = SessionStore::new(&path);
+
+        let mut session = acknowledged_session();
+        session.adjust_sets(2);
+        session.adjust_target_reps(2);
+        session.adjust_rest_seconds(30);
+        session.set_demo_mode(DemoMode::Skip);
+        session.set_auto_countdown(false);
+        session.set_companion_window(false);
+        store.save(&session.snapshot()).unwrap();
+
+        let restarted = AppSession::from_snapshot(SessionStore::new(&path).load().session);
+        // Acceptance #34: the changed defaults are consumed by the next
+        // `raiden-flow` session rather than merely stored.
+        let mut workout = crate::workout::WorkoutState::default();
+        workout.begin_quick_start_with(restarted.quick_start(), restarted.auto_countdown());
+        assert_eq!(workout.total_sets(), 5);
+        assert_eq!(workout.target_reps(), 12);
+        assert_eq!(workout.rest_seconds(), 90);
+        assert!(!workout.auto_countdown());
+        assert_eq!(
+            restarted.workout_entry_screen(),
+            Screen::StationCheck,
+            "自动跳过 skips the opening demonstration"
+        );
+        assert!(!restarted.companion_window());
+
+        // Manual countdown mode starts the set as soon as the station locks;
+        // automatic mode would stop in the countdown stage instead.
+        workout.finish_demonstration();
+        workout.mark_station_ready();
+        assert_eq!(workout.stage(), Some(raiden_flow::Stage::Training));
+    }
+
+    #[test]
+    fn reviewing_the_safety_clauses_never_changes_the_acknowledgement() {
+        let mut session = AppSession::from_snapshot(snapshot_with_version(0));
+        let before = session.safety_review();
+        assert!(before.acknowledged);
+        assert_eq!(before.acknowledged_version, 0);
+        assert_eq!(before.policy_version, SAFETY_POLICY_VERSION);
+
+        // Both the settings page and any direct read use this same accessor.
+        let reviewed = session.safety_review();
+        assert_eq!(reviewed, before);
+        assert_eq!(session.safety_review(), before);
+
+        // Confirming is the only operation that advances the version.
+        session.toggle_confirmation();
+        session.confirm_safety_gate().unwrap();
+        assert_eq!(
+            session.safety_review().acknowledged_version,
+            SAFETY_POLICY_VERSION
+        );
+    }
+
+    #[test]
+    fn a_corrupt_file_falls_back_to_defaults_with_a_visible_notice() {
+        let directory = tempdir().unwrap();
+        let path = directory.path().join("session.json");
+        std::fs::write(&path, b"{ this is not json").unwrap();
+        let outcome = SessionStore::new(&path).load();
+
+        assert_eq!(outcome.status, LoadStatus::Corrupt);
+        let session = AppSession::from_snapshot(outcome.session);
+        assert_eq!(session.quick_start().sets(), 3);
+        assert_eq!(session.quick_start().target_reps(), 10);
+        assert_eq!(session.quick_start().rest_seconds(), 60);
+        assert_eq!(session.inter_exercise_rest_seconds(), 90);
+        assert_eq!(session.demo_mode(), DemoMode::Full);
+        assert!(session.auto_countdown());
+        assert!(session.companion_window());
+        assert_eq!(session.safety_review().acknowledged_version, 0);
+
+        let notice = ConfigNotice::from_status(outcome.status);
+        assert!(notice.is_problem());
+        assert!(notice.message().unwrap().contains(".corrupt.bak"));
+        assert!(!ConfigNotice::from_status(LoadStatus::Loaded).is_problem());
+        assert!(!ConfigNotice::from_status(LoadStatus::Missing).is_problem());
     }
 }

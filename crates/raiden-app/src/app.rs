@@ -5,7 +5,7 @@ use raiden_store::{LoadStatus, SessionStore};
 use crate::avatar::{AvatarAssetCache, AvatarPlugin, AvatarState};
 use crate::history::{self, SummaryState, TrainingHistoryResource};
 use crate::screens;
-use crate::session::{self, AppSession, SaveStatus, SessionStoreResource};
+use crate::session::{self, AppSession, ConfigNotice, SaveStatus, SessionStoreResource};
 use crate::{font, perf, theme, ui, voice};
 
 /// Assembles the desktop application and runs Bevy's event loop.
@@ -25,6 +25,7 @@ pub fn run() {
             "history" if app_session.can_start_workout() => Some(screens::Screen::History),
             "home" if app_session.can_start_workout() => Some(screens::Screen::Home),
             "plan" if app_session.can_start_workout() => Some(screens::Screen::Plan),
+            "settings" if app_session.can_start_workout() => Some(screens::Screen::Settings),
             "detail" if app_session.can_start_workout() => Some(screens::Screen::ExerciseDetail),
             _ => None,
         })
@@ -78,6 +79,7 @@ pub fn run() {
         .insert_resource(TrainingHistoryResource(training_history))
         .insert_resource(SummaryState::default())
         .insert_resource(initial_save_status)
+        .insert_resource(ConfigNotice::from_status(outcome.status))
         .insert_resource(AvatarState::with_cache(avatar_cache))
         .insert_state(initial_screen)
         .add_plugins((

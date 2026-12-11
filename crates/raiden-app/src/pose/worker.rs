@@ -143,6 +143,10 @@ pub struct PoseRuntime {
     preview: Option<Arc<PreviewFrame>>,
     observation: Option<Observation>,
     status: PipelineStatus,
+    /// The last camera state observed while workers were alive. Kept so the
+    /// home header can still say whether the camera worked after the pipeline
+    /// is released.
+    last_camera: Option<CameraState>,
     mirror: bool,
 }
 
@@ -160,6 +164,7 @@ impl PoseRuntime {
             preview: None,
             observation: None,
             status: PipelineStatus::default(),
+            last_camera: None,
             mirror: true,
         }
     }
@@ -239,6 +244,9 @@ impl PoseRuntime {
         }
         self.preview = None;
         self.observation = None;
+        if !matches!(self.status.camera, CameraState::Stopped) {
+            self.last_camera = Some(self.status.camera.clone());
+        }
         self.status = PipelineStatus {
             camera: CameraState::Stopped,
             model: ModelState::Stopped,
@@ -261,6 +269,12 @@ impl PoseRuntime {
             self.observation = Some(observation);
         }
         self.status = shared.status();
+        if matches!(
+            self.status.camera,
+            CameraState::Running { .. } | CameraState::Failed(_)
+        ) {
+            self.last_camera = Some(self.status.camera.clone());
+        }
     }
 
     pub fn preview(&self) -> Option<&Arc<PreviewFrame>> {
@@ -273,6 +287,16 @@ impl PoseRuntime {
 
     pub fn status(&self) -> &PipelineStatus {
         &self.status
+    }
+
+    /// Camera state for the home header: live while workers run, otherwise the
+    /// last state observed before the pipeline was released.
+    pub fn header_camera_status(&self) -> CameraState {
+        if self.is_running() {
+            self.status.camera.clone()
+        } else {
+            self.last_camera.clone().unwrap_or(CameraState::Stopped)
+        }
     }
 
     /// The unlock contract consumed by the UI button.
