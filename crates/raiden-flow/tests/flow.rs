@@ -667,6 +667,38 @@ fn switching_to_demo_only_from_the_station_starts_the_first_set() {
 }
 
 #[test]
+fn switching_mid_set_keeps_the_counted_reps_and_continues_manually() {
+    let mut flow = FlowMachine::new(FlowConfig::new(2, 10, 60));
+    start_training(&mut flow);
+    for _ in 0..4 {
+        flow.handle(at(1_000), FlowEvent::RepCompleted);
+    }
+    assert_eq!(flow.current_reps(), 4);
+
+    let prompts = flow.handle(at(2_000), FlowEvent::SwitchToDemoOnly);
+    assert_eq!(prompts, vec![FlowPrompt::DemoOnlyEnabled]);
+    assert_stage(&flow, Stage::Training);
+    assert_eq!(flow.current_reps(), 4, "in-progress counted reps survive");
+    assert_eq!(flow.completed_sets(), 0);
+
+    flow.handle(at(3_000), FlowEvent::ManualRepCompleted);
+    assert_eq!(flow.current_reps(), 5);
+    flow.handle(at(4_000), FlowEvent::ManualSetFinished);
+    assert_stage(&flow, Stage::Rest);
+    let record = flow.pending_record();
+    assert!(record.is_none(), "rest has no saved record yet");
+    flow.handle(at(5_000), FlowEvent::EndSession);
+    let persisted = flow
+        .pending_record()
+        .expect("one finished set")
+        .to_training_record(1, 0, 60, None)
+        .expect("record converts");
+    assert_eq!(persisted.mode(), RecordMode::DemoOnly);
+    assert_eq!(persisted.sets()[0].reps, 5);
+    assert_eq!(persisted.sets()[0].values, [0.0; 3]);
+}
+
+#[test]
 fn a_manual_companion_set_records_completed_reps_without_metrics() {
     let mut flow = FlowMachine::new(
         FlowConfig::new(1, 10, 60)

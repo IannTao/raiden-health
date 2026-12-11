@@ -14,7 +14,7 @@ cargo machete
 
 结果：
 
-- `cargo test --workspace`：**507 passed / 3 ignored / 0 failed**。忽略项为既有真实音频 / ONNX 基准用例（按设计需要设备或模型）。
+- `cargo test --workspace`：**508 passed / 3 ignored / 0 failed**。忽略项为既有真实音频 / ONNX 基准用例（按设计需要设备或模型）。
 - `cargo clippy --workspace --all-targets -- -D warnings`：通过，零警告。
 - `cargo deny --all-features check`：advisories / bans / licenses / sources 全部通过；`deny.toml` 的 `RUSTSEC-2026-0543` ignore 未改动。
 - `cargo machete`：未发现未使用依赖。
@@ -23,7 +23,7 @@ cargo machete
 本票新增/覆盖的无窗口、无设备测试：
 
 - `raiden-app::demo_only`（2）：`FaultyCameraSource` 注入无设备、拒权、断连三种故障，标题包含中文原因、指引包含 Windows「设置 → 隐私和安全性 → 摄像头」路径与「让桌面应用访问你的摄像头」，并说明 3D 示范/语音仍可用；重试/切换文案与措辞测试。
-- `raiden-flow`（5）：`demo_only` 从演示直接开始手动计数；0 组退出不产生记录；手动组写入完成次数且指标为零；站位页切换；断连中切换保留已完成组、休息结束直接开始下一组手动计数；中途退出写 `mode = demo_only` 且所有 set 指标为空。
+- `raiden-flow`（6）：`demo_only` 从演示直接开始手动计数；0 组退出不产生记录；手动组写入完成次数且指标为零；站位页切换；断连中切换保留已完成组、休息结束直接开始下一组手动计数；组中途切换保留已计次数并继续手动计数；中途退出写 `mode = demo_only` 且所有 set 指标为空。
 - `raiden-app::workout`（3）：`WorkoutLaunch` 携带 `demo_only`；0 组不写、≥1 组写 demo 记录（组数、完成次数、时长、体感/备注路径）；中途切换后已完成组保留并继续手动计数。
 - `raiden-app::history`（1）：`demo_only` 记录写盘→重启往返，`mode`、组数、完成次数、时长保留，指标字段为空；会话数计入、趋势会话为 0。
 - `raiden-app::home_data`（1）：`demo_only` 计入本周会话、组数与记录数，但不增加「累计有效次数」。
