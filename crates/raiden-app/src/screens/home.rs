@@ -20,6 +20,8 @@ use raiden_exercise::ExerciseId;
 use crate::history::TrainingHistoryResource;
 use crate::home_data::{self, RecentTrend, WeeklyRhythm};
 use crate::home_status::{self, Light};
+use crate::plan_state::{PlanLaunch, PlanLibraryResource};
+use crate::plan_view::{self, HomePlanState};
 use crate::pose::PoseRuntime;
 use crate::quick_start::{QUICK_START_SETS_MAX, QUICK_START_SETS_MIN, QuickStart};
 use crate::screens::{NavSection, Screen, SettingsSection, shell};
@@ -80,6 +82,18 @@ struct HomeSaveStatusText;
 #[derive(Component)]
 struct HeaderAvatarText;
 
+/// Which main task card is visible: the plan day or the quick-start card.
+#[derive(Component, Clone, Copy, PartialEq, Eq)]
+enum HomeTaskCard {
+    Plan,
+    Quick,
+}
+
+/// One visit's 「改为快速单动作」 switch. It resets when leaving the home page
+/// and never touches the plan pointer.
+#[derive(Resource, Default)]
+struct HomeQuickOverride(bool);
+
 /// Which device a header status light reports.
 #[derive(Component, Clone, Copy, PartialEq, Eq)]
 enum HeaderStatusKind {
@@ -97,24 +111,53 @@ struct HeaderStatusLabel(HeaderStatusKind);
 struct HeaderStatusState(HeaderStatusKind);
 
 pub fn plugin(app: &mut App) {
-    app.add_systems(OnEnter(Screen::Home), setup).add_systems(
-        Update,
-        (
-            sync_quick_start_values,
-            sync_reps_range,
-            sync_exercise_buttons,
-            sync_start_button,
-            sync_save_status,
-            sync_header_status,
-        ),
-    );
+    app.init_resource::<HomeQuickOverride>()
+        .add_systems(OnEnter(Screen::Home), setup)
+        .add_systems(OnExit(Screen::Home), reset_quick_override)
+        .add_systems(
+            Update,
+            (
+                sync_quick_start_values,
+                sync_reps_range,
+                sync_exercise_buttons,
+                sync_start_button,
+                sync_save_status,
+                sync_header_status,
+                sync_task_cards,
+            ),
+        );
 }
 
+fn reset_quick_override(mut over: ResMut<HomeQuickOverride>) {
+    over.0 = false;
+}
+
+fn sync_task_cards(over: Res<HomeQuickOverride>, mut cards: Query<(&HomeTaskCard, &mut Node)>) {
+    let has_plan = cards
+        .iter()
+        .any(|(card, _)| matches!(card, HomeTaskCard::Plan));
+    for (card, mut node) in &mut cards {
+        node.display = match card {
+            HomeTaskCard::Plan if !over.0 => Display::Flex,
+            HomeTaskCard::Plan => Display::None,
+            HomeTaskCard::Quick if !has_plan || over.0 => Display::Flex,
+            HomeTaskCard::Quick => Display::None,
+        };
+    }
+}
+
+#[allow(
+    clippy::too_many_arguments,
+    reason = "Bevy OnEnter setup receives one resource per page concern"
+)]
 fn setup(
     mut commands: Commands,
     session: Res<AppSession>,
     save_status: Res<SaveStatus>,
     history: Res<TrainingHistoryResource>,
+    mut plans: ResMut<PlanLibraryResource>,
+    store: Res<SessionStoreResource>,
+    mut over: ResMut<HomeQuickOverride>,
     voice: Res<VoiceRuntime>,
     pose: Res<PoseRuntime>,
     mut next_screen: ResMut<NextState<Screen>>,
@@ -123,10 +166,17 @@ fn setup(
         next_screen.set(Screen::SafetyGate);
         return;
     }
+    over.0 = false;
 
     let quick = session.quick_start();
     let records = &history.0;
     let (today, offset, hour) = home_data::local_now();
+    let today_string = plan_view::today_string(today);
+    if crate::plan_state::clear_stale_rest_dates(&mut plans.0, &today_string) {
+        crate::plan_state::persist_plans(&plans.0, &store);
+    }
+    let home_plan = plan_view::home_plan_state(&plans.0, &today_string);
+    let has_plan_day = matches!(home_plan, HomePlanState::TrainingDay { .. });
     let rhythm = home_data::weekly_rhythm(records, today, offset);
     let trend = home_data::recent_trend(records);
 
@@ -138,7 +188,18 @@ fn setup(
             home_data::greeting(hour),
             &home_data::date_label(today),
         ));
-        spawn_quick_start_card(page, quick, *save_status);
+        if let HomePlanState::TrainingDay {
+            plan_id,
+            plan_name,
+            day_index,
+            day,
+        } = &home_plan
+        {
+            spawn_plan_task_card(page, plan_id, plan_name, *day_index, day, *save_status);
+        } else if let Some((copy, color)) = home_plan_notice(&home_plan) {
+            spawn_home_notice(page, copy, color);
+        }
+        spawn_quick_start_card(page, quick, *save_status, has_plan_day);
 
         page.spawn(Node {
             width: percent(100),
@@ -167,6 +228,36 @@ fn setup(
             },
         ));
     });
+}
+
+/// Gentle one-line explanation for the non-training home states. `None` for
+/// 「no plan」 because the quick-start card alone needs no explanation.
+fn home_plan_notice(state: &HomePlanState) -> Option<(&'static str, Color)> {
+    match state {
+        HomePlanState::NoActivePlan => None,
+        HomePlanState::RestDay { .. } => Some((plan_view::REST_DAY_HINT, theme::ACCENT)),
+        HomePlanState::Paused { .. } => Some((plan_view::PAUSED_HINT, theme::WARNING)),
+        HomePlanState::Finished { .. } => Some((plan_view::FINISHED_HINT, theme::ACCENT)),
+        HomePlanState::TrainingDay { .. } => None,
+    }
+}
+
+fn spawn_home_notice(parent: &mut ChildSpawnerCommands<'_>, copy: &str, color: Color) {
+    parent.spawn((
+        Node {
+            width: percent(100),
+            padding: UiRect::axes(px(16), px(10)),
+            border: UiRect::all(px(1)),
+            border_radius: BorderRadius::all(px(12)),
+            ..default()
+        },
+        BackgroundColor(theme::SURFACE_ALT),
+        BorderColor::all(color),
+        children![(
+            ui::paragraph(copy.to_string(), 14.0, color),
+            TextLayout::new(Justify::Left, LineBreak::AnyCharacter),
+        )],
+    ));
 }
 
 fn header(
@@ -336,9 +427,11 @@ fn spawn_quick_start_card(
     parent: &mut ChildSpawnerCommands<'_>,
     quick: QuickStart,
     save_status: SaveStatus,
+    show_back_to_plan: bool,
 ) {
     parent
         .spawn((
+            HomeTaskCard::Quick,
             Node {
                 width: percent(100),
                 flex_direction: FlexDirection::Column,
@@ -346,6 +439,11 @@ fn spawn_quick_start_card(
                 padding: UiRect::all(px(26)),
                 border: UiRect::all(px(1)),
                 border_radius: BorderRadius::all(px(18)),
+                display: if show_back_to_plan {
+                    Display::None
+                } else {
+                    Display::Flex
+                },
                 ..default()
             },
             BackgroundColor(theme::SURFACE),
@@ -533,6 +631,218 @@ fn spawn_quick_start_card(
             .insert(InteractionDisabled);
             card.spawn(ui::paragraph(DEMO_ONLY_START_HINT, 12.5, theme::TEXT_FAINT));
 
+            if show_back_to_plan {
+                card.spawn((
+                    ui::button(
+                        plan_view::BACK_TO_TODAY_PLAN,
+                        15.0,
+                        ui::ButtonPalette::secondary(),
+                        percent(100),
+                    ),
+                    observe(|_: On<PointerClick>, mut over: ResMut<HomeQuickOverride>| {
+                        over.0 = false;
+                    }),
+                ));
+                card.spawn(ui::paragraph(
+                    plan_view::QUICK_OVERRIDE_HINT,
+                    12.5,
+                    theme::TEXT_MUTED,
+                ));
+            }
+
+            card.spawn((
+                ui::paragraph(save_status.message(), 12.5, save_status_color(save_status)),
+                HomeSaveStatusText,
+            ));
+        });
+}
+
+/// The 「今日训练」 main card shown when the active plan has a training day
+/// today. It carries the plan name, day number, per-exercise sets×reps, the
+/// deterministic estimate and the one-tap start; multi-exercise days and
+/// exercises without an analyzer are honest disabled entries.
+fn spawn_plan_task_card(
+    parent: &mut ChildSpawnerCommands<'_>,
+    plan_id: &str,
+    plan_name: &str,
+    day_index: usize,
+    day: &raiden_plan::PlanDay,
+    save_status: SaveStatus,
+) {
+    let block = plan_view::day_start_block(day);
+    let enabled = block.is_none();
+    parent
+        .spawn((
+            HomeTaskCard::Plan,
+            Node {
+                width: percent(100),
+                flex_direction: FlexDirection::Column,
+                row_gap: px(16),
+                padding: UiRect::all(px(26)),
+                border: UiRect::all(px(1)),
+                border_radius: BorderRadius::all(px(18)),
+                ..default()
+            },
+            BackgroundColor(theme::SURFACE),
+            BorderColor::all(theme::SURFACE_BORDER),
+        ))
+        .with_children(|card| {
+            card.spawn(Node {
+                width: percent(100),
+                justify_content: JustifyContent::SpaceBetween,
+                align_items: AlignItems::Center,
+                column_gap: px(10),
+                ..default()
+            })
+            .with_children(|row| {
+                row.spawn(ui::text("今日训练", 15.0, theme::ACCENT));
+                row.spawn((
+                    Node {
+                        padding: UiRect::axes(px(10), px(4)),
+                        border_radius: BorderRadius::all(px(999)),
+                        ..default()
+                    },
+                    BackgroundColor(theme::SURFACE_ALT),
+                    children![ui::text(
+                        format!("第 {} 训练日", day_index + 1),
+                        12.0,
+                        theme::ACCENT
+                    )],
+                ));
+            });
+            card.spawn(ui::text(plan_name.to_string(), 28.0, theme::TEXT_PRIMARY));
+            card.spawn(ui::text(
+                format!(
+                    "今日训练 · 第 {} 训练日 · {}",
+                    day_index + 1,
+                    plan_view::estimate_label(day)
+                ),
+                14.0,
+                theme::TEXT_MUTED,
+            ));
+            card.spawn(ui::divider());
+
+            for slot in &day.exercises {
+                card.spawn(Node {
+                    width: percent(100),
+                    flex_direction: FlexDirection::Column,
+                    row_gap: px(3),
+                    ..default()
+                })
+                .with_children(|exercise| {
+                    exercise
+                        .spawn(Node {
+                            width: percent(100),
+                            justify_content: JustifyContent::SpaceBetween,
+                            align_items: AlignItems::Center,
+                            column_gap: px(10),
+                            ..default()
+                        })
+                        .with_children(|row| {
+                            row.spawn(ui::text(
+                                slot.exercise_id.spec().name_zh,
+                                18.0,
+                                theme::TEXT_PRIMARY,
+                            ));
+                            row.spawn(ui::text(
+                                plan_view::exercise_line(slot),
+                                16.0,
+                                theme::ACCENT,
+                            ));
+                        });
+                    exercise.spawn(ui::text(
+                        plan_view::rest_line(slot),
+                        13.0,
+                        theme::TEXT_MUTED,
+                    ));
+                    if let Some(note) = plan_view::weight_note_label(slot) {
+                        exercise.spawn(ui::text(note, 12.5, theme::TEXT_FAINT));
+                    }
+                });
+            }
+            if day.exercises.len() > 1 {
+                card.spawn(ui::text(
+                    format!("动作之间休息 {} 秒", day.inter_exercise_rest_seconds),
+                    12.5,
+                    theme::TEXT_FAINT,
+                ));
+            }
+
+            card.spawn(quick_start_warning());
+            card.spawn(ui::paragraph(
+                block.map_or_else(
+                    || "会把计划里的动作、组数、目标次数与组间休息一起带进跟练。".to_string(),
+                    |block| plan_view::day_start_hint(block).to_string(),
+                ),
+                13.0,
+                theme::TEXT_FAINT,
+            ));
+
+            let day_for_start = day.clone();
+            let plan_id = plan_id.to_string();
+            let plan_name = plan_name.to_string();
+            let mut start = card.spawn((
+                ui::button(
+                    if enabled {
+                        "开始今日训练"
+                    } else {
+                        "今日训练暂不可开始"
+                    },
+                    18.0,
+                    ui::ButtonPalette::primary(),
+                    percent(100),
+                ),
+                observe(
+                    move |_: On<PointerClick>,
+                          session: Res<AppSession>,
+                          mut launch: ResMut<WorkoutLaunch>,
+                          mut next_screen: ResMut<NextState<Screen>>| {
+                        if !session.can_start_workout() {
+                            next_screen.set(Screen::SafetyGate);
+                            return;
+                        }
+                        if plan_view::day_start_block(&day_for_start).is_some() {
+                            return;
+                        }
+                        let slot = &day_for_start.exercises[0];
+                        launch.request_plan(
+                            QuickStart::new(
+                                slot.exercise_id,
+                                slot.sets,
+                                slot.target_reps,
+                                slot.rest_seconds,
+                            ),
+                            PlanLaunch {
+                                plan_id: plan_id.clone(),
+                                plan_name: plan_name.clone(),
+                                day_index,
+                                exercise_id: slot.exercise_id,
+                            },
+                        );
+                        next_screen.set(session.workout_entry_screen());
+                    },
+                ),
+            ));
+            if !enabled {
+                start.insert(InteractionDisabled);
+            }
+
+            card.spawn((
+                ui::button(
+                    plan_view::SWITCH_TO_QUICK_START,
+                    15.0,
+                    ui::ButtonPalette::secondary(),
+                    percent(100),
+                ),
+                observe(|_: On<PointerClick>, mut over: ResMut<HomeQuickOverride>| {
+                    over.0 = true;
+                }),
+            ));
+            card.spawn(ui::paragraph(
+                plan_view::QUICK_OVERRIDE_HINT,
+                12.5,
+                theme::TEXT_FAINT,
+            ));
             card.spawn((
                 ui::paragraph(save_status.message(), 12.5, save_status_color(save_status)),
                 HomeSaveStatusText,
@@ -1080,6 +1390,47 @@ mod tests {
         for text in copies {
             for word in banned {
                 assert!(!text.contains(word), "{text:?} contains {word}");
+            }
+        }
+    }
+
+    #[test]
+    fn the_non_training_plan_states_explain_themselves_gently() {
+        let rest = HomePlanState::RestDay {
+            plan_name: "我的深蹲".to_string(),
+        };
+        assert_eq!(
+            home_plan_notice(&rest).map(|(copy, _)| copy),
+            Some(plan_view::REST_DAY_HINT)
+        );
+        let paused = HomePlanState::Paused {
+            plan_name: "我的深蹲".to_string(),
+        };
+        assert_eq!(
+            home_plan_notice(&paused).map(|(copy, _)| copy),
+            Some(plan_view::PAUSED_HINT)
+        );
+        let finished = HomePlanState::Finished {
+            plan_name: "我的深蹲".to_string(),
+        };
+        assert_eq!(
+            home_plan_notice(&finished).map(|(copy, _)| copy),
+            Some(plan_view::FINISHED_HINT)
+        );
+        assert_eq!(home_plan_notice(&HomePlanState::NoActivePlan), None);
+        // The dual state itself is decided from an injected date in
+        // `plan_view::home_plan_state`; the notice never reads the clock.
+        let banned = ["标准", "错误", "不达标", "诊断", "治疗", "处方", "断签"];
+        for copy in [
+            plan_view::REST_DAY_HINT,
+            plan_view::PAUSED_HINT,
+            plan_view::FINISHED_HINT,
+            plan_view::SWITCH_TO_QUICK_START,
+            plan_view::BACK_TO_TODAY_PLAN,
+            plan_view::QUICK_OVERRIDE_HINT,
+        ] {
+            for word in banned {
+                assert!(!copy.contains(word), "{copy:?} contains {word}");
             }
         }
     }

@@ -24,6 +24,7 @@ use raiden_squat::SquatConfig;
 use raiden_voice::{CuePriority, SpeechPriority};
 
 use crate::history::{SummaryState, TrainingHistoryResource, now_unix_seconds, save_record};
+use crate::plan_state::{PlanLibraryResource, persist_plans, record_plan_attempt};
 use crate::pose::PoseRuntime;
 use crate::quick_start::QuickStart;
 use crate::screens::Screen;
@@ -181,6 +182,7 @@ impl LiveCueRuntime {
 pub struct WorkoutLaunch {
     quick: Option<QuickStart>,
     mode: Option<RecordMode>,
+    plan: Option<crate::plan_state::PlanLaunch>,
 }
 
 impl WorkoutLaunch {
@@ -188,6 +190,16 @@ impl WorkoutLaunch {
     pub fn request(&mut self, quick_start: QuickStart) {
         self.quick = Some(quick_start);
         self.mode = None;
+        self.plan = None;
+    }
+
+    /// Queues a training day of the active plan (#44). The next workout writes
+    /// its record with a plan snapshot and applies the finished sets back to
+    /// the plan pointer.
+    pub fn request_plan(&mut self, quick_start: QuickStart, plan: crate::plan_state::PlanLaunch) {
+        self.quick = Some(quick_start);
+        self.mode = Some(RecordMode::Assessed);
+        self.plan = Some(plan);
     }
 
     /// Queues a no-recognition companion practice (#30). The next workout
@@ -195,13 +207,30 @@ impl WorkoutLaunch {
     pub fn request_demo_only(&mut self, quick_start: QuickStart) {
         self.quick = Some(quick_start);
         self.mode = Some(RecordMode::DemoOnly);
+        self.plan = None;
     }
 
-    /// Takes the queued parameters and mode, or falls back to the home quick
-    /// start with the assessed mode.
-    pub fn take_or(&mut self, fallback: QuickStart) -> (QuickStart, RecordMode) {
+    /// Takes the queued parameters, mode and optional plan context, or falls
+    /// back to the home quick start with the assessed mode.
+    pub fn take_launch(
+        &mut self,
+        fallback: QuickStart,
+    ) -> (
+        QuickStart,
+        RecordMode,
+        Option<crate::plan_state::PlanLaunch>,
+    ) {
         let quick = self.quick.take().unwrap_or(fallback);
         let mode = self.mode.take().unwrap_or(RecordMode::Assessed);
+        let plan = self.plan.take();
+        (quick, mode, plan)
+    }
+
+    /// Takes the queued parameters and mode, dropping the plan context (used
+    /// by tests that only need the quick-start values).
+    #[cfg(test)]
+    pub fn take_or(&mut self, fallback: QuickStart) -> (QuickStart, RecordMode) {
+        let (quick, mode, _plan) = self.take_launch(fallback);
         (quick, mode)
     }
 
@@ -242,6 +271,9 @@ pub struct WorkoutState {
     /// new session from a new set of the same session; the flow never reads
     /// it.
     session_serial: u64,
+    /// Plan training day this session belongs to, if any (#44). The flow never
+    /// reads it; the record snapshot and the post-save pointer update do.
+    plan_launch: Option<crate::plan_state::PlanLaunch>,
 }
 
 // Manual Debug: the trait-object analyzer has no Debug impl, and the full
@@ -276,6 +308,7 @@ impl Default for WorkoutState {
             finalized: false,
             demo_review_requested: false,
             session_serial: 0,
+            plan_launch: None,
         }
     }
 }
@@ -337,7 +370,19 @@ impl WorkoutState {
         self.started_at_unix_seconds = None;
         self.finalized = false;
         self.demo_review_requested = false;
+        self.plan_launch = None;
         self.reset_set_view();
+    }
+
+    /// Attaches the plan training day this session belongs to. Called by the
+    /// entry screens right after the flow is initialised.
+    pub fn set_plan_launch(&mut self, plan_launch: crate::plan_state::PlanLaunch) {
+        self.plan_launch = Some(plan_launch);
+    }
+
+    /// Plan training day of this session, if it was started from a plan.
+    pub fn plan_launch(&self) -> Option<&crate::plan_state::PlanLaunch> {
+        self.plan_launch.as_ref()
     }
 
     /// Stamps the wall-clock session start once (app layer only; the pure
@@ -732,7 +777,9 @@ impl WorkoutState {
             session_group,
             started_at_unix_seconds,
             finished_at_unix_seconds,
-            None,
+            self.plan_launch
+                .as_ref()
+                .map(crate::plan_state::PlanLaunch::snapshot),
         )
     }
 
@@ -1078,8 +1125,11 @@ fn prepare_demonstration(
         return;
     }
     if state.flow.is_none() {
-        let (quick, mode) = launch.take_or(session.quick_start());
+        let (quick, mode, plan) = launch.take_launch(session.quick_start());
         state.begin_quick_start_in_mode(quick, session.auto_countdown(), mode);
+        if let Some(plan) = plan {
+            state.set_plan_launch(plan);
+        }
         state.mark_session_started(now_unix_seconds());
         // 自动跳过策略: the freshly opened practice leaves the demonstration
         // stage immediately, so `drive_flow_screen` routes to the station
@@ -1096,8 +1146,11 @@ fn prepare_station(
     mut state: ResMut<WorkoutState>,
 ) {
     if state.flow.is_none() {
-        let (quick, mode) = launch.take_or(session.quick_start());
+        let (quick, mode, plan) = launch.take_launch(session.quick_start());
         state.begin_quick_start_in_mode(quick, session.auto_countdown(), mode);
+        if let Some(plan) = plan {
+            state.set_plan_launch(plan);
+        }
     }
     // A direct station entry (developer switch or a fresh session) skips the
     // demonstration without touching completed sets.
@@ -1113,8 +1166,11 @@ fn prepare_workout(
     mut state: ResMut<WorkoutState>,
 ) {
     if state.flow.is_none() {
-        let (quick, mode) = launch.take_or(session.quick_start());
+        let (quick, mode, plan) = launch.take_launch(session.quick_start());
         state.begin_quick_start_in_mode(quick, session.auto_countdown(), mode);
+        if let Some(plan) = plan {
+            state.set_plan_launch(plan);
+        }
     }
     if state.stage() == Some(Stage::Demonstration) {
         state.finish_demonstration();
@@ -1143,6 +1199,7 @@ fn reset_session(mut state: ResMut<WorkoutState>) {
 fn finalize_flow(
     mut state: ResMut<WorkoutState>,
     mut history: ResMut<TrainingHistoryResource>,
+    mut plans: ResMut<PlanLibraryResource>,
     mut summary: ResMut<SummaryState>,
     store: Res<SessionStoreResource>,
     mut next_screen: ResMut<NextState<Screen>>,
@@ -1170,9 +1227,33 @@ fn finalize_flow(
             record.total_reps()
         );
         let write = save_record(&mut history.0, &store, record.clone());
-        summary.record = Some(record);
+        summary.record = Some(record.clone());
         summary.write = Some(write);
         state.report_save(write);
+        // A plan training day advances only after its record is written. A
+        // single-exercise day records the finished sets cumulatively; the pure
+        // plan layer decides completion, replay counting and the next pointer.
+        if let Some(launch) = state.plan_launch().cloned() {
+            match record_plan_attempt(
+                &mut plans.0,
+                &launch,
+                record.completed_sets(),
+                record.mode(),
+            ) {
+                Ok(result) => {
+                    info!(
+                        "计划训练日已记录：第 {} 天，完成 {}，下一天 {}",
+                        result.day_index + 1,
+                        result.day_completed,
+                        result.next_day_index
+                    );
+                    if !persist_plans(&plans.0, &store) {
+                        warn!("计划进度未能写入磁盘，仅当前运行可见");
+                    }
+                }
+                Err(error) => warn!("计划训练日未能记录：{error}"),
+            }
+        }
         match state.save_status() {
             Some(SaveStatus::Saved) => info!("训练记录已保存到本机"),
             Some(SaveStatus::Failed) => warn!("训练记录未写入磁盘，仅当前运行可见"),

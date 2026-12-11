@@ -719,6 +719,26 @@ pub enum DayStatus {
     Upcoming,
 }
 
+/// Plan-page card state of one training day (ADR-0010 lists four labels:
+/// 已完成 / 今日待练 / 后续 / 已跳过).
+///
+/// `Skipped` is a derived, display-only state: every exercise of the day was
+/// explicitly skipped and the day is therefore still incomplete. Scheduling is
+/// untouched — the pointer still waits on that day, so the card can still be
+/// started/补练. `Completed` wins over `Skipped` because a completed day keeps
+/// its skipped-exercise markers only as a badge.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DayCardStatus {
+    /// Already completed in the current cycle.
+    Completed,
+    /// The next day to train (今日待练).
+    Next,
+    /// Still waiting behind the next day.
+    Upcoming,
+    /// Every exercise was explicitly skipped; the day is not completed.
+    Skipped,
+}
+
 /// Per-exercise state inside a day, for plan-page cards.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ExerciseStatus {
@@ -1074,6 +1094,31 @@ impl PlanLibrary {
             Some(DayStatus::Next)
         } else {
             Some(DayStatus::Upcoming)
+        }
+    }
+
+    /// Display-only four-state card status of one day, including 「已跳过」.
+    /// This never changes scheduling: an all-skipped day is still the next
+    /// day until it is completed or the plan is reset.
+    pub fn day_card_status(&self, plan_id: &str, day_index: usize) -> Option<DayCardStatus> {
+        let plan = self.plan(plan_id)?;
+        let day = plan.days.get(day_index)?;
+        let progress = self.progress_for(plan_id)?;
+        if progress.completed_days().contains(&day_index) {
+            return Some(DayCardStatus::Completed);
+        }
+        if !day.exercises.is_empty()
+            && day
+                .exercises
+                .iter()
+                .all(|slot| progress.is_skipped(day_index, slot.exercise_id))
+        {
+            return Some(DayCardStatus::Skipped);
+        }
+        if progress.next_day_index() == day_index && !is_finished(plan, progress) {
+            Some(DayCardStatus::Next)
+        } else {
+            Some(DayCardStatus::Upcoming)
         }
     }
 
@@ -2392,5 +2437,65 @@ mod tests {
             library
         };
         assert_eq!(build(), build(), "no clock, no randomness inside the crate");
+    }
+
+    #[test]
+    fn day_cards_show_completed_next_upcoming_and_skipped() {
+        let mut library = library_with(simple_plan(
+            "cards",
+            vec![
+                day(GobletSquat, 2, 8),
+                day(GobletSquat, 2, 10),
+                day(BicepsCurl, 2, 10),
+                day(BicepsCurl, 3, 10),
+            ],
+        ));
+        library.activate_plan("cards").unwrap();
+        assert_eq!(
+            library.day_card_status("cards", 0),
+            Some(DayCardStatus::Next)
+        );
+        assert_eq!(
+            library.day_card_status("cards", 1),
+            Some(DayCardStatus::Upcoming)
+        );
+
+        library
+            .record_day_attempt(
+                "cards",
+                0,
+                AttemptMode::Assessed,
+                &[ExerciseAttempt::completed(GobletSquat, 2)],
+            )
+            .unwrap();
+        assert_eq!(
+            library.day_card_status("cards", 0),
+            Some(DayCardStatus::Completed)
+        );
+        assert_eq!(
+            library.day_card_status("cards", 1),
+            Some(DayCardStatus::Next)
+        );
+        assert_eq!(
+            library.day_card_status("cards", 3),
+            Some(DayCardStatus::Upcoming)
+        );
+
+        // 全部动作显式跳过：卡片显示「已跳过」，但不推进指针，也仍可补练。
+        library
+            .record_day_attempt(
+                "cards",
+                1,
+                AttemptMode::Assessed,
+                &[ExerciseAttempt::skipped(GobletSquat)],
+            )
+            .unwrap();
+        assert_eq!(
+            library.day_card_status("cards", 1),
+            Some(DayCardStatus::Skipped)
+        );
+        assert_eq!(library.progress_for("cards").unwrap().next_day_index(), 1);
+        assert_eq!(library.day_status("cards", 1), Some(DayStatus::Next));
+        assert!(library.day_card_status("cards", 9).is_none());
     }
 }

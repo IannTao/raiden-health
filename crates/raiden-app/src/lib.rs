@@ -18,6 +18,8 @@ mod home_data;
 mod home_status;
 mod hud;
 mod perf;
+mod plan_state;
+mod plan_view;
 pub mod pose;
 mod quick_start;
 mod safety_copy;
