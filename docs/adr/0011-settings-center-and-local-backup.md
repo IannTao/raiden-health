@@ -128,6 +128,23 @@ issue #23 只落地 `session.json` v2 的存储层，不做设置中心 UI（#34
 - 整体损坏（不可解析 / 未知版本）时原文件移为 `session.json.corrupt.bak`，保留最近 3 份（`.bak`、`.bak.1`、`.bak.2`），随后回退默认值；单文件损坏不影响 `history.json`。
 - 回滚点：#23 之前的 `ff84c14`。旧二进制不认识 v2 的 session/history（未知版本 → 默认值 + `.corrupt.bak` 留档），因此回滚不会静默吞掉文件，但会暂时看不到 v2 记录，直到重新升级。
 
+## #34 实施备注（2026-12-11）
+
+#34 交付设置中心骨架：训练偏好、界面与快捷键、安全与关于三组，以及首页状态灯指向的摄像头/语音占位分组（完整控制分别由 #36、#37 补齐）。它只编辑本 issue 范围内的偏好，不碰角色缓存（#35）、多摄像头（#36）、语音全控（#37）、备份导入导出（#46）或设备初检（#38）。
+
+- **训练偏好的消费链路**：`session.json training` → `SessionStore::load`（钳制）→ `AppSession::from_snapshot` → 下一次开练：
+  - 默认组数 / 每组目标有效次数 / 组间休息 → `QuickStart` → `WorkoutState::begin_quick_start_with` → `raiden-flow::FlowConfig`（组数、目标、休息直接进入状态机）；
+  - 开场示范策略 → `AppSession::workout_entry_screen`（`自动跳过` 直接进站位自检）与 `init Avatar DemoProgram`（完整/精简）；
+  - 站位自动倒数 → `AppSession::auto_countdown` → `WorkoutState::begin_quick_start_with` 选择 `with_auto_countdown()`；
+  - 3D 伴练小窗默认 → `AppSession::companion_window` → `CompanionRuntime::begin_session`；
+  - 动作间休息落盘并由后续多动作训练日流程消费（本 issue 不做多动作串联）。
+- **界面开关的消费**：`ui.fullscreen` 驱动 `WindowMode`；`ui.fullscreen_on_workout` 只在 `Screen::is_workout_flow()`（示范/站位/跟练/休息/总结）期间强制全屏，离开后回到持久化窗口模式；`ui.large_text` 通过 Bevy `UiScale` 放大字号与固定尺寸控件，关闭后恢复 `1.0`。
+- **保存状态**：所有编辑走同一个 `persist`，`SaveStatus::{Idle, Saved, Failed}` 在设置页与首页显示同一句结果；写失败只影响持久化，不阻断当前运行。
+- **损坏回退**：沿用存储层行为（不可解析/未知版本 → `.corrupt.bak` + 默认值）；`ConfigNotice` 把 `Unreadable/Corrupt/UnsupportedVersion` 映射为设置页顶部的可见说明，首次启动 `Missing` 不提示。
+- **安全与关于**：三条门禁条款抽到 `safety_copy::SAFETY_CLAUSES`，门禁与只读回看共用一份文本；回看只调用 `AppSession::safety_review()`，不写回 `acknowledged_version`。版本号取 `CARGO_PKG_VERSION`；随包模型/素材许可由 `include_str!("assets/LICENSE.md")` 在构建时读入并解析，设置页不重复手写清单。
+- **首页顶栏**：日期、按时段的问候、当前示范角色名、摄像头/语音教练绿/黄/灰状态灯；摄像头灯在流水线释放后保留最近一次真实状态（`PoseRuntime::header_camera_status`），点击两盏灯分别把 `SettingsSection` 设为 `Camera` / `Voice` 后进入设置页。
+- **测试**：每个训练/界面偏好的写入→重建 store→读回；动作间休息与组数/次数/休息的越界钳制；损坏文件回退默认并生成可见说明；`AppSession` 改值后直接构造 `WorkoutState` 断言下一会话的组数、目标、休息、示范入口、自动倒数与伴练开关；安全回看不改确认版本；分组枚举与状态灯路由；`UiScale`/全屏期望值为纯函数测试。
+
 ## Consequences
 
 - 三个配置文件都有显式 `version`、原子写与损坏回退；备份是跨文件一致性的唯一入口，其他路径不会同时写多个文件。

@@ -7,8 +7,8 @@ mod home;
 mod plan;
 mod rest;
 mod safety_gate;
+mod settings;
 mod shell;
-mod skeleton;
 mod station_check;
 mod summary;
 mod workout_companion;
@@ -27,7 +27,9 @@ pub enum Screen {
     Plan,
     /// Navigation skeleton for the full history feature (#32/#33).
     History,
-    /// Navigation skeleton for the settings feature (#34–#37 and #38).
+    /// Application settings centre (#34–#38). The training, interface and
+    /// security groups are delivered by #34; character, camera and voice
+    /// groups are added by their own issues.
     Settings,
     /// Full-page 3D exercise detail opened from the plan page's action list
     /// (#31). Immersive: the demonstration stage fills the page and the copy
@@ -89,6 +91,83 @@ impl Screen {
     pub const fn shows_3d_stage(self) -> bool {
         matches!(self, Self::ExerciseDetail | Self::Demonstration)
     }
+
+    /// Whether this page belongs to the immersive workout flow that
+    /// 「进入运动自动全屏」 covers. The 3D exercise detail page is a browsing
+    /// page, not a workout, so it is deliberately excluded.
+    pub const fn is_workout_flow(self) -> bool {
+        matches!(
+            self,
+            Self::Demonstration
+                | Self::StationCheck
+                | Self::WorkoutPreview
+                | Self::Rest
+                | Self::Summary
+        )
+    }
+}
+
+/// One group inside the settings centre.
+///
+/// The home status lights route to [`Self::Camera`] and [`Self::Voice`]; those
+/// two panels stay placeholders until #36/#37 replace them. A new group only
+/// needs one variant, one label and one panel builder.
+#[derive(Resource, Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub enum SettingsSection {
+    /// Training defaults and flow switches (#34).
+    #[default]
+    Training,
+    /// Window, far-reading text and shortcut reference (#34).
+    Interface,
+    /// Camera device and preview (placeholder until #36).
+    Camera,
+    /// Voice coach controls (placeholder until #37).
+    Voice,
+    /// Version, safety clauses, offline promise and licenses (#34).
+    Safety,
+}
+
+impl SettingsSection {
+    /// Every group in rail order.
+    pub const ALL: [Self; 5] = [
+        Self::Training,
+        Self::Interface,
+        Self::Camera,
+        Self::Voice,
+        Self::Safety,
+    ];
+
+    /// Short sidebar label.
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Training => "训练偏好",
+            Self::Interface => "界面与快捷键",
+            Self::Camera => "摄像头与画面",
+            Self::Voice => "语音教练",
+            Self::Safety => "安全与关于",
+        }
+    }
+
+    /// One-line description shown under the group heading.
+    pub const fn subtitle(self) -> &'static str {
+        match self {
+            Self::Training => "默认组数、目标次数、休息与示范策略会带进下一次开练。",
+            Self::Interface => "窗口模式、远距大字与只读快捷键速查。",
+            Self::Camera => "摄像头选择与画面排查；完整设置随后续版本开放。",
+            Self::Voice => "语音教练的分项开关与试听；完整设置随后续版本开放。",
+            Self::Safety => "应用版本、完整安全条款、离线承诺与随包素材许可。",
+        }
+    }
+
+    /// Destination when the home camera status light is clicked.
+    pub const fn for_camera_light() -> Self {
+        Self::Camera
+    }
+
+    /// Destination when the home voice status light is clicked.
+    pub const fn for_voice_light() -> Self {
+        Self::Voice
+    }
 }
 
 /// Run condition: the shared 3D stage systems are active.
@@ -101,7 +180,7 @@ pub fn plugin(app: &mut App) {
     home::plugin(app);
     plan::plugin(app);
     history::plugin(app);
-    skeleton::plugin(app);
+    settings::plugin(app);
     demonstration::plugin(app);
     exercise_detail::plugin(app);
     station_check::plugin(app);
@@ -170,6 +249,67 @@ mod tests {
             Screen::Summary,
         ] {
             assert!(!screen.shows_3d_stage(), "{screen:?}");
+        }
+    }
+
+    #[test]
+    fn the_auto_fullscreen_scope_is_the_workout_flow_only() {
+        for screen in [
+            Screen::Demonstration,
+            Screen::StationCheck,
+            Screen::WorkoutPreview,
+            Screen::Rest,
+            Screen::Summary,
+        ] {
+            assert!(screen.is_workout_flow(), "{screen:?}");
+        }
+        for screen in [
+            Screen::SafetyGate,
+            Screen::Home,
+            Screen::Plan,
+            Screen::History,
+            Screen::Settings,
+            Screen::ExerciseDetail,
+        ] {
+            assert!(!screen.is_workout_flow(), "{screen:?}");
+        }
+    }
+
+    #[test]
+    fn the_settings_groups_are_enumerable_and_unique() {
+        let labels: Vec<&str> = SettingsSection::ALL.iter().map(|g| g.label()).collect();
+        assert_eq!(labels.len(), 5);
+        for (index, label) in labels.iter().enumerate() {
+            assert!(
+                labels[index + 1..].iter().all(|other| other != label),
+                "duplicate settings group {label}"
+            );
+        }
+        for section in SettingsSection::ALL {
+            assert!(!section.label().is_empty());
+            assert!(!section.subtitle().is_empty());
+        }
+    }
+
+    #[test]
+    fn the_home_status_lights_route_to_their_settings_group() {
+        assert_eq!(SettingsSection::for_camera_light(), SettingsSection::Camera);
+        assert_eq!(SettingsSection::for_voice_light(), SettingsSection::Voice);
+        for placeholder in [SettingsSection::Camera, SettingsSection::Voice] {
+            assert!(matches!(
+                placeholder,
+                SettingsSection::Camera | SettingsSection::Voice
+            ));
+        }
+        for implemented in [
+            SettingsSection::Training,
+            SettingsSection::Interface,
+            SettingsSection::Safety,
+        ] {
+            assert!(!matches!(
+                implemented,
+                SettingsSection::Camera | SettingsSection::Voice
+            ));
         }
     }
 }

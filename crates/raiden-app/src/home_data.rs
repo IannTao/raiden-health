@@ -7,8 +7,9 @@
 //! history, which is already grouped by `session_group`.
 
 use std::collections::BTreeSet;
+use std::path::Path;
 
-use chrono::{Datelike, Duration as ChronoDuration, FixedOffset, NaiveDate, TimeZone};
+use chrono::{Datelike, Duration as ChronoDuration, FixedOffset, NaiveDate, TimeZone, Timelike};
 use raiden_exercise::ExerciseId;
 use raiden_history::{HistorySummary, TrainingHistory};
 
@@ -60,10 +61,51 @@ pub fn weekly_rhythm(
     rhythm
 }
 
+/// Current local date, offset and hour, read only by the app layer.
+pub fn local_now() -> (NaiveDate, FixedOffset, u32) {
+    let now = chrono::Local::now();
+    (now.date_naive(), *now.offset(), now.hour())
+}
+
 /// Current local date and offset, read only by the app layer.
 pub fn local_today() -> (NaiveDate, FixedOffset) {
-    let now = chrono::Local::now();
-    (now.date_naive(), *now.offset())
+    let (today, offset, _) = local_now();
+    (today, offset)
+}
+
+/// Time-of-day greeting for the home header. Pure so the tests can step
+/// through a day without reading the clock.
+pub const fn greeting(hour: u32) -> &'static str {
+    match hour {
+        0..=4 => "夜深了",
+        5..=11 => "早上好",
+        12..=17 => "下午好",
+        _ => "晚上好",
+    }
+}
+
+/// Local date label, e.g. `12月11日 · 周五`.
+pub fn date_label(date: NaiveDate) -> String {
+    let weekday = match date.weekday().number_from_monday() {
+        1 => "周一",
+        2 => "周二",
+        3 => "周三",
+        4 => "周四",
+        5 => "周五",
+        6 => "周六",
+        _ => "周日",
+    };
+    format!("{}月{}日 · {weekday}", date.month(), date.day())
+}
+
+/// Display name of the current demonstration character. A chosen `.glb` is
+/// shown by its file stem; the built-in CC0 character is named explicitly.
+pub fn avatar_display_name(selected: Option<&Path>) -> String {
+    selected
+        .and_then(Path::file_stem)
+        .and_then(|stem| stem.to_str())
+        .filter(|stem| !stem.trim().is_empty())
+        .map_or_else(|| "内置 CC0 示范角色".to_string(), ToString::to_string)
 }
 
 /// Converts a unix timestamp into the machine-independent local date used by
@@ -342,5 +384,31 @@ mod tests {
                 assert!(!text.contains(word), "{text:?} contains {word}");
             }
         }
+    }
+
+    #[test]
+    fn the_greeting_follows_the_hour_without_reading_a_clock() {
+        assert_eq!(greeting(2), "夜深了");
+        assert_eq!(greeting(5), "早上好");
+        assert_eq!(greeting(11), "早上好");
+        assert_eq!(greeting(12), "下午好");
+        assert_eq!(greeting(17), "下午好");
+        assert_eq!(greeting(18), "晚上好");
+        assert_eq!(greeting(23), "晚上好");
+    }
+
+    #[test]
+    fn the_date_label_is_local_and_readable() {
+        let date = NaiveDate::parse_from_str("2026-12-11", "%Y-%m-%d").unwrap();
+        assert_eq!(date_label(date), "12月11日 · 周五");
+    }
+
+    #[test]
+    fn the_header_names_the_current_demonstration_character() {
+        assert_eq!(avatar_display_name(None), "内置 CC0 示范角色");
+        let custom = Path::new("C:\\models\\coach.glb");
+        assert_eq!(avatar_display_name(Some(custom)), "coach");
+        let blank = Path::new("");
+        assert_eq!(avatar_display_name(Some(blank)), "内置 CC0 示范角色");
     }
 }
