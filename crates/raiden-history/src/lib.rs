@@ -188,6 +188,46 @@ impl PlanSnapshot {
     }
 }
 
+/// Stable identity of one stored practice (session group, exercise and finish
+/// time), used by the history page to select, edit and delete one record
+/// without holding a borrow of the whole history.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct RecordKey {
+    session_group: u64,
+    exercise_id: ExerciseId,
+    finished_at_unix_seconds: i64,
+}
+
+impl RecordKey {
+    /// Builds a key from its persisted identity fields.
+    pub const fn new(
+        session_group: u64,
+        exercise_id: ExerciseId,
+        finished_at_unix_seconds: i64,
+    ) -> Self {
+        Self {
+            session_group,
+            exercise_id,
+            finished_at_unix_seconds,
+        }
+    }
+
+    /// Shared `session_group` of the training day.
+    pub const fn session_group(self) -> u64 {
+        self.session_group
+    }
+
+    /// Exercise this practice belongs to.
+    pub const fn exercise_id(self) -> ExerciseId {
+        self.exercise_id
+    }
+
+    /// Unix timestamp of the summary that finished the practice.
+    pub const fn finished_at_unix_seconds(self) -> i64 {
+        self.finished_at_unix_seconds
+    }
+}
+
 /// One finished exercise practice (one record per exercise per training day).
 ///
 /// `completed_sets` is derived from `sets.len()` so the persisted count can
@@ -327,6 +367,15 @@ impl TrainingRecord {
     /// stored as `None`.
     pub fn set_note(&mut self, note: Option<String>) {
         self.note = normalize_note(note);
+    }
+
+    /// Stable identity of this record (see [`RecordKey`]).
+    pub fn key(&self) -> RecordKey {
+        RecordKey::new(
+            self.session_group,
+            self.exercise_id,
+            self.finished_at_unix_seconds,
+        )
     }
 
     /// Caller-allocated group shared by every exercise of one training day.
@@ -490,16 +539,42 @@ impl TrainingHistory {
         if record.completed_sets() == 0 || record.session_group() == 0 {
             return false;
         }
-        let found = self.records.iter().rposition(|existing| {
-            existing.session_group() == record.session_group()
-                && existing.exercise_id() == record.exercise_id()
-                && existing.finished_at_unix_seconds() == record.finished_at_unix_seconds()
-        });
+        let found = self
+            .records
+            .iter()
+            .rposition(|existing| existing.key() == record.key());
         if let Some(index) = found {
             self.records[index] = record;
             return true;
         }
         false
+    }
+
+    /// Finds the stored record with `key`, preferring the newest match (the
+    /// same rule [`Self::replace`] uses).
+    pub fn find(&self, key: RecordKey) -> Option<&TrainingRecord> {
+        self.records.iter().rev().find(|record| record.key() == key)
+    }
+
+    /// Removes the stored record with `key` (newest match) and returns whether
+    /// it was found. The remaining order is unchanged.
+    pub fn remove(&mut self, key: RecordKey) -> bool {
+        let found = self.records.iter().rposition(|record| record.key() == key);
+        if let Some(index) = found {
+            self.records.remove(index);
+            return true;
+        }
+        false
+    }
+
+    /// Removes every record for which `matches` returns `true` and returns how
+    /// many were removed. Used by the history page's "delete the current
+    /// filter" action; statistics and trends recompute from the remaining
+    /// records with no index to rebuild.
+    pub fn remove_where(&mut self, mut matches: impl FnMut(&TrainingRecord) -> bool) -> usize {
+        let before = self.records.len();
+        self.records.retain(|record| !matches(record));
+        before - self.records.len()
     }
 
     /// Next caller-allocated `session_group`: one more than the largest
@@ -560,6 +635,27 @@ impl TrainingHistory {
     /// newest [`TREND_WINDOW_SESSIONS`] `assessed` records of `spec`'s
     /// exercise; `demo_only` and other exercises never enter them.
     pub fn summary(&self, spec: &ExerciseSpec) -> HistorySummary {
+        let trend = self.exercise_trend(spec);
+        HistorySummary {
+            sessions: self.records.len(),
+            completed_sets: self
+                .records
+                .iter()
+                .map(|record| u32::from(record.completed_sets()))
+                .sum(),
+            total_reps: self.records.iter().map(TrainingRecord::total_reps).sum(),
+            trend_sessions: trend.assessed_sessions,
+            averages: trend.averages,
+            trends: trend.trends,
+        }
+    }
+
+    /// Trend series for one exercise: the newest [`TREND_WINDOW_SESSIONS`]
+    /// `assessed` practices of `spec`, oldest first, with one equal-weight
+    /// point per practice. Other exercises and `demo_only` never enter the
+    /// series (ADR-0008): the history page can only compare one action with
+    /// itself, and no-camera practices carry no posture metrics.
+    pub fn exercise_trend(&self, spec: &ExerciseSpec) -> ExerciseTrend {
         let eligible: Vec<&TrainingRecord> = self
             .records
             .iter()
@@ -574,21 +670,35 @@ impl TrainingHistory {
             .rev()
             .map(|record| record.aggregate())
             .collect();
+        let points: Vec<TrendPoint> = eligible
+            .iter()
+            .rev()
+            .zip(aggregates.iter())
+            .map(|(record, aggregate)| TrendPoint {
+                finished_at_unix_seconds: record.finished_at_unix_seconds(),
+                values: aggregate.values,
+                average_phase_seconds: aggregate.average_phase_seconds,
+                total_reps: record.total_reps(),
+            })
+            .collect();
+
         let mut totals = SetMetrics::default();
         for aggregate in &aggregates {
             totals = totals.blend(*aggregate);
         }
-        let count = aggregates.len().max(1);
-        let averages = totals.divided_by(count as f32);
-        HistorySummary {
-            sessions: self.records.len(),
-            completed_sets: self
-                .records
-                .iter()
-                .map(|record| u32::from(record.completed_sets()))
-                .sum(),
-            total_reps: self.records.iter().map(TrainingRecord::total_reps).sum(),
-            trend_sessions: aggregates.len(),
+        let averages = totals.divided_by(aggregates.len().max(1) as f32);
+        let demo_only_sessions = self
+            .records
+            .iter()
+            .filter(|record| {
+                record.exercise_id() == spec.id && record.mode() == RecordMode::DemoOnly
+            })
+            .count();
+        ExerciseTrend {
+            exercise_id: spec.id,
+            assessed_sessions: points.len(),
+            demo_only_sessions,
+            points,
             averages,
             trends: TrendReport::from_aggregates(&aggregates, spec),
         }
@@ -612,6 +722,53 @@ pub struct HistorySummary {
     pub averages: SetMetrics,
     /// Direction of each of the three metrics across the trend window.
     pub trends: TrendReport,
+}
+
+/// One practice's equal-weight point in an exercise's trend series.
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
+pub struct TrendPoint {
+    /// Finish timestamp of the practice, used for the chart's order labels.
+    pub finished_at_unix_seconds: i64,
+    /// Three metric ratios in [`ExerciseSpec::metrics`] order.
+    pub values: [f32; 3],
+    /// Mean phase seconds carried alongside the metrics.
+    pub average_phase_seconds: [f32; 2],
+    /// Counted reps of that practice (effective reps when assessed).
+    pub total_reps: u32,
+}
+
+/// One exercise's per-practice trend series (history page, issue #33).
+///
+/// The series contains only `assessed` practices of this one exercise, so the
+/// page never compares different actions and never turns a `demo_only`
+/// practice into a posture metric.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ExerciseTrend {
+    /// Exercise every point belongs to.
+    pub exercise_id: ExerciseId,
+    /// Practices that fed the series, at most [`TREND_WINDOW_SESSIONS`].
+    pub assessed_sessions: usize,
+    /// `demo_only` practices of the same exercise that are deliberately
+    /// excluded from the series (shown as context, never plotted).
+    pub demo_only_sessions: usize,
+    /// Oldest-to-newest points, one per assessed practice.
+    pub points: Vec<TrendPoint>,
+    /// Equal-weight averages over the series.
+    pub averages: SetMetrics,
+    /// Direction of each of the three metrics across the series.
+    pub trends: TrendReport,
+}
+
+impl ExerciseTrend {
+    /// Whether at least one assessed practice exists.
+    pub fn has_points(&self) -> bool {
+        !self.points.is_empty()
+    }
+
+    /// The newest point of the series.
+    pub fn latest(&self) -> Option<&TrendPoint> {
+        self.points.last()
+    }
 }
 
 /// Direction of one metric.
@@ -1239,6 +1396,195 @@ mod tests {
         assert_eq!(summary.sessions, 32);
         assert_eq!(summary.trend_sessions, TREND_WINDOW_SESSIONS);
         assert_eq!(summary.averages.values[0], 1.0);
+    }
+
+    #[test]
+    fn the_trend_series_has_one_oldest_first_point_per_assessed_practice() {
+        let mut history = TrainingHistory::new();
+        for (timestamp, depth) in [(1, 0.4), (2, 0.6), (3, 0.9)] {
+            history.push(one_set_record(
+                u64::try_from(timestamp).unwrap(),
+                timestamp,
+                ExerciseId::GobletSquat,
+                RecordMode::Assessed,
+                depth,
+            ));
+        }
+
+        let trend = history.exercise_trend(spec());
+        assert_eq!(trend.exercise_id, ExerciseId::GobletSquat);
+        assert_eq!(trend.assessed_sessions, 3);
+        assert_eq!(trend.points.len(), 3);
+        assert_eq!(
+            trend
+                .points
+                .iter()
+                .map(|point| point.finished_at_unix_seconds)
+                .collect::<Vec<_>>(),
+            vec![1, 2, 3]
+        );
+        assert!((trend.points[0].values[0] - 0.4).abs() < 1e-6);
+        assert!((trend.points[2].values[0] - 0.9).abs() < 1e-6);
+        assert_eq!(trend.latest().unwrap().total_reps, 10);
+        assert_eq!(trend.trends.trends[0], Trend::Improving);
+        assert_eq!(
+            trend.averages.values[0],
+            (0.4 + 0.6 + 0.9) / 3.0,
+            "each practice is one equal-weight point"
+        );
+    }
+
+    #[test]
+    fn the_trend_series_excludes_demo_only_and_other_exercises() {
+        let mut history = TrainingHistory::new();
+        // Fifty assessed goblet practices; only the newest 30 belong.
+        for index in 0..50i64 {
+            history.push(one_set_record(
+                u64::try_from(index).unwrap() + 1,
+                index,
+                ExerciseId::GobletSquat,
+                RecordMode::Assessed,
+                0.5,
+            ));
+        }
+        // A newer demo_only goblet practice and another exercise must not plot.
+        history.push(one_set_record(
+            51,
+            100,
+            ExerciseId::GobletSquat,
+            RecordMode::DemoOnly,
+            0.0,
+        ));
+        history.push(one_set_record(
+            52,
+            101,
+            ExerciseId::BicepsCurl,
+            RecordMode::Assessed,
+            0.0,
+        ));
+
+        let trend = history.exercise_trend(spec());
+        assert_eq!(trend.assessed_sessions, TREND_WINDOW_SESSIONS);
+        assert_eq!(trend.points.len(), TREND_WINDOW_SESSIONS);
+        assert_eq!(
+            trend.points.last().unwrap().finished_at_unix_seconds,
+            49,
+            "the newest 30 assessed goblet practices end at timestamp 49"
+        );
+        assert_eq!(trend.demo_only_sessions, 1);
+        assert!(trend.points.iter().all(|point| point.values[0] == 0.5));
+    }
+
+    #[test]
+    fn five_percentage_points_is_the_improving_and_slipping_boundary() {
+        let trend_with = |depth_pair: [f32; 2]| {
+            let mut history = TrainingHistory::new();
+            for (index, depth) in depth_pair.into_iter().enumerate() {
+                history.push(one_set_record(
+                    u64::try_from(index).unwrap() + 1,
+                    i64::try_from(index).unwrap(),
+                    ExerciseId::GobletSquat,
+                    RecordMode::Assessed,
+                    depth,
+                ));
+            }
+            history.exercise_trend(spec())
+        };
+
+        assert_eq!(
+            trend_with([0.25, 0.30]).trends.trends[0],
+            Trend::Improving,
+            "exactly +5 percentage points counts as improving"
+        );
+        assert_eq!(
+            trend_with([0.25, 0.299]).trends.trends[0],
+            Trend::Stable,
+            "just under 5 percentage points is stable, not a judgement"
+        );
+        assert_eq!(
+            trend_with([0.30, 0.25]).trends.trends[0],
+            Trend::Slipping,
+            "exactly -5 percentage points counts as slipping"
+        );
+    }
+
+    #[test]
+    fn an_exercise_without_assessed_practices_has_an_empty_trend_series() {
+        let mut history = TrainingHistory::new();
+        history.push(one_set_record(
+            1,
+            1,
+            ExerciseId::GobletSquat,
+            RecordMode::DemoOnly,
+            0.0,
+        ));
+        let trend = history.exercise_trend(spec());
+        assert!(!trend.has_points());
+        assert_eq!(trend.assessed_sessions, 0);
+        assert_eq!(trend.demo_only_sessions, 1);
+        assert_eq!(trend.trends, TrendReport::default());
+        assert_eq!(trend.averages.values, [0.0; 3]);
+        assert_eq!(trend.averages.average_phase_seconds, [0.0; 2]);
+    }
+
+    #[test]
+    fn a_record_key_finds_and_removes_exactly_that_practice() {
+        let mut history = TrainingHistory::new();
+        for timestamp in 1..=3 {
+            history.push(record(timestamp));
+        }
+        let key = history.latest().unwrap().key();
+        assert_eq!(history.find(key).map(TrainingRecord::key), Some(key));
+        assert!(history.remove(key));
+        assert!(!history.remove(key));
+        assert_eq!(history.len(), 2);
+        assert_eq!(
+            history
+                .records()
+                .map(|stored| stored.finished_at_unix_seconds())
+                .collect::<Vec<_>>(),
+            vec![1, 2]
+        );
+    }
+
+    #[test]
+    fn remove_where_deletes_only_matching_records_and_keeps_order() {
+        let mut history = TrainingHistory::new();
+        history.push(one_set_record(
+            1,
+            1,
+            ExerciseId::GobletSquat,
+            RecordMode::Assessed,
+            0.5,
+        ));
+        history.push(one_set_record(
+            2,
+            2,
+            ExerciseId::GobletSquat,
+            RecordMode::DemoOnly,
+            0.0,
+        ));
+        history.push(one_set_record(
+            3,
+            3,
+            ExerciseId::BicepsCurl,
+            RecordMode::Assessed,
+            0.5,
+        ));
+
+        assert_eq!(
+            history.remove_where(|stored| stored.mode() == RecordMode::DemoOnly),
+            1
+        );
+        assert_eq!(history.len(), 2);
+        assert_eq!(
+            history
+                .records()
+                .map(TrainingRecord::session_group)
+                .collect::<Vec<_>>(),
+            vec![1, 3]
+        );
+        assert_eq!(history.remove_where(|_| false), 0);
     }
 
     #[test]

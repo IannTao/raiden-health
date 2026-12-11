@@ -9,6 +9,7 @@ mod avatar;
 mod exercise_catalog;
 mod font;
 mod history;
+mod history_export;
 mod history_view;
 mod home_data;
 mod perf;

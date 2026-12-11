@@ -20,8 +20,11 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use chrono::{Datelike, Duration as ChronoDuration, FixedOffset, NaiveDate, TimeZone};
-use raiden_exercise::ExerciseId;
-use raiden_history::{Feel, PlanSnapshot, RecordMode, TrainingHistory, TrainingRecord};
+use raiden_exercise::{ExerciseId, ExerciseSpec};
+use raiden_history::{
+    ExerciseTrend, Feel, PlanSnapshot, RecordMode, SetMetrics, TREND_EPSILON, TrainingHistory,
+    TrainingRecord, session_advice,
+};
 
 use crate::home_data::local_date;
 
@@ -698,6 +701,214 @@ pub const fn mode_label(mode: RecordMode) -> &'static str {
     match mode {
         RecordMode::Assessed => "姿态评估",
         RecordMode::DemoOnly => "无识别伴练",
+    }
+}
+
+/// Copy shown in the trend card before a single exercise is selected.
+pub const TREND_SELECT_HINT: &str = "选择一个动作后，这里会展示它最近 30 次练习的三项指标变化。";
+/// Copy shown when the selected exercise has no assessed practice yet.
+pub const TREND_NO_ASSESSED_COPY: &str =
+    "这个动作还没有带姿态评估的记录；完成一次带摄像头的练习后，这里会出现趋势。";
+/// Copy shown when the selected exercise only has `demo_only` practice.
+pub const TREND_DEMO_ONLY_COPY: &str =
+    "这个动作目前只有无识别伴练记录；带上摄像头练一次，就能看到三项指标的变化。";
+/// Footer explanation of the trend window and its exclusions.
+pub const TREND_WINDOW_HINT: &str = "趋势只看同一个动作最近 30 次姿态评估；窗口按练习次数计，不随时间筛选变化；无识别伴练记录不参与，也不跨动作比较。";
+/// Explanation attached to a `demo_only` drill-down.
+pub const RECORD_DEMO_ONLY_NOTE: &str =
+    "无识别伴练记录只统计完成组数与次数，不包含姿态指标，也不参与趋势。";
+/// Initial hint of the record inspector.
+pub const RECORD_SELECT_HINT: &str =
+    "点开任意一条训练记录，这里会展示逐组指标、本次练习内的趋势，以及体感与备注编辑。";
+/// Copy above the per-record delete action.
+pub const RECORD_DELETE_HINT: &str = "删除只影响本机记录，删除后统计与趋势会立即按剩余记录重算。";
+/// Title of the second-confirmation card.
+pub const DELETE_CONFIRM_TITLE: &str = "请再确认一次";
+/// Reminder under the confirmation message.
+pub const DELETE_CONFIRM_HINT: &str = "记录只保存在本机，删除后不会上传或找回。";
+/// Confirmation copy for one record.
+pub const DELETE_SINGLE_MESSAGE: &str = "这条记录会从本机历史中移除，无法恢复。";
+/// Confirmation copy for a filtered batch, with its frozen count.
+pub fn delete_filtered_message(count: usize) -> String {
+    format!("当前筛选范围内的 {count} 条记录会从本机历史中移除，无法恢复。")
+}
+/// Success copy after a delete.
+pub fn delete_done(count: usize) -> String {
+    format!("已删除 {count} 条记录，统计与趋势已按剩余记录更新。")
+}
+/// Copy when a delete was applied in memory but the disk write failed.
+pub fn delete_write_failed(count: usize) -> String {
+    format!("已从当前页面移除 {count} 条记录，但没能写入磁盘；重新打开应用后可能恢复原状。")
+}
+/// Copy when the confirmed record no longer exists.
+pub const DELETE_MISSING: &str = "没有找到要删除的记录，页面已按最新记录刷新。";
+/// The record selected in the inspector disappeared (for example, deleted).
+pub const RECORD_MISSING: &str = "这条记录已经不在历史里，可能刚被删除。";
+/// Success copy after a feel edit.
+pub const FEEL_SAVED: &str = "体感已更新，并保存到本机。";
+/// Copy when a feel edit could not be written to disk.
+pub const FEEL_WRITE_FAILED: &str = "体感已更新，但没能写入磁盘；重启后会丢失。";
+/// Success copy after a note edit.
+pub const NOTE_SAVED: &str = "备注已保存到本机。";
+/// Copy when a note edit could not be written to disk.
+pub const NOTE_WRITE_FAILED: &str = "备注没能写入磁盘，请稍后再试。";
+/// Default hint under the note editor.
+pub const NOTE_HINT: &str = "编辑备注会自动保存到本机";
+/// Copy when an edit targets a record that is no longer present.
+pub const EDIT_RECORD_MISSING: &str = "没能找到这条记录，请重新打开历史页。";
+/// Prefix of an export failure notice.
+pub const EXPORT_FAILED_PREFIX: &str = "导出没有完成：";
+
+/// Empty-state copy for the trend card, or `None` when there is data.
+pub fn trend_empty_copy(trend: &ExerciseTrend) -> Option<&'static str> {
+    if trend.has_points() {
+        None
+    } else if trend.demo_only_sessions > 0 {
+        Some(TREND_DEMO_ONLY_COPY)
+    } else {
+        Some(TREND_NO_ASSESSED_COPY)
+    }
+}
+
+/// Percent label for one stored ratio (`0.7` → `70%`).
+pub fn percent_label(value: f32) -> String {
+    format!("{:.0}%", value * 100.0)
+}
+
+/// One set row of the record drill-down.
+#[derive(Debug, Clone, PartialEq)]
+pub struct RecordSetView {
+    /// One-based set number.
+    pub set_number: usize,
+    /// Target reps captured for this set.
+    pub target_reps: u8,
+    /// Counted reps of this set.
+    pub reps: u8,
+    /// Whether posture metrics exist for this set (`false` for `demo_only`).
+    pub has_metrics: bool,
+    /// `下蹲深度 70% · 膝盖方向 10% · 下 / 上节奏 10%`, empty without metrics.
+    pub metrics_label: String,
+    /// One gentle line derived from this set and the previous one.
+    pub advice: String,
+}
+
+/// Everything the record inspector renders for one stored practice.
+#[derive(Debug, Clone, PartialEq)]
+pub struct RecordDetailView {
+    /// Exercise display name.
+    pub exercise_name: &'static str,
+    /// Whether the practice ran with pose assessment.
+    pub has_metrics: bool,
+    /// Per-set rows, oldest set first.
+    pub sets: Vec<RecordSetView>,
+    /// Within-practice trend lines (empty for `demo_only`).
+    pub metric_trend_lines: Vec<String>,
+    /// Gentle closing advice for this practice.
+    pub session_advice: String,
+    /// `demo_only` explanation, `None` for assessed practices.
+    pub demo_note: Option<&'static str>,
+}
+
+/// Builds the drill-down for one record. Metrics and trend phrases always come
+/// from the record's own `ExerciseSpec`, so the panel never compares across
+/// exercises; `demo_only` records get counts and a mode explanation instead of
+/// invented posture values.
+pub fn record_detail(record: &TrainingRecord) -> RecordDetailView {
+    let spec = record.exercise_id().spec();
+    let has_metrics = record.mode() == RecordMode::Assessed;
+    let sets = record
+        .sets()
+        .iter()
+        .enumerate()
+        .map(|(index, set)| {
+            let previous = index
+                .checked_sub(1)
+                .and_then(|previous| record.sets().get(previous));
+            RecordSetView {
+                set_number: index + 1,
+                target_reps: set.target_reps,
+                reps: set.reps,
+                has_metrics,
+                metrics_label: if has_metrics {
+                    spec.metrics
+                        .iter()
+                        .enumerate()
+                        .map(|(metric_index, metric)| {
+                            format!(
+                                "{} {}",
+                                metric.name,
+                                percent_label(set.values[metric_index])
+                            )
+                        })
+                        .collect::<Vec<_>>()
+                        .join(" · ")
+                } else {
+                    String::new()
+                },
+                advice: if has_metrics {
+                    set_advice(previous, set, spec)
+                } else {
+                    "这组只记录完成次数。".to_string()
+                },
+            }
+        })
+        .collect();
+    let metric_trend_lines = if has_metrics {
+        let trend = record.trend(spec);
+        (0..spec.metrics.len())
+            .map(|index| trend.text_for(spec, index))
+            .collect()
+    } else {
+        Vec::new()
+    };
+    let session_advice = if has_metrics {
+        session_advice(record.completed_sets(), record.total_sets())
+    } else {
+        format!(
+            "这次完成了 {} / {} 组，无识别伴练同样算作一次训练。下次在有摄像头的位置练习，就能看到三项姿态指标。",
+            record.completed_sets(),
+            record.total_sets()
+        )
+    };
+    RecordDetailView {
+        exercise_name: spec.name_zh,
+        has_metrics,
+        sets,
+        metric_trend_lines,
+        session_advice,
+        demo_note: (!has_metrics).then_some(RECORD_DEMO_ONLY_NOTE),
+    }
+}
+
+/// One gentle line for a set, using the metric that moved most since the
+/// previous set. A change inside [`TREND_EPSILON`] is described as "差不多"
+/// instead of being called a failure; there is no pass line or score.
+fn set_advice(previous: Option<&SetMetrics>, current: &SetMetrics, spec: &ExerciseSpec) -> String {
+    let Some(previous) = previous else {
+        return "第 1 组作为这次的参照，后面几组会在这里做对比。".to_string();
+    };
+    let mut notable: Option<(usize, f32)> = None;
+    for (index, metric) in spec.metrics.iter().enumerate() {
+        let raw = current.values[index] - previous.values[index];
+        let helpful = if metric.direction.higher_is_better() {
+            raw
+        } else {
+            -raw
+        };
+        if notable.is_none_or(|(_, best)| helpful.abs() > best.abs()) {
+            notable = Some((index, helpful));
+        }
+    }
+    let Some((index, delta)) = notable else {
+        return "和上一组差不多，保持现在的节奏就好。".to_string();
+    };
+    let name = spec.metrics[index].name;
+    if delta >= TREND_EPSILON {
+        format!("{name}比上一组更顺一些，保持这个节奏就好。")
+    } else if delta <= -TREND_EPSILON {
+        format!("{name}比上一组略有波动，下一组按自己的节奏来就好。")
+    } else {
+        "和上一组差不多，保持现在的节奏就好。".to_string()
     }
 }
 
@@ -1461,6 +1672,172 @@ mod tests {
     }
 
     #[test]
+    fn the_trend_empty_state_distinguishes_no_data_from_demo_only() {
+        let spec = ExerciseId::GobletSquat.spec();
+        let empty = TrainingHistory::new().exercise_trend(spec);
+        assert_eq!(trend_empty_copy(&empty), Some(TREND_NO_ASSESSED_COPY));
+
+        let mut demo_history = TrainingHistory::new();
+        demo_history.push(record(
+            1,
+            "2026-12-10",
+            9,
+            ExerciseId::GobletSquat,
+            RecordMode::DemoOnly,
+            3,
+            2,
+            10,
+            None,
+            600,
+        ));
+        let demo_trend = demo_history.exercise_trend(spec);
+        assert_eq!(trend_empty_copy(&demo_trend), Some(TREND_DEMO_ONLY_COPY));
+        assert_eq!(demo_trend.demo_only_sessions, 1);
+
+        let assessed_history =
+            TrainingHistory::from_records([simple(2, "2026-12-09", 9, ExerciseId::GobletSquat)]);
+        assert_eq!(
+            trend_empty_copy(&assessed_history.exercise_trend(spec)),
+            None
+        );
+        assert_eq!(percent_label(0.7), "70%");
+        assert_eq!(percent_label(0.0), "0%");
+    }
+
+    fn detailed_record(
+        exercise: ExerciseId,
+        mode: RecordMode,
+        sets: Vec<SetMetrics>,
+    ) -> TrainingRecord {
+        TrainingRecord::new(
+            1,
+            unix("2026-12-10", 9, 0),
+            unix("2026-12-10", 9, 0) + 600,
+            exercise,
+            None,
+            mode,
+            3,
+            sets,
+        )
+        .expect("at least one set")
+    }
+
+    fn goblet_set(depth: f32, knee: f32, fast: f32) -> SetMetrics {
+        SetMetrics {
+            target_reps: 10,
+            reps: 10,
+            values: [depth, knee, fast],
+            average_phase_seconds: [2.0, 1.2],
+        }
+    }
+
+    #[test]
+    fn the_record_detail_lists_each_set_and_matches_the_session_trend() {
+        let record = detailed_record(
+            ExerciseId::GobletSquat,
+            RecordMode::Assessed,
+            vec![
+                goblet_set(0.4, 0.5, 0.5),
+                goblet_set(0.6, 0.3, 0.3),
+                goblet_set(0.9, 0.0, 0.0),
+            ],
+        );
+        let detail = record_detail(&record);
+
+        assert!(detail.has_metrics);
+        assert_eq!(detail.exercise_name, "哑铃高脚杯深蹲");
+        assert_eq!(detail.sets.len(), 3);
+        assert_eq!(detail.sets[0].set_number, 1);
+        assert_eq!(detail.sets[0].target_reps, 10);
+        assert_eq!(detail.sets[0].reps, 10);
+        assert_eq!(
+            detail.sets[0].metrics_label,
+            "下蹲深度 40% · 膝盖方向 50% · 下 / 上节奏 50%"
+        );
+        assert!(detail.sets[0].advice.contains("第 1 组"));
+        assert!(
+            detail.sets[1].advice.starts_with("下蹲深度") && detail.sets[1].advice.contains("更顺"),
+            "{}",
+            detail.sets[1].advice
+        );
+        assert_eq!(
+            detail.metric_trend_lines,
+            vec![
+                "下蹲深度：逐步更充分 ↑".to_string(),
+                "膝盖方向：向内靠拢的倾向在减少 ↑".to_string(),
+                "下 / 上节奏：下放偏快的情况在减少 ↑".to_string(),
+            ]
+        );
+        assert_eq!(detail.session_advice, raiden_history::session_advice(3, 3));
+        assert_eq!(detail.demo_note, None);
+    }
+
+    #[test]
+    fn a_nearly_unchanged_set_is_described_as_the_same_rhythm() {
+        let record = detailed_record(
+            ExerciseId::GobletSquat,
+            RecordMode::Assessed,
+            vec![
+                goblet_set(0.70, 0.20, 0.20),
+                goblet_set(0.701, 0.199, 0.199),
+            ],
+        );
+        let detail = record_detail(&record);
+        assert_eq!(
+            detail.sets[1].advice,
+            "和上一组差不多，保持现在的节奏就好。"
+        );
+        assert!(
+            detail
+                .metric_trend_lines
+                .iter()
+                .all(|line| line.contains("整体比较稳定")),
+            "{:?}",
+            detail.metric_trend_lines
+        );
+    }
+
+    #[test]
+    fn a_single_set_drill_down_says_there_is_not_enough_to_compare() {
+        let record = detailed_record(
+            ExerciseId::GobletSquat,
+            RecordMode::Assessed,
+            vec![goblet_set(0.8, 0.0, 0.0)],
+        );
+        let detail = record_detail(&record);
+        assert_eq!(detail.sets.len(), 1);
+        assert!(
+            detail
+                .metric_trend_lines
+                .iter()
+                .all(|line| line.contains("数据还少") || line.contains("组数还少")),
+            "{:?}",
+            detail.metric_trend_lines
+        );
+    }
+
+    #[test]
+    fn a_demo_only_drill_down_has_no_invented_metrics() {
+        let record = detailed_record(
+            ExerciseId::GobletSquat,
+            RecordMode::DemoOnly,
+            vec![goblet_set(0.9, 0.8, 0.7), goblet_set(0.9, 0.8, 0.7)],
+        );
+        let detail = record_detail(&record);
+
+        assert!(!detail.has_metrics);
+        assert!(detail.metric_trend_lines.is_empty());
+        assert_eq!(detail.demo_note, Some(RECORD_DEMO_ONLY_NOTE));
+        assert!(
+            detail
+                .sets
+                .iter()
+                .all(|set| !set.has_metrics && set.metrics_label.is_empty())
+        );
+        assert!(detail.session_advice.contains("无识别伴练"));
+    }
+
+    #[test]
     fn page_copy_avoids_absolute_medical_and_streak_wording() {
         let banned = [
             "标准",
@@ -1480,6 +1857,28 @@ mod tests {
             PLAN_PROGRESS_HINT.to_string(),
             CALENDAR_HINT.to_string(),
             COMPLETION_HINT.to_string(),
+            TREND_SELECT_HINT.to_string(),
+            TREND_NO_ASSESSED_COPY.to_string(),
+            TREND_DEMO_ONLY_COPY.to_string(),
+            TREND_WINDOW_HINT.to_string(),
+            RECORD_DEMO_ONLY_NOTE.to_string(),
+            RECORD_SELECT_HINT.to_string(),
+            RECORD_DELETE_HINT.to_string(),
+            DELETE_CONFIRM_TITLE.to_string(),
+            DELETE_CONFIRM_HINT.to_string(),
+            DELETE_SINGLE_MESSAGE.to_string(),
+            delete_filtered_message(3),
+            delete_done(3),
+            delete_write_failed(3),
+            DELETE_MISSING.to_string(),
+            RECORD_MISSING.to_string(),
+            FEEL_SAVED.to_string(),
+            FEEL_WRITE_FAILED.to_string(),
+            NOTE_SAVED.to_string(),
+            NOTE_WRITE_FAILED.to_string(),
+            NOTE_HINT.to_string(),
+            EDIT_RECORD_MISSING.to_string(),
+            EXPORT_FAILED_PREFIX.to_string(),
             format_duration(42),
             format_duration(600),
             format_duration(5400),
@@ -1489,6 +1888,15 @@ mod tests {
             plan_label(&PlanSnapshot::new("p", "入门稳态", 0)),
         ];
         texts.extend(TimeRange::ALL.map(|range| range.label_zh().to_string()));
+        let detail = record_detail(&detailed_record(
+            ExerciseId::GobletSquat,
+            RecordMode::Assessed,
+            vec![goblet_set(0.4, 0.5, 0.5), goblet_set(0.6, 0.3, 0.3)],
+        ));
+        texts.extend(detail.metric_trend_lines);
+        texts.push(detail.session_advice);
+        texts.extend(detail.sets.into_iter().map(|set| set.advice));
+        texts.push(RECORD_DEMO_ONLY_NOTE.to_string());
         let filter = HistoryFilter {
             range: TimeRange::Last7,
             exercise: Some(ExerciseId::GobletSquat),
