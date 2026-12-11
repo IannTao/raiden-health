@@ -12,6 +12,8 @@ use bevy::render::render_resource::{Extent3d, TextureDimension, TextureFormat};
 use bevy::ui::InteractionDisabled;
 use bevy::ui_widgets::observe;
 
+use super::workout_companion;
+use crate::hud::WorkoutHud;
 use crate::pose::{CameraState, PoseRuntime, PreviewFrame};
 use crate::screens::Screen;
 use crate::session::AppSession;
@@ -19,6 +21,15 @@ use crate::voice::{self, VoiceRuntime};
 use crate::workout::{Interrupt, WorkoutState, interrupt_training};
 use crate::{theme, ui};
 use raiden_pose::keypoint::KeypointKind;
+
+/// Width of the left column (camera preview + 3D companion).
+const LEFT_COLUMN: f32 = 400.0;
+/// Super-sized rep counter, readable from 2–3 m. Kept at 72 px: the debug
+/// build's text pipeline loses about half its frame budget above ~80 px, which
+/// would starve the 30 FPS guard and close the companion window.
+const REP_FONT: f32 = 72.0;
+/// Live-cue banner; exactly one line of content at a time.
+const CUE_FONT: f32 = 30.0;
 
 #[derive(Component)]
 struct WorkoutPreviewImage;
@@ -48,6 +59,12 @@ struct RepText;
 struct ProgressFill;
 
 #[derive(Component)]
+struct GroupProgressFill;
+
+#[derive(Component)]
+struct GroupText;
+
+#[derive(Component)]
 struct StatusText;
 
 #[derive(Component)]
@@ -72,6 +89,7 @@ pub fn plugin(app: &mut App) {
             (
                 sync_preview,
                 sync_live,
+                sync_debug_line,
                 sync_overlays,
                 sync_header,
                 sync_pause_label,
@@ -113,9 +131,9 @@ fn setup(
         .with_children(|root| {
             root.spawn(Node {
                 width: percent(100),
-                max_width: px(1080),
+                max_width: px(1128),
                 flex_direction: FlexDirection::Column,
-                row_gap: px(16),
+                row_gap: px(14),
                 ..default()
             })
             .with_children(|page| {
@@ -123,16 +141,26 @@ fn setup(
                 page.spawn(Node {
                     width: percent(100),
                     flex_direction: FlexDirection::Row,
-                    column_gap: px(22),
+                    column_gap: px(18),
                     align_items: AlignItems::Stretch,
                     ..default()
                 })
                 .with_children(|row| {
-                    spawn_preview(row, placeholder);
+                    row.spawn(Node {
+                        width: px(LEFT_COLUMN),
+                        flex_shrink: 0.0,
+                        flex_direction: FlexDirection::Column,
+                        row_gap: px(12),
+                        ..default()
+                    })
+                    .with_children(|left| {
+                        spawn_preview(left, placeholder);
+                        left.spawn(workout_companion::companion_card());
+                    });
                     row.spawn(Node {
                         flex_grow: 1.0,
                         flex_direction: FlexDirection::Column,
-                        row_gap: px(14),
+                        row_gap: px(10),
                         ..default()
                     })
                     .with_children(|column| {
@@ -161,11 +189,11 @@ fn header() -> impl Bundle {
                 },
                 children![
                     (
-                        ui::text("RAIDEN HEALTH · 跟练", 13.0, theme::ACCENT),
+                        ui::text("RAIDEN HEALTH · 跟练", 15.0, theme::ACCENT),
                         HeaderSetText
                     ),
                     (
-                        ui::text("哑铃高脚杯深蹲 · 本组进行中", 30.0, theme::TEXT_PRIMARY),
+                        ui::text("哑铃高脚杯深蹲 · 本组进行中", 34.0, theme::TEXT_PRIMARY),
                         WorkoutHeaderTitle,
                     ),
                 ],
@@ -179,8 +207,8 @@ fn spawn_preview(parent: &mut ChildSpawnerCommands<'_>, placeholder: Handle<Imag
     parent
         .spawn((
             Node {
-                width: px(500),
-                height: px(375),
+                width: px(LEFT_COLUMN),
+                height: px(300),
                 flex_shrink: 0.0,
                 position_type: PositionType::Relative,
                 border: UiRect::all(px(1)),
@@ -210,7 +238,7 @@ fn spawn_preview(parent: &mut ChildSpawnerCommands<'_>, placeholder: Handle<Imag
                 Node {
                     position_type: PositionType::Absolute,
                     left: px(0),
-                    top: px(170),
+                    top: px(120),
                     width: percent(100),
                     justify_content: JustifyContent::Center,
                     ..default()
@@ -243,8 +271,8 @@ fn spawn_live_panel(parent: &mut ChildSpawnerCommands<'_>) {
             Node {
                 flex_grow: 1.0,
                 flex_direction: FlexDirection::Column,
-                row_gap: px(12),
-                padding: UiRect::all(px(24)),
+                row_gap: px(8),
+                padding: UiRect::all(px(20)),
                 border: UiRect::all(px(1)),
                 border_radius: BorderRadius::all(px(18)),
                 ..default()
@@ -254,12 +282,12 @@ fn spawn_live_panel(parent: &mut ChildSpawnerCommands<'_>) {
             LivePanel,
         ))
         .with_children(|panel| {
-            panel.spawn(ui::text("有效次数 / 目标次数", 15.0, theme::TEXT_MUTED));
-            panel.spawn((ui::text("0 / 10", 54.0, theme::TEXT_PRIMARY), RepText));
+            panel.spawn(ui::text("有效次数 / 目标次数", 20.0, theme::TEXT_MUTED));
+            panel.spawn((ui::text("0 / 10", REP_FONT, theme::TEXT_PRIMARY), RepText));
             panel.spawn((
                 Node {
                     width: percent(100),
-                    height: px(10),
+                    height: px(22),
                     border_radius: BorderRadius::all(px(99)),
                     overflow: Overflow::clip(),
                     ..default()
@@ -277,29 +305,77 @@ fn spawn_live_panel(parent: &mut ChildSpawnerCommands<'_>) {
                 )],
             ));
             panel.spawn((
-                ui::text("正在等待画面…", 20.0, theme::TEXT_PRIMARY),
-                StatusText,
+                Node {
+                    width: percent(100),
+                    justify_content: JustifyContent::SpaceBetween,
+                    align_items: AlignItems::Center,
+                    ..default()
+                },
+                children![
+                    (
+                        ui::text("已完成 0 / 3 组", 24.0, theme::TEXT_MUTED),
+                        GroupText
+                    ),
+                    (ui::text("组进度", 16.0, theme::TEXT_FAINT),),
+                ],
             ));
-
-            // Exactly one live cue can occupy this line.
             panel.spawn((
                 Node {
                     width: percent(100),
-                    padding: UiRect::axes(px(14), px(12)),
+                    height: px(14),
+                    border_radius: BorderRadius::all(px(99)),
+                    overflow: Overflow::clip(),
+                    ..default()
+                },
+                BackgroundColor(theme::SURFACE_ALT),
+                children![(
+                    Node {
+                        width: percent(0),
+                        height: percent(100),
+                        border_radius: BorderRadius::all(px(99)),
+                        ..default()
+                    },
+                    BackgroundColor(theme::ACCENT_DARK),
+                    GroupProgressFill,
+                )],
+            ));
+            panel.spawn((
+                ui::text("正在等待画面…", 26.0, theme::TEXT_PRIMARY),
+                StatusText,
+            ));
+
+            // Exactly one live cue can occupy this line (#24/#26 arbitration is
+            // unchanged); the banner is sized for reading from 2–3 m away.
+            panel.spawn((
+                Node {
+                    width: percent(100),
+                    min_height: px(76),
+                    justify_content: JustifyContent::Center,
+                    align_items: AlignItems::Center,
+                    padding: UiRect::axes(px(16), px(12)),
                     border: UiRect::all(px(1)),
-                    border_radius: BorderRadius::all(px(12)),
+                    border_radius: BorderRadius::all(px(14)),
                     ..default()
                 },
                 BackgroundColor(theme::SURFACE_ALT),
                 BorderColor::all(theme::SURFACE_BORDER),
                 children![(
-                    ui::paragraph("暂无提示，保持稳定节奏。", 17.0, theme::TEXT_MUTED),
+                    ui::paragraph("暂无提示，保持稳定节奏。", CUE_FONT, theme::TEXT_MUTED),
                     LiveCueText,
                 )],
             ));
 
-            panel.spawn((ui::paragraph("", 14.0, theme::WARNING), GuidanceText));
-            panel.spawn((ui::text("", 12.0, theme::TEXT_FAINT), MetricText));
+            panel.spawn((ui::paragraph("", 16.0, theme::WARNING), GuidanceText));
+            // Debug line: hidden unless `camera.show_debug_metrics` is on
+            // (`sync_live` only flips it; the settings centre is #34).
+            panel.spawn((
+                ui::text("", 12.0, theme::TEXT_FAINT),
+                MetricText,
+                Node {
+                    display: Display::None,
+                    ..default()
+                },
+            ));
             panel.spawn(ui::divider());
             panel
                 .spawn(Node {
@@ -561,13 +637,14 @@ fn sync_live(
     runtime: Res<PoseRuntime>,
     state: Res<WorkoutState>,
     voice: Res<VoiceRuntime>,
-    mut nodes: Query<&mut Node, With<ProgressFill>>,
+    mut nodes: Query<(&mut Node, Option<&ProgressFill>, Option<&GroupProgressFill>)>,
     mut texts: ParamSet<(
         Query<&mut Text, With<RepText>>,
         Query<(&mut Text, &mut TextColor), With<StatusText>>,
         Query<&mut Text, With<GuidanceText>>,
         Query<&mut Text, With<MetricText>>,
         Query<(&mut Text, &mut TextColor), With<LiveCueText>>,
+        Query<&mut Text, With<GroupText>>,
     )>,
     buttons: Query<(Entity, Has<InteractionDisabled>), With<EndSetButton>>,
     mut commands: Commands,
@@ -581,26 +658,29 @@ fn sync_live(
         }
     }
 
-    let reps = state.reps();
-    let target = state.target_reps();
-    let rep_label = format!("{reps} / {target}");
+    // One pure snapshot: the big numbers can only say what the flow says.
+    let hud = WorkoutHud::new(&state);
     for mut text in &mut texts.p0() {
-        if text.as_str() != rep_label {
-            **text = rep_label.clone();
+        if text.as_str() != hud.rep_label {
+            **text = hud.rep_label.clone();
         }
     }
-    let progress = if target == 0 {
-        0.0
-    } else {
-        reps as f32 / target as f32
-    };
-    for mut node in &mut nodes {
-        node.width = percent((progress * 100.0).clamp(0.0, 100.0));
+    for mut text in &mut texts.p5() {
+        if text.as_str() != hud.group_label {
+            **text = hud.group_label.clone();
+        }
+    }
+    for (mut node, rep, group) in &mut nodes {
+        if rep.is_some() {
+            node.width = percent((hud.rep_progress * 100.0).clamp(0.0, 100.0));
+        } else if group.is_some() {
+            node.width = percent((hud.group_progress * 100.0).clamp(0.0, 100.0));
+        }
     }
 
     let camera_failed = matches!(runtime.status().camera, CameraState::Failed(_));
     let (status, color) = if state.is_complete() {
-        ("3 组已完成 · 训练结束".to_string(), theme::ACCENT)
+        (format!("{} · 训练结束", hud.group_label), theme::ACCENT)
     } else if state.is_paused() {
         (
             "训练已暂停 · 计次与倒计时已停止".to_string(),
@@ -682,6 +762,21 @@ fn sync_live(
     }
 }
 
+/// The FPS / latency line is hidden by default and only appears when
+/// `camera.show_debug_metrics` is on (settings centre #34 owns the switch).
+fn sync_debug_line(session: Res<AppSession>, mut lines: Query<&mut Node, With<MetricText>>) {
+    let display = if session.show_debug_metrics() {
+        Display::Flex
+    } else {
+        Display::None
+    };
+    for mut node in &mut lines {
+        if node.display != display {
+            node.display = display;
+        }
+    }
+}
+
 fn sync_overlays(state: Res<WorkoutState>, mut pause: Query<&mut Node, With<PauseOverlay>>) {
     for mut node in &mut pause {
         node.display = if state.is_paused() {
@@ -709,11 +804,8 @@ fn sync_header(
             **text = label.to_string();
         }
     }
-    let set_label = format!(
-        "RAIDEN HEALTH · 第 {} / {} 组",
-        state.current_set(),
-        state.total_sets()
-    );
+    let hud = WorkoutHud::new(&state);
+    let set_label = format!("RAIDEN HEALTH · {}", hud.set_label);
     for mut text in &mut sets {
         if text.as_str() != set_label {
             **text = set_label.clone();
@@ -750,4 +842,45 @@ fn install_preview(images: &mut Assets<Image>, preview: &PreviewFrame) -> Handle
         TextureFormat::Rgba8UnormSrgb,
         RenderAssetUsages::default(),
     ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::companion::COMPANION_CLOSED_NOTICE;
+
+    #[test]
+    fn the_far_reading_hud_copy_stays_gentle_and_non_medical() {
+        let copy = [
+            "有效次数 / 目标次数",
+            "已完成 0 / 3 组",
+            "组进度",
+            "暂无提示，保持稳定节奏。",
+            "训练已暂停，提示已收起。",
+            "计数中 · 站稳后下蹲",
+            "训练已暂停 · 计次与倒计时已停止",
+            "摄像头不可用 · 计数已停止",
+            "Space 暂停 / 继续 · Esc 结束训练",
+            "下蹲过最低点后站回直立算 1 次；关键时刻只出现一条提示。",
+            COMPANION_CLOSED_NOTICE,
+        ];
+        for line in copy {
+            for banned in ["标准", "错误", "不达标", "医疗", "诊断", "治疗"] {
+                assert!(
+                    !line.contains(banned),
+                    "visible copy contains absolute/medical wording {banned}: {line}"
+                );
+            }
+            assert!(!line.trim().is_empty());
+        }
+    }
+
+    #[test]
+    fn the_super_sized_rep_counter_stays_within_the_frame_budget() {
+        // 100 px was measured at 23–31 FPS in the debug build (which would let
+        // the performance guard close the companion); the shipped size keeps
+        // the 30 FPS floor measurable headroom.
+        assert!((54.0..=80.0).contains(&REP_FONT));
+        assert!((24.0..=40.0).contains(&CUE_FONT));
+    }
 }

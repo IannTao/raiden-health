@@ -1,0 +1,555 @@
+//! 3D rhythm companion window rendering for the live workout screen (#27).
+//!
+//! The screen owns a small UI card; this module puts a second `Camera3d` on
+//! top of exactly that card's rectangle (a camera viewport), plays the built-in
+//! or selected avatar at the exercise's suggested tempo, and switches the
+//! camera off when the user closes the window, pauses the set or the
+//! performance guard gives it up.
+//!
+//! The decision logic lives in [`crate::companion`]. This module only reads
+//! `CompanionRuntime`, `WorkoutState` and Bevy frame time; it never counts,
+//! advances sets or writes history.
+
+use bevy::camera::Viewport;
+use bevy::core_pipeline::tonemapping::Tonemapping;
+use bevy::gltf::GltfAssetLabel;
+use bevy::prelude::*;
+use bevy::world_serialization::{WorldAsset, WorldAssetRoot};
+use raiden_avatar::{AvatarLoadStatus, AvatarLoader};
+
+use crate::avatar::rig::AvatarRig;
+use crate::avatar::{AvatarState, FpsMeter};
+use crate::companion::{CompanionClose, CompanionRuntime};
+use crate::pose::PoseRuntime;
+use crate::screens::Screen;
+use crate::session::AppSession;
+use crate::workout::WorkoutState;
+use crate::{theme, ui};
+
+/// Camera that renders only inside the companion card.
+#[derive(Component)]
+pub struct CompanionCamera;
+
+/// Marker for the companion stage roots (lights and floor).
+#[derive(Component)]
+struct CompanionStage;
+
+/// The avatar scene root of the companion.
+#[derive(Component)]
+struct CompanionAvatarRoot;
+
+/// UI node whose physical rectangle becomes the 3D viewport.
+#[derive(Component)]
+pub struct CompanionViewport;
+
+/// Centered hint shown while the 3D window is off.
+#[derive(Component)]
+pub struct CompanionPlaceholder;
+
+/// Tempo / closed-reason line under the viewport.
+#[derive(Component)]
+pub struct CompanionStatusText;
+
+/// Toggle button label.
+#[derive(Component)]
+pub struct CompanionToggleLabel;
+
+/// The one-time "closed for performance" notice.
+#[derive(Component)]
+pub struct CompanionNoticeText;
+
+/// Skeleton + arm policy of the companion avatar.
+#[derive(Resource, Debug, Default)]
+struct CompanionAvatar {
+    skeleton: Option<raiden_avatar::SkeletonProfile>,
+    pose_arms: bool,
+    loaded: bool,
+}
+
+/// The companion's own rig bindings, kept apart from the demonstration rig.
+#[derive(Resource, Debug, Default)]
+pub struct CompanionRig(pub AvatarRig);
+
+impl CompanionRig {
+    fn reset(&mut self) {
+        self.0.reset();
+    }
+}
+
+pub fn plugin(app: &mut App) {
+    app.init_resource::<CompanionRuntime>()
+        .init_resource::<CompanionRig>()
+        .init_resource::<CompanionAvatar>()
+        .add_systems(OnEnter(Screen::WorkoutPreview), spawn_companion_stage)
+        .add_systems(OnExit(Screen::WorkoutPreview), teardown_companion)
+        .add_systems(
+            Update,
+            (
+                bind_companion_rig,
+                prepare_companion,
+                tick_companion,
+                guard_companion,
+                sync_camera_viewport,
+                sync_companion_text,
+            )
+                .chain()
+                .run_if(in_state(Screen::WorkoutPreview)),
+        );
+}
+
+/// Creates the window state for a new training session (the workout screen is
+/// re-entered for every set, so this is a no-op for sets 2..n). Called every
+/// frame because the workout flow may start in the same frame as the screen
+/// entry; `begin_session` is idempotent for the current session.
+fn prepare_companion(
+    session: Res<AppSession>,
+    state: Res<WorkoutState>,
+    mut runtime: ResMut<CompanionRuntime>,
+) {
+    runtime.begin_session(
+        state.session_serial(),
+        session.companion_window(),
+        state.exercise_id().spec().tempo_seconds,
+    );
+}
+
+fn spawn_companion_stage(
+    mut commands: Commands,
+    mut meshes: ResMut<Assets<Mesh>>,
+    mut materials: ResMut<Assets<StandardMaterial>>,
+    asset_server: Res<AssetServer>,
+    session: Res<AppSession>,
+    mut avatar_state: ResMut<AvatarState>,
+    mut avatar: ResMut<CompanionAvatar>,
+) {
+    // A compact stage: two shadowless lights, a floor pad and a ring. Same
+    // visual language as the demonstration, a fraction of the geometry.
+    commands.spawn((
+        DirectionalLight {
+            illuminance: 9_000.0,
+            shadow_maps_enabled: false,
+            ..default()
+        },
+        Transform::from_xyz(2.5, 5.5, 4.0).looking_at(Vec3::ZERO, Vec3::Y),
+        CompanionStage,
+        DespawnOnExit(Screen::WorkoutPreview),
+    ));
+    commands.spawn((
+        DirectionalLight {
+            illuminance: 2_200.0,
+            color: Color::srgb(0.66, 0.78, 1.0),
+            shadow_maps_enabled: false,
+            ..default()
+        },
+        Transform::from_xyz(-3.0, 2.5, -2.5).looking_at(Vec3::ZERO, Vec3::Y),
+        CompanionStage,
+        DespawnOnExit(Screen::WorkoutPreview),
+    ));
+
+    let floor_material = materials.add(StandardMaterial {
+        base_color: theme::BACKGROUND,
+        perceptual_roughness: 0.95,
+        ..default()
+    });
+    commands.spawn((
+        Mesh3d(meshes.add(Cuboid::new(6.0, 0.04, 6.0))),
+        MeshMaterial3d(floor_material),
+        Transform::from_xyz(0.0, -0.06, 0.0),
+        CompanionStage,
+        DespawnOnExit(Screen::WorkoutPreview),
+    ));
+    let pad_material = materials.add(StandardMaterial {
+        base_color: Color::srgb(0.10, 0.20, 0.16),
+        perceptual_roughness: 0.8,
+        ..default()
+    });
+    commands.spawn((
+        Mesh3d(meshes.add(Cylinder::new(0.7, 0.02))),
+        MeshMaterial3d(pad_material),
+        Transform::from_xyz(0.0, 0.0, 0.0),
+        CompanionStage,
+        DespawnOnExit(Screen::WorkoutPreview),
+    ));
+
+    // Inactive until the first viewport sync: the camera must never render
+    // full-screen for a frame.
+    commands.spawn((
+        Camera3d::default(),
+        Camera {
+            order: 1,
+            is_active: false,
+            clear_color: ClearColorConfig::Custom(theme::BACKGROUND),
+            ..default()
+        },
+        Msaa::Off,
+        Tonemapping::Reinhard,
+        AmbientLight {
+            color: Color::srgb(0.75, 0.82, 0.9),
+            brightness: 240.0,
+            ..default()
+        },
+        // Chest-height framing; the small window shows the whole body.
+        Transform::from_xyz(0.0, 1.05, 3.0).looking_at(Vec3::new(0.0, 0.95, 0.0), Vec3::Y),
+        CompanionCamera,
+        DespawnOnExit(Screen::WorkoutPreview),
+    ));
+
+    *avatar = CompanionAvatar::default();
+    spawn_companion_avatar(
+        &mut commands,
+        &asset_server,
+        &session,
+        &mut avatar_state,
+        &mut avatar,
+    );
+}
+
+/// Loads and validates the avatar exactly like the demonstration does, but
+/// keeps it in its own scene root so the two screens never share entities.
+fn spawn_companion_avatar(
+    commands: &mut Commands,
+    asset_server: &AssetServer,
+    session: &AppSession,
+    state: &mut AvatarState,
+    avatar: &mut CompanionAvatar,
+) {
+    let outcome = match session.selected_avatar() {
+        Some(path) => state.loader.load(&path),
+        None => state.loader.load_builtin(),
+    };
+    if matches!(outcome.status, AvatarLoadStatus::Fallback { .. }) {
+        warn!("本地角色不可用，伴练小窗使用内置示范角色");
+    }
+    let Some(cache) = state.cache.as_mut() else {
+        warn!("无法创建本地角色缓存，伴练小窗暂不显示示范角色");
+        return;
+    };
+    let file_name = match cache.write(outcome.avatar.bytes()) {
+        Ok(name) => name,
+        Err(error) => {
+            warn!("无法写入伴练小窗角色缓存：{error}");
+            return;
+        }
+    };
+    let handle: Handle<WorldAsset> =
+        asset_server.load(GltfAssetLabel::Scene(0).from_asset(file_name));
+    commands.spawn((
+        WorldAssetRoot(handle),
+        Transform::from_xyz(0.0, -0.11, 0.0),
+        Visibility::default(),
+        CompanionAvatarRoot,
+        DespawnOnExit(Screen::WorkoutPreview),
+    ));
+    avatar.skeleton = Some(outcome.avatar.skeleton().clone());
+    avatar.pose_arms = matches!(
+        outcome.status,
+        AvatarLoadStatus::Builtin | AvatarLoadStatus::Fallback { .. }
+    );
+    avatar.loaded = true;
+}
+
+fn teardown_companion(
+    mut rig: ResMut<CompanionRig>,
+    mut avatar: ResMut<CompanionAvatar>,
+    mut runtime: ResMut<CompanionRuntime>,
+) {
+    rig.reset();
+    *avatar = CompanionAvatar::default();
+    runtime.reset_guard_accumulator();
+}
+
+fn bind_companion_rig(
+    avatar: Res<CompanionAvatar>,
+    mut rig: ResMut<CompanionRig>,
+    names: Query<(Entity, &Name, &Transform)>,
+) {
+    let Some(skeleton) = &avatar.skeleton else {
+        return;
+    };
+    if rig.0.is_complete() {
+        return;
+    }
+    if rig.0.bind(skeleton, &names) > 0 && rig.0.is_complete() {
+        info!(
+            "伴练小窗角色骨骼已就绪：已绑定 {} 个关节",
+            rig.0.bound_count()
+        );
+    }
+}
+
+fn tick_companion(
+    time: Res<Time>,
+    state: Res<WorkoutState>,
+    avatar: Res<CompanionAvatar>,
+    rig: Res<CompanionRig>,
+    mut runtime: ResMut<CompanionRuntime>,
+    mut transforms: Query<&mut Transform>,
+) {
+    let paused = state.is_paused();
+    if !paused {
+        runtime.tick_tempo(time.delta());
+    }
+    if runtime.window().enabled()
+        && !paused
+        && state.stage_is_active()
+        && avatar.loaded
+        && rig.0.bound_count() > 0
+    {
+        let tempo = runtime.window().tempo();
+        rig.0.animate_with_cycle(
+            tempo.phase_seconds(),
+            tempo.cycle_seconds(),
+            avatar.pose_arms,
+            &mut transforms,
+        );
+    }
+}
+
+/// Feeds the render / inference rates into the guard. A trigger closes the
+/// window once; the one-time notice is rendered by `sync_companion_text`.
+fn guard_companion(
+    time: Res<Time>,
+    fps: Res<FpsMeter>,
+    pose: Res<PoseRuntime>,
+    state: Res<WorkoutState>,
+    mut runtime: ResMut<CompanionRuntime>,
+) {
+    if state.is_paused() {
+        runtime.reset_guard_accumulator();
+        return;
+    }
+    let status = pose.status();
+    let inference = status.can_analyse().then_some(status.inference_fps);
+    if runtime.observe_performance(time.delta(), fps.frames_per_second() as f32, inference) {
+        info!("连续 3 秒低于性能下限：已自动关闭伴练小窗，计数与训练流继续");
+    }
+}
+
+#[allow(
+    clippy::type_complexity,
+    reason = "Bevy 系统的 Query 参数天生复杂，拆类型别名反而更难读"
+)]
+fn sync_camera_viewport(
+    runtime: Res<CompanionRuntime>,
+    state: Res<WorkoutState>,
+    viewports: Query<(&ComputedNode, &UiGlobalTransform), With<CompanionViewport>>,
+    windows: Query<&Window>,
+    mut cameras: Query<&mut Camera, With<CompanionCamera>>,
+) {
+    let visible = runtime.window().enabled() && !state.is_paused() && state.stage_is_active();
+    let rect = viewports.iter().next().map(|(node, transform)| {
+        let size = node.size().as_uvec2().max(UVec2::ONE);
+        let center = transform.translation;
+        let min = (center - size.as_vec2() * 0.5).max(Vec2::ZERO).as_uvec2();
+        (min, size)
+    });
+    for mut camera in &mut cameras {
+        let Some((min, size)) = rect.filter(|_| visible) else {
+            camera.is_active = false;
+            continue;
+        };
+        let mut viewport = Viewport {
+            physical_position: min,
+            physical_size: size,
+            depth: 0.0..1.0,
+        };
+        if let Some(window) = windows.iter().next() {
+            viewport.clamp_to_size(window.physical_size());
+        }
+        camera.viewport = Some(viewport);
+        camera.is_active = true;
+    }
+}
+
+#[allow(
+    clippy::type_complexity,
+    reason = "Bevy 系统的 Query/ParamSet 参数天生复杂，拆类型别名反而更难读"
+)]
+fn sync_companion_text(
+    runtime: Res<CompanionRuntime>,
+    state: Res<WorkoutState>,
+    mut texts: ParamSet<(
+        Query<(&mut Text, &mut Node), With<CompanionPlaceholder>>,
+        Query<&mut Text, With<CompanionStatusText>>,
+        Query<&mut Text, With<CompanionToggleLabel>>,
+        Query<(&mut Text, &mut TextColor), With<CompanionNoticeText>>,
+    )>,
+) {
+    let window = runtime.window();
+    let paused = state.is_paused();
+    let placeholder = if window.enabled() {
+        if paused { "训练已暂停" } else { "" }
+    } else {
+        "伴练小窗已关闭"
+    };
+    for (mut text, mut node) in &mut texts.p0() {
+        if text.as_str() != placeholder {
+            **text = placeholder.to_string();
+        }
+        node.display = if placeholder.is_empty() {
+            Display::None
+        } else {
+            Display::Flex
+        };
+    }
+
+    let status = if window.enabled() {
+        format!(
+            "建议节奏 {:.0} 秒 / 次 · 已完成 {} 拍",
+            window.tempo().cycle_seconds(),
+            window.tempo().beats()
+        )
+    } else if window.close_reason() == Some(CompanionClose::Performance) {
+        "小窗已为流畅度让路，计数照常".to_string()
+    } else {
+        "小窗已关闭，计数与训练流照常".to_string()
+    };
+    for mut text in &mut texts.p1() {
+        if text.as_str() != status {
+            **text = status.clone();
+        }
+    }
+
+    let label = if window.enabled() {
+        "关闭小窗"
+    } else {
+        "开启小窗"
+    };
+    for mut text in &mut texts.p2() {
+        if text.as_str() != label {
+            **text = label.to_string();
+        }
+    }
+
+    let notice = window.notice().unwrap_or("");
+    for (mut text, mut color) in &mut texts.p3() {
+        if text.as_str() != notice {
+            **text = notice.to_string();
+        }
+        color.0 = if notice.is_empty() {
+            theme::TEXT_FAINT
+        } else {
+            theme::WARNING
+        };
+    }
+}
+
+/// The bordered card that hosts the 3D viewport and the toggle, reused by the
+/// workout layout so the render side and the UI side agree on the rectangle.
+pub fn companion_card() -> impl Bundle {
+    (
+        Node {
+            width: percent(100),
+            flex_grow: 1.0,
+            min_height: px(230),
+            flex_direction: FlexDirection::Column,
+            row_gap: px(8),
+            padding: UiRect::all(px(12)),
+            border: UiRect::all(px(1)),
+            border_radius: BorderRadius::all(px(18)),
+            ..default()
+        },
+        BackgroundColor(theme::SURFACE),
+        BorderColor::all(theme::SURFACE_BORDER),
+        children![
+            (
+                Node {
+                    width: percent(100),
+                    justify_content: JustifyContent::SpaceBetween,
+                    align_items: AlignItems::Center,
+                    column_gap: px(8),
+                    ..default()
+                },
+                children![
+                    ui::text("3D 节奏伴练", 18.0, theme::TEXT_PRIMARY),
+                    companion_toggle_button(),
+                ],
+            ),
+            (
+                Node {
+                    width: percent(100),
+                    flex_grow: 1.0,
+                    min_height: px(150),
+                    position_type: PositionType::Relative,
+                    padding: UiRect::all(px(4)),
+                    border_radius: BorderRadius::all(px(14)),
+                    overflow: Overflow::clip(),
+                    ..default()
+                },
+                BackgroundColor(Color::srgb(0.02, 0.025, 0.03)),
+                children![
+                    (
+                        Node {
+                            width: percent(100),
+                            height: percent(100),
+                            ..default()
+                        },
+                        CompanionViewport
+                    ),
+                    (
+                        Node {
+                            position_type: PositionType::Absolute,
+                            left: px(0),
+                            top: px(0),
+                            width: percent(100),
+                            height: percent(100),
+                            justify_content: JustifyContent::Center,
+                            align_items: AlignItems::Center,
+                            ..default()
+                        },
+                        children![(
+                            ui::text("伴练小窗已关闭", 17.0, theme::TEXT_MUTED),
+                            CompanionPlaceholder,
+                        )],
+                    ),
+                ],
+            ),
+            (ui::text("", 13.0, theme::TEXT_MUTED), CompanionStatusText),
+            (ui::paragraph("", 13.0, theme::WARNING), CompanionNoticeText),
+        ],
+    )
+}
+
+fn companion_toggle_button() -> impl Bundle {
+    (
+        ui::button_marked(
+            "关闭小窗",
+            14.0,
+            ui::ButtonPalette::secondary(),
+            px(112),
+            CompanionToggleLabel,
+        ),
+        bevy::ui_widgets::observe(
+            |_: On<bevy::picking::events::PointerClick>, mut runtime: ResMut<CompanionRuntime>| {
+                runtime.toggle();
+            },
+        ),
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::companion::COMPANION_CLOSED_NOTICE;
+
+    #[test]
+    fn the_companion_copy_stays_gentle_and_non_medical() {
+        let copy = [
+            "3D 节奏伴练",
+            "关闭小窗",
+            "开启小窗",
+            "伴练小窗已关闭",
+            "训练已暂停",
+            "小窗已关闭，计数与训练流照常",
+            COMPANION_CLOSED_NOTICE,
+        ];
+        for line in copy {
+            for banned in ["标准", "错误", "不达标", "医疗", "诊断", "治疗"] {
+                assert!(
+                    !line.contains(banned),
+                    "visible copy contains absolute/medical wording {banned}: {line}"
+                );
+            }
+            assert!(!line.trim().is_empty());
+        }
+    }
+}

@@ -6,12 +6,14 @@
 
 mod app;
 mod avatar;
+mod companion;
 mod exercise_catalog;
 mod font;
 mod history;
 mod history_export;
 mod history_view;
 mod home_data;
+mod hud;
 mod perf;
 pub mod pose;
 mod quick_start;

@@ -165,7 +165,7 @@ pub fn hide_2d_camera(commands: &mut Commands, cameras: &Query<Entity, With<Came
 /// Re-creates the 2D camera when returning to the menu screens.
 pub fn restore_2d_camera(commands: &mut Commands, cameras: &Query<Entity, With<Camera2d>>) {
     if cameras.is_empty() {
-        commands.spawn(Camera2d);
+        commands.spawn((Camera2d, IsDefaultUiCamera));
     }
 }
 

@@ -106,6 +106,20 @@ impl AppSession {
         self.partitions.camera.mirror
     }
 
+    /// Default state of the 3D rhythm companion window
+    /// (`training.companion_window`, on by default). #27 reads it; the
+    /// settings centre (#34) is where the user changes the stored default.
+    pub fn companion_window(&self) -> bool {
+        self.partitions.training.companion_window
+    }
+
+    /// Whether the FPS / latency debug line is shown
+    /// (`camera.show_debug_metrics`, off by default). Hidden unless the user
+    /// turns it on in the settings centre (#34).
+    pub fn show_debug_metrics(&self) -> bool {
+        self.partitions.camera.show_debug_metrics
+    }
+
     /// The most recently practiced exercise becomes the quick-start default.
     /// The target is reclamped into that exercise's safe range.
     pub fn remember_last_exercise(&mut self, exercise: ExerciseId) {
@@ -311,6 +325,24 @@ mod tests {
         let session = AppSession::from_snapshot(snapshot);
         assert!(!session.auto_countdown());
         assert!(!session.camera_mirror());
+    }
+
+    #[test]
+    fn the_companion_and_debug_line_defaults_come_from_the_stored_settings() {
+        // Acceptance #27: the companion window is on by default and the
+        // FPS/latency line is hidden by default; both are read-only here and
+        // edited by the settings centre (#34).
+        let defaults = SessionSnapshot::new(true, WorkoutPreferences::default());
+        let session = AppSession::from_snapshot(defaults.clone());
+        assert!(session.companion_window());
+        assert!(!session.show_debug_metrics());
+
+        let mut configured = defaults;
+        configured.training.companion_window = false;
+        configured.camera.show_debug_metrics = true;
+        let session = AppSession::from_snapshot(configured);
+        assert!(!session.companion_window());
+        assert!(session.show_debug_metrics());
     }
 
     #[test]
