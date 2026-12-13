@@ -22,7 +22,8 @@ use raiden_exercise::DemoMode;
 
 use crate::safety_copy::SAFETY_CLAUSES;
 use crate::screens::{
-    NavSection, Screen, SettingsSection, settings_avatar, settings_camera, settings_voice, shell,
+    NavSection, Screen, SettingsSection, settings_avatar, settings_camera, settings_data,
+    settings_voice, shell,
 };
 use crate::session::{
     AppSession, ConfigNotice, INTER_EXERCISE_REST_MAX, INTER_EXERCISE_REST_MIN,
@@ -110,6 +111,7 @@ pub fn plugin(app: &mut App) {
 fn setup(
     mut commands: Commands,
     session: Res<AppSession>,
+    store: Res<SessionStoreResource>,
     save_status: Res<SaveStatus>,
     notice: Res<ConfigNotice>,
     section: Res<SettingsSection>,
@@ -123,6 +125,7 @@ fn setup(
     let active = *section;
     let notice = *notice;
     let session = &session;
+    let store_path = store.0.path().to_path_buf();
     let save_status = *save_status;
 
     shell::spawn_page(
@@ -150,7 +153,7 @@ fn setup(
                 page.spawn(notice_card(message));
             }
             for group in SettingsSection::ALL {
-                spawn_group(page, group, active, session);
+                spawn_group(page, group, active, session, &store_path);
             }
             page.spawn(save_status_card(save_status));
         },
@@ -246,6 +249,7 @@ fn spawn_group(
     group: SettingsSection,
     active: SettingsSection,
     session: &AppSession,
+    store_path: &std::path::Path,
 ) {
     parent
         .spawn((
@@ -276,6 +280,7 @@ fn spawn_group(
                 SettingsSection::Avatar => settings_avatar::spawn(panel, session),
                 SettingsSection::Camera => settings_camera::spawn(panel, session),
                 SettingsSection::Voice => settings_voice::spawn(panel, session),
+                SettingsSection::Data => settings_data::spawn(panel, session, store_path),
                 SettingsSection::Interface => spawn_interface(panel, session),
                 SettingsSection::Safety => spawn_safety(panel, session),
             }

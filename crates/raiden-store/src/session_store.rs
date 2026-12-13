@@ -585,11 +585,53 @@ impl SessionStore {
     /// Writes the session atomically: a temporary file in the same directory
     /// is flushed and then renamed over the destination.
     pub fn save(&self, session: &SessionSnapshot) -> Result<(), StoreError> {
-        let persisted = PersistedSessionV2::from(session.clone().sanitized());
-        let mut bytes = serde_json::to_vec_pretty(&persisted)?;
-        bytes.push(b'\n');
-        write_atomic(&self.path, &bytes)
+        write_atomic(&self.path, &session_bytes(session)?)
     }
+}
+
+/// Serializes a session snapshot exactly as `session.json` stores it, with
+/// the trailing newline the file format uses. Backups embed the same bytes so
+/// an import can write them back verbatim (#46).
+pub(crate) fn session_bytes(session: &SessionSnapshot) -> Result<Vec<u8>, StoreError> {
+    let persisted = PersistedSessionV2::from(session.clone().sanitized());
+    let mut bytes = serde_json::to_vec_pretty(&persisted)?;
+    bytes.push(b'\n');
+    Ok(bytes)
+}
+
+/// The JSON object a default `session.json` would contain, used by backups
+/// when the file does not exist yet (#46).
+pub(crate) fn session_value(session: &SessionSnapshot) -> Result<serde_json::Value, StoreError> {
+    Ok(serde_json::to_value(PersistedSessionV2::from(
+        session.clone().sanitized(),
+    ))?)
+}
+
+/// Strictly decodes one `session.json` object for the backup importer (#46).
+///
+/// Unlike [`SessionStore::load`] this never falls back and never writes
+/// `.corrupt.bak`: a backup must restore exactly what it claims, so an
+/// unsupported version or a malformed field is reported to the caller.
+pub(crate) fn decode_session_value(
+    value: &serde_json::Value,
+) -> Result<SessionSnapshot, SessionDecodeError> {
+    match value.get("version").and_then(serde_json::Value::as_u64) {
+        Some(version) if version == u64::from(SCHEMA_VERSION) => {}
+        Some(version) => return Err(SessionDecodeError::UnsupportedVersion(version)),
+        None => return Err(SessionDecodeError::UnsupportedVersion(0)),
+    }
+    let persisted = serde_json::from_value::<PersistedSessionV2>(value.clone())
+        .map_err(|_| SessionDecodeError::Malformed)?;
+    Ok(persisted.into_snapshot().sanitized())
+}
+
+/// Why a backup's `session` partition cannot be restored.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum SessionDecodeError {
+    /// The partition's `version` is missing or not the supported one.
+    UnsupportedVersion(u64),
+    /// The partition does not match the v2 field layout.
+    Malformed,
 }
 
 /// Writes `bytes` to `path` via a same-directory temporary file + rename, so
@@ -642,7 +684,7 @@ pub(crate) fn corrupt_backup_path(path: &Path, index: usize) -> PathBuf {
 }
 
 #[derive(Debug, Serialize, Deserialize)]
-struct PersistedSessionV2 {
+pub(crate) struct PersistedSessionV2 {
     #[serde(default = "current_version")]
     version: u32,
     #[serde(default)]
@@ -660,7 +702,7 @@ struct PersistedSessionV2 {
 }
 
 impl PersistedSessionV2 {
-    fn into_snapshot(self) -> SessionSnapshot {
+    pub(crate) fn into_snapshot(self) -> SessionSnapshot {
         SessionSnapshot {
             safety: SafetySettings {
                 acknowledged: self.safety.acknowledged,

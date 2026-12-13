@@ -10,6 +10,7 @@ mod safety_gate;
 mod settings;
 mod settings_avatar;
 mod settings_camera;
+mod settings_data;
 mod settings_voice;
 mod shell;
 mod station_check;
@@ -128,18 +129,22 @@ pub enum SettingsSection {
     /// Voice coach controls: engine, mute, volume, rate, per-category
     /// switches and the local VITS folder (#37).
     Voice,
+    /// Local data: folder, single-file backup export/import, clearing the
+    /// history and restoring factory defaults (#46).
+    Data,
     /// Version, safety clauses, offline promise and licenses (#34).
     Safety,
 }
 
 impl SettingsSection {
     /// Every group in rail order.
-    pub const ALL: [Self; 6] = [
+    pub const ALL: [Self; 7] = [
         Self::Training,
         Self::Avatar,
         Self::Interface,
         Self::Camera,
         Self::Voice,
+        Self::Data,
         Self::Safety,
     ];
 
@@ -151,6 +156,7 @@ impl SettingsSection {
             Self::Interface => "界面与快捷键",
             Self::Camera => "摄像头与画面",
             Self::Voice => "语音教练",
+            Self::Data => "数据与隐私",
             Self::Safety => "安全与关于",
         }
     }
@@ -167,6 +173,7 @@ impl SettingsSection {
             Self::Voice => {
                 "全局静音、音量与语速、四类语音开关、当前引擎与试听，以及本地 VITS 模型目录。"
             }
+            Self::Data => "数据目录、单文件备份导出与替换式导入，以及清空历史或恢复出厂设置。",
             Self::Safety => "应用版本、完整安全条款、离线承诺与随包素材许可。",
         }
     }
@@ -195,6 +202,7 @@ pub fn plugin(app: &mut App) {
     settings::plugin(app);
     settings_avatar::plugin(app);
     settings_camera::plugin(app);
+    settings_data::plugin(app);
     settings_voice::plugin(app);
     demonstration::plugin(app);
     exercise_detail::plugin(app);
@@ -293,7 +301,7 @@ mod tests {
     #[test]
     fn the_settings_groups_are_enumerable_and_unique() {
         let labels: Vec<&str> = SettingsSection::ALL.iter().map(|g| g.label()).collect();
-        assert_eq!(labels.len(), 6);
+        assert_eq!(labels.len(), 7);
         for (index, label) in labels.iter().enumerate() {
             assert!(
                 labels[index + 1..].iter().all(|other| other != label),
