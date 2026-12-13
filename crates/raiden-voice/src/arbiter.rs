@@ -9,13 +9,29 @@
 //! Muting stops the current cue immediately and suppresses every later cue
 //! until unmuted. Unmuting does not replay the interrupted sentence; the next
 //! newly arriving cue starts normally.
+//!
+//! #37 adds two orthogonal controls on top of this state machine:
+//!
+//! - four independent category switches ([`VoiceGates`]) — a cue whose class is
+//!   switched off is dropped before it reaches the backend, and no other class
+//!   is affected;
+//! - a [`SpeechProfile`] (rate and volume) stamped on every cue, plus
+//!   [`CueArbiter::speak_preview`] for the settings-page 试听 button, which
+//!   bypasses the switches but still occupies the single speaking slot.
 
 use crate::coach::{CueId, CuePriority, SpeechCue, VoiceCoach};
+use crate::settings::{CueCategory, SpeechProfile, VoiceGates};
+
+/// Identifier reserved for the settings-page preview sentence. Real cues start
+/// at 1, so this can never collide with one.
+pub const PREVIEW_CUE_ID: CueId = CueId::new(0);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DropReason {
     /// The global mute switch is on.
     Muted,
+    /// The user switched this voice category off.
+    CategoryOff(CueCategory),
     /// Another cue is speaking and the new one is not more important.
     Busy,
     /// The text was empty or only whitespace.
@@ -55,6 +71,8 @@ pub struct CueArbiter<C: VoiceCoach> {
     coach: C,
     next_id: u64,
     muted: bool,
+    gates: VoiceGates,
+    profile: SpeechProfile,
     current: Option<ActiveCue>,
     dropped: u64,
 }
@@ -65,6 +83,8 @@ impl<C: VoiceCoach> CueArbiter<C> {
             coach,
             next_id: 1,
             muted: false,
+            gates: VoiceGates::ALL_ON,
+            profile: SpeechProfile::default(),
             current: None,
             dropped: 0,
         }
@@ -76,6 +96,37 @@ impl<C: VoiceCoach> CueArbiter<C> {
 
     pub fn coach_mut(&mut self) -> &mut C {
         &mut self.coach
+    }
+
+    /// Replaces the backend (engine switch or fallback). Mute, category
+    /// switches and the profile are preserved; the current cue is stopped on
+    /// the old backend first so two engines can never speak at once.
+    pub fn replace_coach(&mut self, coach: C) -> Option<CueId> {
+        let stopped = self.stop_current(StopReason::EngineFallback);
+        self.coach = coach;
+        stopped
+    }
+
+    /// The four independent category switches.
+    pub fn gates(&self) -> VoiceGates {
+        self.gates
+    }
+
+    /// Replaces the category switches. A currently speaking cue is left alone;
+    /// the new matrix applies to the next cue.
+    pub fn set_gates(&mut self, gates: VoiceGates) {
+        self.gates = gates;
+    }
+
+    /// Rate and volume stamped on every cue this arbiter starts.
+    pub fn profile(&self) -> SpeechProfile {
+        self.profile
+    }
+
+    /// Replaces the rate and volume for subsequent cues. The current sentence
+    /// keeps the profile it already started with.
+    pub fn set_profile(&mut self, profile: SpeechProfile) {
+        self.profile = SpeechProfile::new(profile.rate, profile.volume);
     }
 
     pub fn is_muted(&self) -> bool {
@@ -132,6 +183,11 @@ impl<C: VoiceCoach> CueArbiter<C> {
             self.dropped += 1;
             return SubmitOutcome::Dropped(DropReason::Muted);
         }
+        let category = CueCategory::of(priority);
+        if !self.gates.allows(category) {
+            self.dropped += 1;
+            return SubmitOutcome::Dropped(DropReason::CategoryOff(category));
+        }
 
         let id = CueId::new(self.next_id);
         self.next_id += 1;
@@ -153,6 +209,34 @@ impl<C: VoiceCoach> CueArbiter<C> {
 
         self.start(id, text, priority);
         SubmitOutcome::Started(id)
+    }
+
+    /// Speaks the settings-page 试听 sentence.
+    ///
+    /// The preview deliberately bypasses the four category switches (otherwise
+    /// a user who switched everything off could never test the voice), but it
+    /// still uses the single speaking slot: any current sentence is stopped
+    /// first and a real cue can still preempt the preview. It never increments
+    /// the cue counter and never queues, so it cannot disturb the on-screen
+    /// workout narration budget.
+    ///
+    /// Returns the reserved [`PREVIEW_CUE_ID`], or `None` when muted, the text
+    /// is empty or the backend has nothing to say.
+    pub fn speak_preview(&mut self, text: impl Into<String>) -> Option<CueId> {
+        let text = text.into();
+        if self.muted || text.trim().is_empty() {
+            return None;
+        }
+        self.stop_current(StopReason::Skipped);
+        self.current = Some(ActiveCue {
+            id: PREVIEW_CUE_ID,
+            priority: CuePriority::Narration,
+        });
+        self.coach.speak(
+            &SpeechCue::new(PREVIEW_CUE_ID, text, CuePriority::Narration)
+                .with_profile(self.profile),
+        );
+        Some(PREVIEW_CUE_ID)
     }
 
     /// Reports that playback of `id` finished.
@@ -182,7 +266,8 @@ impl<C: VoiceCoach> CueArbiter<C> {
 
     fn start(&mut self, id: CueId, text: String, priority: CuePriority) {
         self.current = Some(ActiveCue { id, priority });
-        self.coach.speak(&SpeechCue::new(id, text, priority));
+        self.coach
+            .speak(&SpeechCue::new(id, text, priority).with_profile(self.profile));
     }
 
     fn stop_current(&mut self, _reason: StopReason) -> Option<CueId> {
@@ -196,6 +281,7 @@ impl<C: VoiceCoach> CueArbiter<C> {
 mod tests {
     use super::*;
     use crate::recording::{CoachCall, RecordingCoach};
+    use crate::settings::{CueCategory, SpeechProfile, SpeechRate, VoiceGates};
 
     fn low(text: &str) -> (&str, CuePriority) {
         (text, CuePriority::Narration)
@@ -530,5 +616,179 @@ mod tests {
             SubmitOutcome::Dropped(DropReason::EmptyText)
         );
         assert_eq!(recorder.calls(), vec![]);
+    }
+
+    #[test]
+    fn each_category_switch_gates_only_its_own_class() {
+        // Full 16-row matrix: for every one of the four switches and every
+        // priority, a cue is dropped exactly when its own class is off.
+        for category in CueCategory::ALL {
+            for priority in CuePriority::ALL {
+                let coach = RecordingCoach::default();
+                let recorder = coach.clone();
+                let mut arbiter = CueArbiter::new(coach);
+                arbiter.set_gates(VoiceGates::ALL_ON.with(category, false));
+
+                let outcome = arbiter.submit("提示", priority);
+                if CueCategory::of(priority) == category {
+                    assert_eq!(
+                        outcome,
+                        SubmitOutcome::Dropped(DropReason::CategoryOff(category)),
+                        "{priority:?} should be off with {category:?}"
+                    );
+                    assert_eq!(recorder.speak_count(), 0);
+                } else {
+                    assert!(
+                        matches!(outcome, SubmitOutcome::Started(_)),
+                        "{priority:?} must still speak when {category:?} is off"
+                    );
+                    assert_eq!(recorder.speak_count(), 1);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn switching_one_class_off_does_not_stop_a_playing_other_class() {
+        let coach = RecordingCoach::default();
+        let recorder = coach.clone();
+        let mut arbiter = CueArbiter::new(coach);
+
+        assert!(matches!(
+            arbiter.submit("正在讲解", CuePriority::Narration),
+            SubmitOutcome::Started(_)
+        ));
+        arbiter.set_gates(VoiceGates::ALL_ON.with(CueCategory::LiveCue, false));
+        assert!(arbiter.is_speaking());
+        assert_eq!(recorder.stop_count(), 0, "no cascade stop");
+
+        // Its own class may still finish and the next narration still arrives.
+        assert!(arbiter.finish(arbiter.current_id().unwrap()));
+        assert!(matches!(
+            arbiter.submit("下一条讲解", CuePriority::Narration),
+            SubmitOutcome::Started(_)
+        ));
+        assert!(arbiter.finish(arbiter.current_id().unwrap()));
+        assert!(matches!(
+            arbiter.submit("九次", CuePriority::RepCount),
+            SubmitOutcome::Started(_)
+        ));
+    }
+
+    #[test]
+    fn the_profile_is_stamped_on_every_spoken_cue() {
+        let coach = RecordingCoach::default();
+        let recorder = coach.clone();
+        let mut arbiter = CueArbiter::new(coach);
+        assert_eq!(arbiter.profile(), SpeechProfile::default());
+
+        arbiter.set_profile(SpeechProfile::new(SpeechRate::Slow, 0.35));
+        assert!(matches!(
+            arbiter.submit("慢一点说", CuePriority::Narration),
+            SubmitOutcome::Started(_)
+        ));
+        assert_eq!(
+            recorder.last_profile(),
+            Some(SpeechProfile::new(SpeechRate::Slow, 0.35))
+        );
+
+        // The profile also survives a preemption: the new cue carries it too.
+        arbiter.set_profile(SpeechProfile::new(SpeechRate::Fast, 1.0));
+        assert!(matches!(
+            arbiter.submit("安全提示", CuePriority::Emergency),
+            SubmitOutcome::Preempted { .. }
+        ));
+        assert_eq!(
+            recorder.last_profile(),
+            Some(SpeechProfile::new(SpeechRate::Fast, 1.0))
+        );
+    }
+
+    #[test]
+    fn a_preview_speaks_one_sentence_and_never_queues_or_increments_ids() {
+        let coach = RecordingCoach::default();
+        let recorder = coach.clone();
+        let mut arbiter = CueArbiter::new(coach);
+        // Even with every category switch off, the preview must be audible:
+        // otherwise the user could not test a configuration they just changed.
+        arbiter.set_gates(VoiceGates {
+            demo_narration: false,
+            live_cue: false,
+            rep_count: false,
+            rest_reminder: false,
+        });
+        arbiter.set_profile(SpeechProfile::new(SpeechRate::Slow, 0.5));
+
+        assert_eq!(arbiter.speak_preview("试听一句"), Some(PREVIEW_CUE_ID));
+        assert_eq!(recorder.speak_count(), 1);
+        assert_eq!(
+            recorder.calls(),
+            vec![CoachCall::Speak {
+                id: PREVIEW_CUE_ID,
+                text: "试听一句".to_string(),
+                priority: CuePriority::Narration,
+            }]
+        );
+        assert_eq!(
+            recorder.last_profile(),
+            Some(SpeechProfile::new(SpeechRate::Slow, 0.5))
+        );
+        assert_eq!(arbiter.current_id(), Some(PREVIEW_CUE_ID));
+        assert!(arbiter.finish(PREVIEW_CUE_ID));
+
+        // A muted preview is silent and does not touch the backend.
+        arbiter.set_muted(true);
+        assert_eq!(arbiter.speak_preview("静音试听"), None);
+        assert_eq!(recorder.speak_count(), 1);
+        assert_eq!(arbiter.dropped_count(), 0, "preview is not a dropped cue");
+
+        // The reserved id never advances the real cue counter.
+        arbiter.set_muted(false);
+        arbiter.set_gates(VoiceGates::ALL_ON);
+        match arbiter.submit("正常提示", CuePriority::Narration) {
+            SubmitOutcome::Started(id) => assert_eq!(id, CueId::new(1)),
+            other => panic!("expected start, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn a_preview_stops_the_current_sentence_so_two_engines_never_overlap() {
+        let coach = RecordingCoach::default();
+        let recorder = coach.clone();
+        let mut arbiter = CueArbiter::new(coach);
+        arbiter.submit("正在讲解", CuePriority::Narration);
+
+        assert_eq!(arbiter.speak_preview("试听"), Some(PREVIEW_CUE_ID));
+        assert_eq!(recorder.stop_count(), 1);
+        assert_eq!(recorder.active_utterances(), 1);
+        assert_eq!(arbiter.current_id(), Some(PREVIEW_CUE_ID));
+    }
+
+    #[test]
+    fn replacing_the_coach_stops_the_old_backend_and_keeps_the_settings() {
+        let old = RecordingCoach::default();
+        let old_recorder = old.clone();
+        let mut arbiter = CueArbiter::new(old);
+        arbiter.set_muted(false);
+        arbiter.set_gates(VoiceGates::ALL_ON.with(CueCategory::RestReminder, false));
+        arbiter.set_profile(SpeechProfile::new(SpeechRate::Fast, 0.4));
+        arbiter.submit("旧引擎正在说", CuePriority::Narration);
+
+        let new = RecordingCoach::default();
+        let new_recorder = new.clone();
+        assert_eq!(
+            arbiter.replace_coach(new),
+            Some(CueId::new(1)),
+            "the old cue is stopped on the old backend"
+        );
+        assert_eq!(old_recorder.stop_count(), 1);
+        assert!(!arbiter.gates().rest_reminder);
+        assert_eq!(arbiter.profile(), SpeechProfile::new(SpeechRate::Fast, 0.4));
+
+        assert!(matches!(
+            arbiter.submit("新引擎", CuePriority::Narration),
+            SubmitOutcome::Started(_)
+        ));
+        assert_eq!(new_recorder.speak_count(), 1);
     }
 }

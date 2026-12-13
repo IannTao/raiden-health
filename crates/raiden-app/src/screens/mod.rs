@@ -10,6 +10,7 @@ mod safety_gate;
 mod settings;
 mod settings_avatar;
 mod settings_camera;
+mod settings_voice;
 mod shell;
 mod station_check;
 mod summary;
@@ -111,10 +112,8 @@ impl Screen {
 
 /// One group inside the settings centre.
 ///
-/// The home status lights route to [`Self::Camera`] and [`Self::Voice`]. The
-/// camera panel is delivered by #36; the voice panel stays a placeholder until
-/// #37 replaces it. A new group only needs one variant, one label and one panel
-/// builder.
+/// The home status lights route to [`Self::Camera`] and [`Self::Voice`]. A new
+/// group only needs one variant, one label and one panel builder.
 #[derive(Resource, Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
 pub enum SettingsSection {
     /// Training defaults and flow switches (#34).
@@ -126,7 +125,8 @@ pub enum SettingsSection {
     Interface,
     /// Camera device, live preview and picture switches (#36).
     Camera,
-    /// Voice coach controls (placeholder until #37).
+    /// Voice coach controls: engine, mute, volume, rate, per-category
+    /// switches and the local VITS folder (#37).
     Voice,
     /// Version, safety clauses, offline promise and licenses (#34).
     Safety,
@@ -164,7 +164,9 @@ impl SettingsSection {
             Self::Camera => {
                 "选择内置或外接摄像头，确认分辨率与采集帧率，并开关镜像、骨架、参考框与调试行。"
             }
-            Self::Voice => "语音教练的分项开关与试听；完整设置随后续版本开放。",
+            Self::Voice => {
+                "全局静音、音量与语速、四类语音开关、当前引擎与试听，以及本地 VITS 模型目录。"
+            }
             Self::Safety => "应用版本、完整安全条款、离线承诺与随包素材许可。",
         }
     }
@@ -193,6 +195,7 @@ pub fn plugin(app: &mut App) {
     settings::plugin(app);
     settings_avatar::plugin(app);
     settings_camera::plugin(app);
+    settings_voice::plugin(app);
     demonstration::plugin(app);
     exercise_detail::plugin(app);
     station_check::plugin(app);

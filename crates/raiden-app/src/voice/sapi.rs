@@ -11,8 +11,8 @@ mod platform {
     use std::sync::Mutex;
     use std::time::{Duration, Instant};
 
-    use bevy::log::{info, warn};
-    use raiden_voice::{CueId, SpeechCue, VoiceCoach};
+    use bevy::log::{debug, info, warn};
+    use raiden_voice::{CueId, SpeechCue, SpeechProfile, VoiceCoach};
     use tts::Tts;
 
     struct Inner {
@@ -63,6 +63,9 @@ mod platform {
             let Ok(mut inner) = self.inner.lock() else {
                 return;
             };
+            // Apply the user's rate and volume to the system voice too, so the
+            // settings page is honest about the fallback engine (#37).
+            apply_profile(&mut inner.tts, cue.profile());
             // `interrupt = true` is a second line of defence: the arbiter
             // never starts a cue while another is speaking, but the system
             // voice must never queue a late utterance either.
@@ -118,6 +121,22 @@ mod platform {
     fn estimate_duration(text: &str) -> Duration {
         let characters = text.chars().count() as f32;
         Duration::from_secs_f32((characters * 0.24 + 1.5).clamp(2.0, 20.0))
+    }
+
+    /// Maps the rate tier and volume onto the WinRT backend's own range.
+    ///
+    /// Some backends report `UnsupportedFeature`; the sentence is still spoken,
+    /// so the only consequence is that this backend keeps its previous value.
+    fn apply_profile(tts: &mut Tts, profile: SpeechProfile) {
+        let rate =
+            (tts.normal_rate() * profile.rate.speed_factor()).clamp(tts.min_rate(), tts.max_rate());
+        if let Err(error) = tts.set_rate(rate) {
+            debug!("系统语音不支持自定义语速：{error}");
+        }
+        let volume = profile.volume.clamp(tts.min_volume(), tts.max_volume());
+        if let Err(error) = tts.set_volume(volume) {
+            debug!("系统语音不支持自定义音量：{error}");
+        }
     }
 }
 

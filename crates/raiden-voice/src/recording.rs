@@ -4,6 +4,7 @@ use std::cell::RefCell;
 use std::rc::Rc;
 
 use crate::coach::{CueId, CuePriority, SpeechCue, VoiceCoach};
+use crate::settings::SpeechProfile;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum CoachCall {
@@ -22,11 +23,25 @@ pub enum CoachCall {
 #[derive(Debug, Clone, Default)]
 pub struct RecordingCoach {
     calls: Rc<RefCell<Vec<CoachCall>>>,
+    profiles: Rc<RefCell<Vec<(CueId, SpeechProfile)>>>,
 }
 
 impl RecordingCoach {
     pub fn calls(&self) -> Vec<CoachCall> {
         self.calls.borrow().clone()
+    }
+
+    /// The rate and volume each `Speak` was stamped with, in call order.
+    ///
+    /// This is the assertion point for "volume and rate really reach the audio
+    /// path" without opening an audio device (#37).
+    pub fn profiles(&self) -> Vec<(CueId, SpeechProfile)> {
+        self.profiles.borrow().clone()
+    }
+
+    /// The profile of the most recent `Speak`, if any.
+    pub fn last_profile(&self) -> Option<SpeechProfile> {
+        self.profiles.borrow().last().map(|(_, profile)| *profile)
     }
 
     pub fn speak_count(&self) -> usize {
@@ -66,6 +81,7 @@ impl VoiceCoach for RecordingCoach {
             text: cue.text.clone(),
             priority: cue.priority,
         });
+        self.profiles.borrow_mut().push((cue.id, cue.profile()));
     }
 
     fn stop(&mut self) {

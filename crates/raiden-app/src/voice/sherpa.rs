@@ -14,7 +14,7 @@ use std::thread;
 use bevy::log::{info, warn};
 use crossbeam_channel::{Receiver, Sender, unbounded};
 use raiden_voice::pcm;
-use raiden_voice::{CueId, SpeechCue, VoiceCoach};
+use raiden_voice::{CueId, SpeechCue, SpeechRate, VoiceCoach};
 use sherpa_onnx::{
     GenerationConfig, OfflineTts, OfflineTtsConfig, OfflineTtsModelConfig,
     OfflineTtsVitsModelConfig,
@@ -26,7 +26,11 @@ const NUM_THREADS: i32 = 2;
 
 #[derive(Debug)]
 pub enum WorkerCommand {
-    Speak { id: CueId, text: String },
+    Speak {
+        id: CueId,
+        text: String,
+        rate: SpeechRate,
+    },
     Stop,
 }
 
@@ -73,6 +77,7 @@ impl VoiceCoach for SherpaCoach {
         let _ = self.commands.send(WorkerCommand::Speak {
             id: cue.id,
             text: cue.text.clone(),
+            rate: cue.profile().rate,
         });
     }
 
@@ -101,13 +106,13 @@ fn worker(model_dir: PathBuf, commands: &Receiver<WorkerCommand>, events: &Sende
         return;
     }
 
-    let mut cache: HashMap<String, CachedClip> = HashMap::new();
+    let mut cache: HashMap<(String, SpeechRate), CachedClip> = HashMap::new();
     for command in commands {
-        let WorkerCommand::Speak { id, text } = command else {
+        let WorkerCommand::Speak { id, text, rate } = command else {
             continue;
         };
 
-        if let Some(clip) = cache.get(&text) {
+        if let Some(clip) = cache.get(&(text.clone(), rate)) {
             if events
                 .send(WorkerEvent::Clip {
                     id,
@@ -122,19 +127,20 @@ fn worker(model_dir: PathBuf, commands: &Receiver<WorkerCommand>, events: &Sende
         }
 
         let started = std::time::Instant::now();
-        match synthesize(&tts, &text) {
+        match synthesize(&tts, &text, rate) {
             Ok((wav, duration_seconds)) => {
                 let wav: Arc<[u8]> = Arc::from(wav);
                 cache.insert(
-                    text.clone(),
+                    (text.clone(), rate),
                     CachedClip {
                         wav: wav.clone(),
                         duration_seconds,
                     },
                 );
                 info!(
-                    "语音合成完成：{:?}（音频 {:.2}s，缓存 {} 条）",
+                    "语音合成完成：{:?}（语速 {}，音频 {:.2}s，缓存 {} 条）",
                     started.elapsed(),
+                    rate.label_zh(),
                     duration_seconds,
                     cache.len()
                 );
@@ -157,10 +163,10 @@ fn worker(model_dir: PathBuf, commands: &Receiver<WorkerCommand>, events: &Sende
     }
 }
 
-fn synthesize(tts: &OfflineTts, text: &str) -> Result<(Vec<u8>, f32), String> {
+fn synthesize(tts: &OfflineTts, text: &str, rate: SpeechRate) -> Result<(Vec<u8>, f32), String> {
     let generation = GenerationConfig {
         sid: SPEAKER_ID,
-        speed: 1.0,
+        speed: rate.speed_factor(),
         silence_scale: 0.2,
         ..Default::default()
     };
