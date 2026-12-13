@@ -25,6 +25,7 @@ raiden-exercise = { workspace = true }
 raiden-squat = { workspace = true }
 raiden-cue = { workspace = true }
 raiden-history = { workspace = true }
+raiden-plan = { workspace = true }
 raiden-flow = { workspace = true }
 chrono = { workspace = true }
 sherpa-onnx = { workspace = true }

@@ -4,6 +4,7 @@ use raiden_store::{LoadStatus, SessionStore};
 
 use crate::avatar::{AvatarAssetCache, AvatarPlugin, AvatarState};
 use crate::history::{self, SummaryState, TrainingHistoryResource};
+use crate::plan_state::{self, PlanLibraryResource};
 use crate::screens::{self, SettingsSection};
 use crate::session::{self, AppSession, ConfigNotice, SaveStatus, SessionStoreResource};
 use crate::{font, perf, theme, ui, voice};
@@ -87,11 +88,13 @@ pub fn run() {
     if let Some(record) = training_history.latest() {
         app_session.remember_last_exercise(record.exercise_id());
     }
+    let plan_library = plan_state::load_plans(&store);
 
     app.insert_resource(ClearColor(theme::BACKGROUND))
         .insert_resource(SessionStoreResource(store))
         .insert_resource(app_session)
         .insert_resource(TrainingHistoryResource(training_history))
+        .insert_resource(PlanLibraryResource(plan_library))
         .insert_resource(SummaryState::default())
         .insert_resource(initial_save_status)
         .insert_resource(initial_settings_section)
