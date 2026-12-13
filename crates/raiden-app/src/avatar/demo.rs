@@ -16,14 +16,44 @@
 //! "完整重看" always plays [`DemoProgram::full_review`], whatever the stored
 //! strategy is, and never writes the strategy back.
 
-use raiden_exercise::DemoMode;
+use raiden_exercise::{DemoMode, ExerciseId};
 use raiden_voice::{
-    BRIEF_DEMO_DURATION_SECONDS, BRIEF_NARRATION, DEMO_DURATION_SECONDS, FULL_NARRATION,
-    NarrationLine,
+    BICEPS_CURL_BRIEF_NARRATION, BICEPS_CURL_FULL_NARRATION, BRIEF_DEMO_DURATION_SECONDS,
+    BRIEF_NARRATION, DEMO_DURATION_SECONDS, FULL_NARRATION, NarrationLine,
 };
 
 /// Length of one procedural squat repetition.
 pub const SQUAT_CYCLE_SECONDS: f32 = 4.0;
+
+/// Length of one procedural biceps-curl repetition; matches
+/// [`raiden_exercise::ExerciseSpec::tempo_seconds`].
+pub const BICEPS_CURL_CYCLE_SECONDS: f32 = 3.0;
+
+/// Procedural demo / companion cycle length for an exercise.
+pub const fn cycle_seconds(exercise: ExerciseId) -> f32 {
+    match exercise {
+        ExerciseId::BicepsCurl => BICEPS_CURL_CYCLE_SECONDS,
+        _ => SQUAT_CYCLE_SECONDS,
+    }
+}
+
+/// Full opening script for an exercise. Only the goblet squat and biceps
+/// curl have scripts in V1; the rest keep the squat placeholder until their
+/// own issues land.
+pub const fn full_narration(exercise: ExerciseId) -> &'static [NarrationLine] {
+    match exercise {
+        ExerciseId::BicepsCurl => BICEPS_CURL_FULL_NARRATION,
+        _ => FULL_NARRATION,
+    }
+}
+
+/// Two-line brief script for an exercise.
+pub const fn brief_narration(exercise: ExerciseId) -> &'static [NarrationLine] {
+    match exercise {
+        ExerciseId::BicepsCurl => BICEPS_CURL_BRIEF_NARRATION,
+        _ => BRIEF_NARRATION,
+    }
+}
 
 /// Playback speed of the 0.75x breakdown.
 pub const SLOW_MOTION_RATE: f32 = 0.75;
@@ -70,20 +100,20 @@ pub struct DemoProgram {
 }
 
 impl DemoProgram {
-    /// Resolves the stored strategy. `None` means the 自动跳过 strategy: no
-    /// demonstration, go straight to the station check.
-    pub fn resolve(stored: DemoMode) -> Option<Self> {
+    /// Resolves the stored strategy for `exercise`. `None` means the 自动跳过
+    /// strategy: no demonstration, go straight to the station check.
+    pub fn resolve(exercise: ExerciseId, stored: DemoMode) -> Option<Self> {
         match stored {
             DemoMode::Full => Some(Self {
                 kind: DemoProgramKind::Full,
                 duration: DEMO_DURATION_SECONDS,
-                script: FULL_NARRATION,
+                script: full_narration(exercise),
                 review: false,
             }),
             DemoMode::Brief => Some(Self {
                 kind: DemoProgramKind::Brief,
                 duration: BRIEF_DEMO_DURATION_SECONDS,
-                script: BRIEF_NARRATION,
+                script: brief_narration(exercise),
                 review: false,
             }),
             DemoMode::Skip => None,
@@ -92,11 +122,11 @@ impl DemoProgram {
 
     /// The 完整重看 programme: always the full script, regardless of the
     /// stored strategy.
-    pub fn full_review() -> Self {
+    pub fn full_review(exercise: ExerciseId) -> Self {
         Self {
             kind: DemoProgramKind::Full,
             duration: DEMO_DURATION_SECONDS,
-            script: FULL_NARRATION,
+            script: full_narration(exercise),
             review: true,
         }
     }
@@ -144,7 +174,10 @@ pub struct DemoTimeline {
 
 impl Default for DemoTimeline {
     fn default() -> Self {
-        Self::for_program(DemoProgram::resolve(DemoMode::Full).expect("full has a programme"))
+        Self::for_program(
+            DemoProgram::resolve(ExerciseId::GobletSquat, DemoMode::Full)
+                .expect("full has a programme"),
+        )
     }
 }
 
@@ -281,7 +314,8 @@ mod tests {
 
     #[test]
     fn the_full_strategy_plays_thirty_six_seconds_and_seven_lines() {
-        let program = DemoProgram::resolve(DemoMode::Full).expect("full programme");
+        let program =
+            DemoProgram::resolve(ExerciseId::GobletSquat, DemoMode::Full).expect("full programme");
         assert_eq!(program.kind(), DemoProgramKind::Full);
         assert_eq!(program.duration(), 36.0);
         assert_eq!(program.line_count(), 7);
@@ -291,7 +325,8 @@ mod tests {
 
     #[test]
     fn the_brief_strategy_plays_twelve_seconds_and_two_lines() {
-        let program = DemoProgram::resolve(DemoMode::Brief).expect("brief programme");
+        let program = DemoProgram::resolve(ExerciseId::GobletSquat, DemoMode::Brief)
+            .expect("brief programme");
         assert_eq!(program.kind(), DemoProgramKind::Brief);
         assert_eq!(program.duration(), 12.0);
         assert_eq!(program.line_count(), 2);
@@ -301,22 +336,40 @@ mod tests {
 
     #[test]
     fn the_skip_strategy_has_no_demonstration() {
-        assert!(DemoProgram::resolve(DemoMode::Skip).is_none());
+        assert!(DemoProgram::resolve(ExerciseId::GobletSquat, DemoMode::Skip).is_none());
+    }
+
+    #[test]
+    fn the_biceps_curl_resolves_its_own_seven_line_programme() {
+        let program = DemoProgram::resolve(ExerciseId::BicepsCurl, DemoMode::Full)
+            .expect("full curl programme");
+        assert_eq!(program.duration(), 36.0);
+        assert_eq!(program.line_count(), 7);
+        assert_eq!(program.script(), raiden_voice::BICEPS_CURL_FULL_NARRATION);
+        let brief = DemoProgram::resolve(ExerciseId::BicepsCurl, DemoMode::Brief)
+            .expect("brief curl programme");
+        assert_eq!(brief.line_count(), 2);
+        assert_eq!(brief.script(), raiden_voice::BICEPS_CURL_BRIEF_NARRATION);
+        assert_eq!(cycle_seconds(ExerciseId::BicepsCurl), 3.0);
+        assert!(
+            (DEMO_DURATION_SECONDS / cycle_seconds(ExerciseId::BicepsCurl) - 12.0).abs()
+                < f32::EPSILON
+        );
     }
 
     #[test]
     fn full_review_always_plays_the_full_script_and_never_changes_the_strategy() {
-        let review = DemoProgram::full_review();
+        let review = DemoProgram::full_review(ExerciseId::GobletSquat);
         assert_eq!(review.duration(), 36.0);
         assert_eq!(review.line_count(), 7);
         assert!(review.is_review());
         // The stored strategy is a read-only input: resolving it again after
         // a review still yields exactly what session.json says.
         assert_eq!(
-            DemoProgram::resolve(DemoMode::Brief).map(DemoProgram::kind),
+            DemoProgram::resolve(ExerciseId::GobletSquat, DemoMode::Brief).map(DemoProgram::kind),
             Some(DemoProgramKind::Brief)
         );
-        assert!(DemoProgram::resolve(DemoMode::Skip).is_none());
+        assert!(DemoProgram::resolve(ExerciseId::GobletSquat, DemoMode::Skip).is_none());
     }
 
     #[test]
@@ -371,12 +424,13 @@ mod tests {
     #[test]
     fn switching_programme_restarts_the_clock_at_normal_speed() {
         let mut timeline = DemoTimeline::for_program(
-            DemoProgram::resolve(DemoMode::Brief).expect("brief programme"),
+            DemoProgram::resolve(ExerciseId::GobletSquat, DemoMode::Brief)
+                .expect("brief programme"),
         );
         timeline.tick(Duration::from_secs(6));
         timeline.pause();
         timeline.set_rate(SLOW_MOTION_RATE);
-        timeline.restart_with(DemoProgram::full_review().duration());
+        timeline.restart_with(DemoProgram::full_review(ExerciseId::GobletSquat).duration());
         assert_eq!(timeline.duration(), 36.0);
         assert_eq!(timeline.elapsed(), 0.0);
         assert_eq!(timeline.rate(), 1.0);

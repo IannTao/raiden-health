@@ -1,0 +1,13 @@
+{
+  "name": "drift",
+  "description": "合成边界：沿用 standard 的真实关键点，在弯举阶段把上臂（肘与腕）向外平移约 0.30 个肩宽，用于验证上臂前移漂移指标。",
+  "synthetic": true,
+  "target_reps": 10,
+  "expected": {
+    "reps": 2,
+    "pauses": 0,
+    "amplitude": "complete",
+    "drift": "tendency",
+    "tempo": "steady"
+  }
+}

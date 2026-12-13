@@ -35,7 +35,7 @@ pub const MULTI_EXERCISE_UNSUPPORTED: &str =
     "多动作训练日尚未支持：本版一次只串联一个动作，完整串联会在后续版本开放。";
 /// Single-exercise days of an exercise without an analyzer are also parked.
 pub const EXERCISE_NOT_READY: &str =
-    "这个动作的跟练分析器还在准备中；本版可先用哑铃高脚杯深蹲开练。";
+    "这个动作的跟练分析器还在准备中；本版可先用哑铃高脚杯深蹲或哑铃弯举开练。";
 /// Home card alternative to the plan day.
 pub const SWITCH_TO_QUICK_START: &str = "改为快速单动作";
 /// Home card way back from the quick-start override.
@@ -407,7 +407,17 @@ mod tests {
                 10,
                 60
             ))),
-            Some(DayStartBlock::ExerciseUnavailable(ExerciseId::BicepsCurl))
+            None,
+            "#40 makes a single-exercise curl day startable"
+        );
+        assert_eq!(
+            day_start_block(&PlanDay::single(PlanExercise::new(
+                ExerciseId::ReverseLunge,
+                3,
+                10,
+                60
+            ))),
+            Some(DayStartBlock::ExerciseUnavailable(ExerciseId::ReverseLunge))
         );
         let multi = PlanDay::new(vec![
             PlanExercise::new(ExerciseId::GobletSquat, 3, 10, 60),

@@ -1,0 +1,13 @@
+{
+  "name": "fast",
+  "description": "合成边界：与 standard 相同的真实关键点，把时间戳压缩为 17 ms/帧（约 4 倍速），用于验证节奏过快指标。",
+  "synthetic": true,
+  "target_reps": 10,
+  "expected": {
+    "reps": 2,
+    "pauses": 0,
+    "amplitude": "complete",
+    "drift": "stable",
+    "tempo": "fast"
+  }
+}

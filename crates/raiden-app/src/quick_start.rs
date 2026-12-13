@@ -158,7 +158,7 @@ impl QuickStart {
         if self.can_start() {
             None
         } else {
-            Some("这个动作的跟练分析器还在准备中；本版可先用哑铃高脚杯深蹲开练。")
+            Some("这个动作的跟练分析器还在准备中；本版可先用哑铃高脚杯深蹲或哑铃弯举开练。")
         }
     }
 }
@@ -277,10 +277,11 @@ mod tests {
     #[test]
     fn only_exercises_with_an_analyzer_are_startable() {
         assert!(quick(ExerciseId::GobletSquat).can_start());
+        assert!(quick(ExerciseId::BicepsCurl).can_start());
+        assert!(quick(ExerciseId::BicepsCurl).start_block_reason().is_none());
         for exercise in [
             ExerciseId::ReverseLunge,
             ExerciseId::StandingPress,
-            ExerciseId::BicepsCurl,
             ExerciseId::LateralRaise,
         ] {
             let start = quick(exercise);

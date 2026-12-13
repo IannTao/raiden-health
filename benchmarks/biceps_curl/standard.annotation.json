@@ -1,0 +1,13 @@
+{
+  "name": "standard",
+  "description": "CDC Growing Stronger 公共领域原始视频中的一段完整双臂弯举循环（两次完整行程），裁切到单人画面，15 FPS。",
+  "synthetic": false,
+  "target_reps": 10,
+  "expected": {
+    "reps": 2,
+    "pauses": 0,
+    "amplitude": "complete",
+    "drift": "stable",
+    "tempo": "steady"
+  }
+}

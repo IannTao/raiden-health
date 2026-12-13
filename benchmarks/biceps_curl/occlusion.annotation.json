@@ -1,0 +1,13 @@
+{
+  "name": "occlusion",
+  "description": "合成边界：沿用 standard 的真实关键点，在最开始约 2.53 秒里清空关键点，用于验证丢帧超过 2 秒只发一条站位引导并暂停计数。",
+  "synthetic": true,
+  "target_reps": 10,
+  "expected": {
+    "reps": 2,
+    "pauses": 1,
+    "amplitude": "complete",
+    "drift": "stable",
+    "tempo": "steady"
+  }
+}

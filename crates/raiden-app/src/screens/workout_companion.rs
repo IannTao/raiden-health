@@ -296,7 +296,8 @@ fn tick_companion(
         && rig.0.bound_count() > 0
     {
         let tempo = runtime.window().tempo();
-        rig.0.animate_with_cycle(
+        rig.0.animate_exercise(
+            state.exercise_id(),
             tempo.phase_seconds(),
             tempo.cycle_seconds(),
             avatar.pose_arms,

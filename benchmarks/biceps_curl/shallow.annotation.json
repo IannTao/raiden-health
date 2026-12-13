@@ -1,0 +1,13 @@
+{
+  "name": "shallow",
+  "description": "合成边界：沿用 standard 的真实关键点，把前臂弯曲范围收窄到肘角约 100°，用于验证幅度不足只记为未计数尝试。",
+  "synthetic": true,
+  "target_reps": 10,
+  "expected": {
+    "reps": 0,
+    "pauses": 0,
+    "amplitude": "incomplete",
+    "drift": "stable",
+    "tempo": "steady"
+  }
+}

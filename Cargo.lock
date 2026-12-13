@@ -5208,6 +5208,9 @@ dependencies = [
 [[package]]
 name = "raiden-cue"
 version = "0.1.0"
+dependencies = [
+ "raiden-exercise",
+]
 
 [[package]]
 name = "raiden-domain"

@@ -513,9 +513,13 @@ fn spawn_trend_card(
                     ));
                     spawn_sparkline(row, &trend.points, index);
                     if index == 2 {
+                        let (first_phase, second_phase) = match exercise {
+                            raiden_exercise::ExerciseId::BicepsCurl => ("弯举", "下放"),
+                            _ => ("下放", "起身"),
+                        };
                         row.spawn(ui::text(
                             format!(
-                                "平均下放 {:.1} 秒 · 起身 {:.1} 秒",
+                                "平均{first_phase} {:.1} 秒 · {second_phase} {:.1} 秒",
                                 trend.averages.average_phase_seconds[0],
                                 trend.averages.average_phase_seconds[1]
                             ),

@@ -56,7 +56,7 @@ fn setup(
     };
     let write = summary.write.unwrap_or(HistoryWrite::Failed);
     let demo_only = record.mode() == RecordMode::DemoOnly;
-    let spec = raiden_exercise::ExerciseId::GobletSquat.spec();
+    let spec = record.exercise_id().spec();
     let session_trend = record.trend(spec);
     let history_summary = history.0.summary(spec);
 
@@ -468,7 +468,31 @@ fn spawn_metric_row(
     // Titles and trend lines come from the exercise spec (goblet labels and
     // phrases are unchanged); values are the generic metric ratios in spec
     // order, with the goblet phase averages for the tempo card.
-    let spec = raiden_exercise::ExerciseId::GobletSquat.spec();
+    let exercise = record.exercise_id();
+    let spec = exercise.spec();
+    let (first_phase, second_phase) = match exercise {
+        raiden_exercise::ExerciseId::BicepsCurl => ("弯举", "下放"),
+        _ => ("下放", "起身"),
+    };
+    let (amplitude_line, alignment_line) = match exercise {
+        raiden_exercise::ExerciseId::BicepsCurl => (
+            format!(
+                "{:.0}% 的有效次数弯举幅度比较完整",
+                aggregate.values[0] * 100.0
+            ),
+            format!(
+                "{:.0}% 的有效次数出现上臂前移倾向",
+                aggregate.values[1] * 100.0
+            ),
+        ),
+        _ => (
+            format!("{:.0}% 的有效次数下蹲比较充分", aggregate.values[0] * 100.0),
+            format!(
+                "{:.0}% 的有效次数出现向内靠拢倾向",
+                aggregate.values[1] * 100.0
+            ),
+        ),
+    };
     parent
         .spawn(Node {
             width: percent(100),
@@ -481,23 +505,20 @@ fn spawn_metric_row(
             spawn_metric_card(
                 row,
                 spec.metrics[0].name,
-                &format!("{:.0}% 的有效次数下蹲比较充分", aggregate.values[0] * 100.0),
+                &amplitude_line,
                 &trend.text_for(spec, 0),
             );
             spawn_metric_card(
                 row,
                 spec.metrics[1].name,
-                &format!(
-                    "{:.0}% 的有效次数出现向内靠拢倾向",
-                    aggregate.values[1] * 100.0
-                ),
+                &alignment_line,
                 &trend.text_for(spec, 1),
             );
             spawn_metric_card(
                 row,
                 spec.metrics[2].name,
                 &format!(
-                    "下放平均 {:.1} 秒 · 起身平均 {:.1} 秒 · 偏快 {:.0}%",
+                    "{first_phase}平均 {:.1} 秒 · {second_phase}平均 {:.1} 秒 · 偏快 {:.0}%",
                     aggregate.average_phase_seconds[0],
                     aggregate.average_phase_seconds[1],
                     aggregate.values[2] * 100.0
