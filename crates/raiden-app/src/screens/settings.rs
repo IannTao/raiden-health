@@ -22,7 +22,7 @@ use raiden_exercise::DemoMode;
 
 use crate::safety_copy::SAFETY_CLAUSES;
 use crate::screens::{
-    NavSection, Screen, SettingsSection, settings_avatar, settings_camera, shell,
+    NavSection, Screen, SettingsSection, settings_avatar, settings_camera, settings_voice, shell,
 };
 use crate::session::{
     AppSession, ConfigNotice, INTER_EXERCISE_REST_MAX, INTER_EXERCISE_REST_MIN,
@@ -44,7 +44,6 @@ const DEMO_HINT: &str = "完整示范约 36 秒；精简示范保留核心要点
 const OFFLINE_PROMISE: &str =
     "应用 100% 离线运行：不联网、不需要账号，偏好、训练记录与安全确认只保存在本机。";
 const READ_ONLY_SAFETY_NOTE: &str = "这里只回看条款，不会改变上次的确认状态。";
-const PLACEHOLDER_HINT: &str = "本次先交付训练偏好、界面与安全关于；这一分组会在后续版本补齐。";
 const SHORTCUTS: [(&str, &str); 2] = [("Space", "暂停 / 继续"), ("Esc", "结束 / 跳过")];
 
 #[derive(Component, Clone, Copy, PartialEq, Eq)]
@@ -276,9 +275,9 @@ fn spawn_group(
                 SettingsSection::Training => spawn_training(panel, session),
                 SettingsSection::Avatar => settings_avatar::spawn(panel, session),
                 SettingsSection::Camera => settings_camera::spawn(panel, session),
+                SettingsSection::Voice => settings_voice::spawn(panel, session),
                 SettingsSection::Interface => spawn_interface(panel, session),
                 SettingsSection::Safety => spawn_safety(panel, session),
-                SettingsSection::Voice => spawn_placeholder(panel),
             }
         });
 }
@@ -391,11 +390,6 @@ fn spawn_interface(panel: &mut ChildSpawnerCommands<'_>, session: &AppSession) {
         13.0,
         theme::TEXT_FAINT,
     ));
-}
-
-fn spawn_placeholder(panel: &mut ChildSpawnerCommands<'_>) {
-    panel.spawn(ui::text("即将上线", 14.0, theme::ACCENT));
-    panel.spawn(ui::paragraph(PLACEHOLDER_HINT, 14.5, theme::TEXT_MUTED));
 }
 
 fn spawn_safety(panel: &mut ChildSpawnerCommands<'_>, session: &AppSession) {
@@ -1032,13 +1026,8 @@ mod tests {
     #[test]
     fn settings_copy_avoids_absolute_and_medical_wording() {
         let banned = ["标准", "错误", "不达标", "诊断", "治疗", "处方"];
-        let mut notes: Vec<&str> = vec![
-            SAVE_HINT,
-            DEMO_HINT,
-            OFFLINE_PROMISE,
-            READ_ONLY_SAFETY_NOTE,
-            PLACEHOLDER_HINT,
-        ];
+        let mut notes: Vec<&str> =
+            vec![SAVE_HINT, DEMO_HINT, OFFLINE_PROMISE, READ_ONLY_SAFETY_NOTE];
         for section in SettingsSection::ALL {
             notes.push(section.label());
             notes.push(section.subtitle());

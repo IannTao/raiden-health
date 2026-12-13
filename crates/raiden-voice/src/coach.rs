@@ -1,5 +1,7 @@
 //! Voice-coach engine boundary and cue vocabulary.
 
+use crate::settings::SpeechProfile;
+
 /// Monotonic identifier for one spoken cue.
 ///
 /// The identifier lets the app ignore a late synthesis result or a stale
@@ -30,11 +32,16 @@ impl CueId {
 pub use raiden_cue::SpeechPriority as CuePriority;
 
 /// One piece of text the coach may speak.
-#[derive(Debug, Clone, PartialEq, Eq)]
+///
+/// The profile travels with the cue so every backend applies the same volume
+/// and rate, and a recording stub can prove the settings reached the audio
+/// path without an audio device (#37).
+#[derive(Debug, Clone, PartialEq)]
 pub struct SpeechCue {
     pub id: CueId,
     pub text: String,
     pub priority: CuePriority,
+    profile: SpeechProfile,
 }
 
 impl SpeechCue {
@@ -43,7 +50,19 @@ impl SpeechCue {
             id,
             text: text.into(),
             priority,
+            profile: SpeechProfile::default(),
         }
+    }
+
+    /// Rate and volume to apply to this cue.
+    pub fn profile(&self) -> SpeechProfile {
+        self.profile
+    }
+
+    /// Stamps the user's current rate and volume on the cue.
+    pub fn with_profile(mut self, profile: SpeechProfile) -> Self {
+        self.profile = SpeechProfile::new(profile.rate, profile.volume);
+        self
     }
 }
 

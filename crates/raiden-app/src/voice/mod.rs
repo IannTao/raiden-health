@@ -1,23 +1,28 @@
 //! Offline voice-coach wiring for the Bevy desktop app.
 //!
-//! Pure decisions (mute, drop, preempt, stop) live in `raiden-voice`. This
-//! module owns the two real backends and the Bevy audio pipeline:
+//! Pure decisions (mute, drop, preempt, stop, category gates, rate/volume)
+//! live in `raiden-voice`. This module owns the two real backends, engine
+//! selection, and the Bevy audio pipeline:
 //!
-//! - `sherpa` synthesises PCM on a background thread from the bundled
-//!   sherpa-onnx model; `pcm` normalises it to 48 kHz stereo WAV and Bevy's
-//!   `AudioSource`/rodio plays it.
-//! - `sapi` uses the offline Chinese Windows system voice when the model is
-//!   missing or fails to initialise.
+//! - `sherpa` synthesises PCM on a background thread from the configured
+//!   sherpa-onnx VITS model; `pcm` normalises it to 48 kHz stereo WAV and
+//!   Bevy's `AudioSource`/rodio plays it.
+//! - `sapi` uses the offline Chinese Windows system voice when no model is
+//!   available or when the model fails.
 //!
 //! The demo calls [`CueArbiter::submit`] through [`VoiceRuntime`]; it has no
 //! queue, and muting/skipping despawns the active `AudioPlayer` in the same
-//! frame.
+//! frame. Since #37 the runtime also mirrors the persisted `voice` partition:
+//! global mute, volume, rate tier, the four category switches and the local
+//! VITS directory are applied from [`AppSession`] without a restart.
 
 mod engine;
 mod sapi;
+mod settings;
 mod sherpa;
 
 pub use engine::VoiceEngineKind;
+pub use settings::{VoicePreferences, apply_to, speech_rate, store_rate};
 
 use bevy::audio::{AudioPlayer, AudioSource, PlaybackSettings, Volume};
 use bevy::picking::events::PointerClick;
@@ -29,21 +34,48 @@ use raiden_voice::{
     CueArbiter, CueId, CuePriority, DemoNarration, NarrationLine, StopReason, SubmitOutcome,
 };
 use std::collections::HashMap;
+use std::path::Path;
 use std::time::Instant;
 
 use crate::avatar::{DemoClock, DemoProgramState, DemoStatus, demo::DemoOutcome};
 use crate::screens::Screen;
+use crate::session::{AppSession, SaveStatus, SessionStoreResource, persist};
 use crate::{theme, ui};
 use engine::VoiceEngine;
 use sherpa::WorkerEvent;
 
-const VOICE_VOLUME: f32 = 0.92;
 /// Small grace period after the WAV duration before releasing "speaking".
 const PLAYBACK_GRACE_SECONDS: f32 = 0.08;
 /// Do not read a coaching tip that is already this late (for example while the
 /// model is still loading); wait for the next line instead of replaying stale
 /// advice.
 const MAX_NARRATION_LATENESS_SECONDS: f32 = 2.0;
+
+/// Text spoken by the settings-page 试听 button.
+pub const PREVIEW_SENTENCE: &str = "我是你的语音教练，接下来的动作提示都会用这个音量与语速。";
+
+/// What the 试听 button should do right now.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PreviewDecision {
+    /// Play one sentence.
+    Play,
+    /// Global mute is on; asking the user to unmute first is clearer than
+    /// playing a sound the app said it would not make.
+    Muted,
+    /// No backend is ready; the button explains the text-only mode instead.
+    Unavailable,
+}
+
+/// Pure 试听 gate so the three states are testable without a device.
+pub const fn preview_decision(ready: bool, muted: bool) -> PreviewDecision {
+    if !ready {
+        PreviewDecision::Unavailable
+    } else if muted {
+        PreviewDecision::Muted
+    } else {
+        PreviewDecision::Play
+    }
+}
 
 #[derive(Component)]
 pub struct MuteButtonLabel;
@@ -73,11 +105,14 @@ pub struct VoiceRuntime {
     notice: Option<String>,
     live_detections: HashMap<CueId, (Instant, LiveIssue)>,
     last_live_latency_ms: Option<f32>,
+    /// Model directory this engine was built from (`None` = packaged model).
+    model_dir: Option<String>,
 }
 
 impl VoiceRuntime {
-    fn new() -> Self {
-        let (engine, events) = VoiceEngine::bootstrap();
+    fn new_with_model_dir(model_dir: Option<String>) -> Self {
+        let path = model_dir.as_deref().map(Path::new);
+        let (engine, events) = VoiceEngine::bootstrap(path);
         Self {
             arbiter: CueArbiter::new(engine),
             narration: DemoNarration::default(),
@@ -86,6 +121,7 @@ impl VoiceRuntime {
             notice: None,
             live_detections: HashMap::new(),
             last_live_latency_ms: None,
+            model_dir,
         }
     }
 
@@ -131,11 +167,72 @@ impl VoiceRuntime {
         self.arbiter.coach().kind()
     }
 
+    /// Chinese explanation of the active engine (or why it fell back).
+    pub fn engine_detail(&self) -> &str {
+        self.arbiter.coach().detail()
+    }
+
+    /// Directory the active neural engine was built from, if any.
+    pub fn engine_model_dir(&self) -> Option<&str> {
+        self.arbiter.coach().model_dir()
+    }
+
+    /// Applies the persisted voice settings to the live arbiter (#37).
+    ///
+    /// Muting takes effect immediately (the caller despawns the active audio
+    /// entity through the returned flag); volume, rate and the four category
+    /// switches apply to the next cue.
+    pub fn apply_preferences(&mut self, preferences: &VoicePreferences, commands: &mut Commands) {
+        if apply_to(&mut self.arbiter, preferences) {
+            self.stop_playback(commands);
+        }
+    }
+
+    /// Whether the persisted model directory differs from the engine in use.
+    pub fn needs_engine_reload(&self, preferences: &VoicePreferences) -> bool {
+        self.model_dir != preferences.vits_dir
+    }
+
+    /// Rebuilds the engine from `dir` (or the packaged model when `None`).
+    ///
+    /// The current sentence is stopped first; mute, category gates and the
+    /// rate/volume profile are kept by the arbiter. A failure lands on the
+    /// documented system-voice / plain-text fallback and never blocks training.
+    pub fn reload_engine(&mut self, dir: Option<String>, commands: &mut Commands) {
+        self.stop(StopReason::EngineFallback);
+        self.stop_playback(commands);
+        let (engine, events) = VoiceEngine::bootstrap(dir.as_deref().map(Path::new));
+        self.arbiter.replace_coach(engine);
+        self.events = events;
+        self.model_dir = dir;
+        self.notice = None;
+        info!("语音引擎已按设置重建：{}", self.engine_kind().label());
+    }
+
+    /// Plays the settings-page 试听 sentence.
+    ///
+    /// Returns the pure decision so the button can explain mute / text-only
+    /// mode instead of silently doing nothing.
+    pub fn preview(&mut self, text: &str, commands: &mut Commands) -> PreviewDecision {
+        let decision = preview_decision(self.is_ready(), self.is_muted());
+        if decision != PreviewDecision::Play {
+            return decision;
+        }
+        // The preview is the only sound while it plays: an in-progress cue is
+        // stopped first, and any later real cue preempts the preview.
+        self.stop_playback(commands);
+        if self.arbiter.speak_preview(text).is_none() {
+            return PreviewDecision::Muted;
+        }
+        self.notice = None;
+        decision
+    }
+
     pub fn status_label(&self) -> String {
         let kind = self.engine_kind();
         let mut label = match kind {
             VoiceEngineKind::Neural { sample_rate } => {
-                format!("离线语音 · 神经网络 {} Hz", sample_rate)
+                format!("{} {sample_rate} Hz", kind.label())
             }
             _ => kind.label().to_string(),
         };
@@ -154,6 +251,16 @@ impl VoiceRuntime {
         let muted = self.arbiter.toggle_muted();
         info!("全局静音：{}", if muted { "开" } else { "关" });
         muted
+    }
+
+    /// Applies an explicit mute state (settings page) and stops the current
+    /// playback immediately when muting.
+    pub fn set_muted(&mut self, muted: bool, commands: &mut Commands) {
+        self.arbiter.set_muted(muted);
+        if muted {
+            self.stop_playback(commands);
+        }
+        info!("全局静音：{}", if muted { "开" } else { "关" });
     }
 
     /// Immediately stops the current utterance but keeps the caption on
@@ -288,10 +395,11 @@ impl VoiceRuntime {
         self.notice = None;
 
         let handle = audio_sources.add(AudioSource { bytes: wav });
+        let volume = self.arbiter.profile().volume;
         let entity = commands
             .spawn((
                 AudioPlayer::new(handle),
-                PlaybackSettings::DESPAWN.with_volume(Volume::Linear(VOICE_VOLUME)),
+                PlaybackSettings::DESPAWN.with_volume(Volume::Linear(volume)),
                 VoicePlayback,
             ))
             .id();
@@ -363,11 +471,19 @@ impl VoiceRuntime {
 }
 
 pub fn plugin(app: &mut App) {
-    app.insert_resource(VoiceRuntime::new())
+    // The stored model directory is known before the first frame, so the
+    // runtime can start on the user's choice instead of loading the packaged
+    // model and switching a frame later.
+    let model_dir = app
+        .world()
+        .get_resource::<AppSession>()
+        .and_then(|session| session.vits_dir().map(str::to_string));
+    app.insert_resource(VoiceRuntime::new_with_model_dir(model_dir))
         .add_systems(Startup, log_voice_startup)
         .add_systems(
             Update,
             (
+                sync_voice_preferences,
                 tick_narration,
                 poll_engine_events,
                 poll_system_voice,
@@ -381,19 +497,36 @@ pub fn plugin(app: &mut App) {
         .add_systems(OnExit(Screen::Demonstration), end_narration);
 }
 
+/// Mirrors the persisted `voice` partition onto the live runtime (#37).
+///
+/// Runs on every screen, not just the settings page: a change written there
+/// must apply to the next spoken cue wherever the user goes, and muting must
+/// be able to stop the current sentence.
+fn sync_voice_preferences(
+    session: Res<AppSession>,
+    mut voice: ResMut<VoiceRuntime>,
+    mut commands: Commands,
+) {
+    if !session.is_changed() {
+        return;
+    }
+    let preferences = VoicePreferences::from_store(&session.voice_settings());
+    voice.apply_preferences(&preferences, &mut commands);
+    if voice.needs_engine_reload(&preferences) {
+        voice.reload_engine(preferences.vits_dir.clone(), &mut commands);
+    }
+}
+
 fn log_voice_startup(voice: Res<VoiceRuntime>) {
     let kind = voice.engine_kind();
     match kind {
-        VoiceEngineKind::Initializing => info!("离线语音：正在后台加载内置神经网络模型"),
-        VoiceEngineKind::Neural { .. } => info!("离线语音：神经网络"),
+        VoiceEngineKind::Initializing => info!("离线语音：正在后台加载本地 VITS 模型"),
+        VoiceEngineKind::Neural { .. } => info!("离线语音：本地 VITS"),
         VoiceEngineKind::System => {
-            info!(
-                "离线语音：系统中文语音（{}）",
-                voice.arbiter.coach().detail()
-            )
+            info!("离线语音：系统中文语音兜底（{}）", voice.engine_detail())
         }
         VoiceEngineKind::Unavailable => {
-            warn!("离线语音不可用：{}", voice.arbiter.coach().detail())
+            warn!("离线语音不可用：{}", voice.engine_detail())
         }
     }
 }
@@ -515,6 +648,9 @@ fn sync_voice_status(
 }
 
 /// Compact global mute button. Used on both the home and demonstration screens.
+///
+/// The new state is written through the same `persist` path as every other
+/// setting, so the global mute survives a restart (#37).
 pub fn mute_button() -> impl Bundle {
     (
         ui::button_marked(
@@ -525,10 +661,17 @@ pub fn mute_button() -> impl Bundle {
             MuteButtonLabel,
         ),
         observe(
-            |_: On<PointerClick>, mut voice: ResMut<VoiceRuntime>, mut commands: Commands| {
+            |_: On<PointerClick>,
+             mut voice: ResMut<VoiceRuntime>,
+             mut commands: Commands,
+             mut session: ResMut<AppSession>,
+             store: Res<SessionStoreResource>,
+             mut status: ResMut<SaveStatus>| {
                 if voice.toggle_muted() {
                     voice.stop_playback(&mut commands);
                 }
+                session.set_voice_muted(voice.is_muted());
+                persist(&session, &store, &mut status);
             },
         ),
     )
@@ -552,6 +695,35 @@ mod tests {
 
     #[derive(Resource, Default)]
     struct MuteRequest(bool);
+
+    #[test]
+    fn the_preview_button_explains_mute_and_text_only_mode() {
+        assert_eq!(preview_decision(true, false), PreviewDecision::Play);
+        assert_eq!(
+            preview_decision(true, true),
+            PreviewDecision::Muted,
+            "global mute wins over a ready backend"
+        );
+        assert_eq!(
+            preview_decision(false, false),
+            PreviewDecision::Unavailable,
+            "plain-text mode never pretends to play"
+        );
+        assert_eq!(preview_decision(false, true), PreviewDecision::Unavailable);
+    }
+
+    #[test]
+    fn the_preview_sentence_is_gentle_and_uses_the_settings_vocabulary() {
+        assert!(!PREVIEW_SENTENCE.trim().is_empty());
+        for word in ["错误", "不达标", "诊断", "治疗", "处方", "告警"] {
+            assert!(
+                !PREVIEW_SENTENCE.contains(word),
+                "{PREVIEW_SENTENCE:?} contains {word}"
+            );
+        }
+        assert!(PREVIEW_SENTENCE.contains("音量"));
+        assert!(PREVIEW_SENTENCE.contains("语速"));
+    }
 
     fn apply_mute(
         mut request: ResMut<MuteRequest>,
@@ -588,7 +760,7 @@ mod tests {
     #[test]
     #[ignore = "loads and synthesises with the bundled neural model; no audio device"]
     fn live_cue_audio_ready_latency_is_below_500ms() {
-        let (engine, events) = VoiceEngine::bootstrap();
+        let (engine, events) = VoiceEngine::bootstrap(None);
         let events = events.expect("the bundled neural model should be present");
 
         let ready_deadline = Instant::now() + Duration::from_secs(20);
@@ -643,7 +815,7 @@ mod tests {
             AssetPlugin::default(),
             AudioPlugin::default(),
         ))
-        .insert_resource(VoiceRuntime::new())
+        .insert_resource(VoiceRuntime::new_with_model_dir(None))
         .init_resource::<MuteRequest>()
         .add_systems(
             Update,

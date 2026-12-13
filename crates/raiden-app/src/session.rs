@@ -5,8 +5,9 @@ use raiden_domain::{GateError, SafetyGate};
 use raiden_exercise::{DemoMode, ExerciseId};
 use raiden_store::{
     CachedAvatar, LoadStatus, MAX_CACHED_AVATARS, SAFETY_POLICY_VERSION, SessionSnapshot,
-    SessionStore, UiSettings,
+    SessionStore, UiSettings, VoiceRate, VoiceSettings,
 };
+use raiden_voice::VoiceGates;
 
 use crate::quick_start::QuickStart;
 use crate::screens::Screen;
@@ -391,6 +392,84 @@ impl AppSession {
             acknowledged_version: self.partitions.safety.acknowledged_version,
             policy_version: self.partitions.safety.policy_version,
         }
+    }
+
+    /// Voice-coach settings restored from `session.json` (`voice` partition).
+    ///
+    /// The settings page edits this partition; [`crate::voice::VoiceRuntime`]
+    /// consumes the same snapshot so persisted values and live speech cannot
+    /// drift apart (#37).
+    pub fn voice_settings(&self) -> VoiceSettings {
+        self.partitions.voice.clone()
+    }
+
+    /// Whether the voice coach is globally muted.
+    pub fn voice_muted(&self) -> bool {
+        self.partitions.voice.muted
+    }
+
+    /// Replaces the global mute switch. Muting also stops the current
+    /// utterance through [`crate::voice::VoiceRuntime`].
+    pub fn set_voice_muted(&mut self, muted: bool) {
+        self.partitions.voice.muted = muted;
+    }
+
+    /// Playback volume in `0.0..=1.0`.
+    pub fn voice_volume(&self) -> f32 {
+        self.partitions.voice.volume
+    }
+
+    /// Replaces the playback volume, clamped into the supported range.
+    pub fn set_voice_volume(&mut self, volume: f32) {
+        self.partitions.voice.volume = if volume.is_finite() {
+            volume.clamp(0.0, 1.0)
+        } else {
+            VoiceSettings::default().volume
+        };
+    }
+
+    /// Speaking-rate tier (`慢 / 标准 / 略快`).
+    pub fn voice_rate(&self) -> VoiceRate {
+        self.partitions.voice.rate
+    }
+
+    /// Replaces the speaking-rate tier.
+    pub fn set_voice_rate(&mut self, rate: VoiceRate) {
+        self.partitions.voice.rate = rate;
+    }
+
+    /// The four independent category switches, in the arbiter's vocabulary.
+    pub fn voice_gates(&self) -> VoiceGates {
+        let voice = &self.partitions.voice;
+        VoiceGates {
+            demo_narration: voice.demo_voice,
+            live_cue: voice.live_cue_voice,
+            rep_count: voice.rep_count_voice,
+            rest_reminder: voice.rest_voice,
+        }
+    }
+
+    /// Replaces all four category switches at once (the settings page toggles
+    /// one at a time via [`VoiceGates::with`]).
+    pub fn set_voice_gates(&mut self, gates: VoiceGates) {
+        let voice = &mut self.partitions.voice;
+        voice.demo_voice = gates.demo_narration;
+        voice.live_cue_voice = gates.live_cue;
+        voice.rep_count_voice = gates.rep_count;
+        voice.rest_voice = gates.rest_reminder;
+    }
+
+    /// The local VITS model directory chosen in the settings page, if any.
+    pub fn vits_dir(&self) -> Option<&str> {
+        self.partitions.voice.vits_dir.as_deref()
+    }
+
+    /// Remembers (or clears with `None`) the local VITS model directory.
+    /// Empty or whitespace-only paths clear the choice.
+    pub fn set_vits_dir(&mut self, dir: Option<String>) {
+        self.partitions.voice.vits_dir = dir
+            .map(|dir| dir.trim().to_string())
+            .filter(|dir| !dir.is_empty());
     }
 
     /// Whether the FPS / latency debug line is shown

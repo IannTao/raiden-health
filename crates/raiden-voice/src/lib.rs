@@ -24,8 +24,9 @@ mod arbiter;
 mod coach;
 mod narration;
 mod recording;
+pub mod settings;
 
-pub use arbiter::{CueArbiter, DropReason, StopReason, SubmitOutcome};
+pub use arbiter::{CueArbiter, DropReason, PREVIEW_CUE_ID, StopReason, SubmitOutcome};
 pub use coach::{CueId, CuePriority, SpeechCue, VoiceCoach};
 pub use narration::{
     BRIEF_DEMO_DURATION_SECONDS, BRIEF_NARRATION, DEMO_DURATION_SECONDS, DEMO_NARRATION,
@@ -33,3 +34,4 @@ pub use narration::{
 };
 pub use raiden_cue::SpeechPriority;
 pub use recording::{CoachCall, RecordingCoach};
+pub use settings::{CueCategory, SpeechProfile, SpeechRate, VoiceGates};
