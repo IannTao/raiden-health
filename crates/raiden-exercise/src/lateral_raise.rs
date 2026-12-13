@@ -527,7 +527,7 @@ impl LateralRaiseAnalyzer {
         let shrug = if reps == 0 {
             "本组还没有足够数据观察肩部位置；抬臂时让肩膀保持放松就好。".to_string()
         } else if shrugged == 0 {
-            "抬臂时肩膀整体比较放松，没有明显向耳朵靠拢的倾向。".to_string()
+            "抬臂时没有观察到明显的耸肩倾向，继续保持肩膀放松。".to_string()
         } else {
             format!("本组有 {shrugged} 次抬臂时肩膀稍微向耳朵靠拢，可以留意让肩膀保持放松。")
         };
