@@ -153,6 +153,24 @@ impl AppSession {
         self.gate
     }
 
+    /// Whether the one-time device check still has to be shown (#38).
+    ///
+    /// It is only considered *after* the gate passes; [`initial_screen`] and
+    /// [`screen_after_gate`] are the only two places that consult it, so a
+    /// stale safety acknowledgement can never be skipped by the wizard.
+    pub fn needs_onboarding(&self) -> bool {
+        self.partitions.onboarding.is_first_run()
+    }
+
+    /// Records that the device check was finished **or** skipped.
+    ///
+    /// The wizard is an orientation, not a gate: both exits write the same
+    /// `onboarding.done` marker, so it never appears again unless the user
+    /// restores factory defaults. Callers persist right after this.
+    pub fn finish_onboarding(&mut self) {
+        self.partitions.onboarding.done = true;
+    }
+
     pub fn quick_start(&self) -> QuickStart {
         self.quick_start
     }
@@ -586,11 +604,27 @@ pub fn persist(session: &AppSession, store: &SessionStoreResource, status: &mut 
 }
 
 /// The screen shown immediately after startup.
+///
+/// Order matters: the gate first (including a stale acknowledgement that must
+/// be confirmed again), then the one-time device check, then the shell.
 pub fn initial_screen(session: &AppSession) -> Screen {
-    if session.can_start_workout() {
-        Screen::Home
-    } else {
+    if !session.can_start_workout() {
         Screen::SafetyGate
+    } else if session.needs_onboarding() {
+        Screen::Onboarding
+    } else {
+        Screen::Home
+    }
+}
+
+/// The destination of a successful gate confirmation: the device check on a
+/// first pass, the shell for a returning user (including a re-acknowledgement
+/// after a policy bump).
+pub fn screen_after_gate(session: &AppSession) -> Screen {
+    if session.needs_onboarding() {
+        Screen::Onboarding
+    } else {
+        Screen::Home
     }
 }
 
@@ -621,12 +655,85 @@ mod tests {
     }
 
     #[test]
-    fn a_restored_acknowledgement_opens_the_home_screen() {
+    fn a_first_run_confirmation_opens_the_device_check_before_the_shell() {
         let session =
             AppSession::from_snapshot(SessionSnapshot::new(true, WorkoutPreferences::default()));
-        assert_eq!(initial_screen(&session), Screen::Home);
         assert!(session.can_start_workout());
+        assert!(session.needs_onboarding(), "no marker yet");
+        assert_eq!(initial_screen(&session), Screen::Onboarding);
+        assert_eq!(screen_after_gate(&session), Screen::Onboarding);
         assert!(!session.needs_reacknowledgement());
+    }
+
+    fn returning_snapshot() -> SessionSnapshot {
+        let mut snapshot = SessionSnapshot::new(true, WorkoutPreferences::default());
+        snapshot.onboarding.done = true;
+        snapshot
+    }
+
+    #[test]
+    fn a_returning_user_with_the_marker_goes_straight_home() {
+        let session = AppSession::from_snapshot(returning_snapshot());
+        assert!(!session.needs_onboarding());
+        assert_eq!(initial_screen(&session), Screen::Home);
+        assert_eq!(screen_after_gate(&session), Screen::Home);
+    }
+
+    #[test]
+    fn finishing_the_device_check_opens_the_shell_and_survives_a_store_rebuild() {
+        let directory = tempdir().unwrap();
+        let path = directory.path().join("session.json");
+        let store = SessionStore::new(&path);
+
+        let mut session =
+            AppSession::from_snapshot(SessionSnapshot::new(true, WorkoutPreferences::default()));
+        assert_eq!(initial_screen(&session), Screen::Onboarding);
+        session.finish_onboarding();
+        let mut status = SaveStatus::Idle;
+        persist(&session, &SessionStoreResource(store.clone()), &mut status);
+        assert_eq!(status, SaveStatus::Saved);
+        assert_eq!(initial_screen(&session), Screen::Home);
+
+        let restarted = AppSession::from_snapshot(SessionStore::new(&path).load().session);
+        assert!(!restarted.needs_onboarding());
+        assert_eq!(initial_screen(&restarted), Screen::Home);
+    }
+
+    #[test]
+    fn skipping_the_device_check_writes_the_same_marker() {
+        let directory = tempdir().unwrap();
+        let path = directory.path().join("session.json");
+        let store = SessionStore::new(&path);
+
+        // 「稍后跳过」 calls the same `finish_onboarding` as the last step.
+        let mut session =
+            AppSession::from_snapshot(SessionSnapshot::new(true, WorkoutPreferences::default()));
+        session.finish_onboarding();
+        let mut status = SaveStatus::Idle;
+        persist(&session, &SessionStoreResource(store.clone()), &mut status);
+
+        let restarted = AppSession::from_snapshot(SessionStore::new(&path).load().session);
+        assert!(!restarted.needs_onboarding());
+        assert_eq!(initial_screen(&restarted), Screen::Home);
+    }
+
+    #[test]
+    fn a_stale_acknowledgement_still_shows_the_gate_before_the_device_check() {
+        let session = AppSession::from_snapshot(snapshot_with_version(0));
+        assert!(session.needs_onboarding(), "the wizard is still pending");
+        assert_eq!(
+            initial_screen(&session),
+            Screen::SafetyGate,
+            "the gate wins over a pending device check"
+        );
+
+        // After re-confirming, an existing marker means no second wizard.
+        let mut returning = snapshot_with_version(0);
+        returning.onboarding.done = true;
+        let mut session = AppSession::from_snapshot(returning);
+        session.toggle_confirmation();
+        session.confirm_safety_gate().unwrap();
+        assert_eq!(screen_after_gate(&session), Screen::Home);
     }
 
     #[test]
@@ -638,7 +745,7 @@ mod tests {
     }
 
     #[test]
-    fn reacknowledging_records_the_current_version_and_opens_the_home_screen() {
+    fn reacknowledging_records_the_current_version_then_runs_the_device_check() {
         let directory = tempdir().unwrap();
         let path = directory.path().join("session.json");
         let store = SessionStore::new(&path);
@@ -652,11 +759,20 @@ mod tests {
         let mut status = SaveStatus::Idle;
         persist(&session, &SessionStoreResource(store.clone()), &mut status);
         assert_eq!(status, SaveStatus::Saved);
+        assert_eq!(
+            screen_after_gate(&session),
+            Screen::Onboarding,
+            "a freshly re-confirmed install still gets the one-time device check"
+        );
+
+        session.finish_onboarding();
+        persist(&session, &SessionStoreResource(store.clone()), &mut status);
         assert_eq!(initial_screen(&session), Screen::Home);
 
         let restarted = AppSession::from_snapshot(SessionStore::new(&path).load().session);
         assert_eq!(initial_screen(&restarted), Screen::Home);
         assert!(!restarted.needs_reacknowledgement());
+        assert!(!restarted.needs_onboarding());
     }
 
     #[test]
@@ -677,6 +793,7 @@ mod tests {
 
             session.toggle_confirmation();
             session.confirm_safety_gate().unwrap();
+            session.finish_onboarding();
             session.adjust_sets(1);
             session.adjust_target_reps(2);
             session.adjust_rest_seconds(30);
@@ -1070,6 +1187,10 @@ mod tests {
         assert!(session.auto_countdown());
         assert!(session.companion_window());
         assert_eq!(session.safety_review().acknowledged_version, 0);
+        assert!(
+            session.needs_onboarding(),
+            "a fallback to defaults is a first run again"
+        );
 
         let notice = ConfigNotice::from_status(outcome.status);
         assert!(notice.is_problem());

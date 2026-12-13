@@ -560,6 +560,7 @@ mod tests {
     fn rich_session() -> SessionSnapshot {
         let mut session =
             SessionSnapshot::new(true, raiden_domain::WorkoutPreferences::new(11, 75));
+        session.onboarding.done = true;
         session.training.sets = 4;
         session.training.demo_mode = raiden_exercise::DemoMode::Brief;
         session.camera.device_id = Some("cam-2".to_string());
@@ -730,12 +731,21 @@ mod tests {
         assert_eq!(value["session"]["version"], 2);
         assert_eq!(value["plans"]["version"], 1);
         assert_eq!(value["history"]["version"], 2);
-        for partition in ["safety", "training", "camera", "voice", "avatar", "ui"] {
+        for partition in [
+            "safety",
+            "onboarding",
+            "training",
+            "camera",
+            "voice",
+            "avatar",
+            "ui",
+        ] {
             assert!(
                 value["session"].get(partition).is_some(),
                 "session.{partition} is complete"
             );
         }
+        assert_eq!(value["session"]["onboarding"]["done"], true);
         assert_eq!(value["plans"]["active_plan_id"], "user-a");
         assert_eq!(
             value["plans"]["progress"].as_array().unwrap().len(),
@@ -1126,6 +1136,10 @@ mod tests {
         assert_eq!(session, SessionSnapshot::default());
         assert_eq!(session.avatar.selected_path, None);
         assert!(session.avatar.cache.is_empty());
+        assert!(
+            session.onboarding.is_first_run(),
+            "factory defaults bring the one-time device check back"
+        );
         assert!(store.load_plans().library.is_empty());
         assert_eq!(store.load_history().history, TrainingHistory::new());
     }

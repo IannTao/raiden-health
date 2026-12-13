@@ -28,7 +28,8 @@ cargo run --release -p raiden-app
 ```
 
 模型与 ONNX Runtime 均已随仓库提交（`assets/pose/`、`assets/runtime/`），运行期不联网。
-首次启动会进入安全门禁；勾选确认后进入首页。数据保存在：
+首次启动会进入安全门禁；勾选确认后先走一次约 30 秒的**首次设备初检**
+（见下文，任何一步都可「稍后跳过」），之后进入首页。数据保存在：
 
 ```text
 %APPDATA%\raiden-health\session.json
@@ -321,6 +322,41 @@ cargo test -p raiden-app --test session_timing -- --nocapture
 `docs/adr/0004-offline-chinese-voice-coach.md`；素材来源与 SHA-256 见
 `assets/LICENSE.md`。
 
+## 首次设备初检（#38）
+
+首次通过安全门禁后会出现一个约 30 秒的设备初检，用来在第一次开练前把三件事过一遍：
+
+1. **摄像头**：枚举本机摄像头并显示仅采集预览（不加载姿态模型），同时显示设备、
+   分辨率与采集帧率。没有摄像头或打不开时直接给出 #36 的中文故障说明与 Windows
+   「设置 → 隐私和安全性 → 摄像头」路径，可点「重新检测摄像头」。
+2. **语音**：显示当前生效引擎（本地 VITS / 系统中文语音兜底 / 加载中 / 不可用）；
+   点「试听一句」用当前音量与语速播一句话。离线语音不可用时按钮置灰，并显示 #37
+   的「离线语音不可用」说明。
+3. **机位**：静态图示 2–3 米距离、正面与前斜 30°–45° 推荐站位，以及「全身入框」的
+   取景要求；不打开摄像头。
+
+- 每一步都能「稍后跳过」直达主应用壳；最后一步按钮变为「完成初检，进入首页」。
+  完成与跳过都写入 `session.json` 的 `onboarding.done`，之后启动不再自动出现；
+  只有恢复出厂设置会清除它。
+- 已确认安全条款但版本落后时仍先回门禁复签，再按标记决定是否进入初检。
+- 开发机复现（不打开真实摄像头、无需鼠标）：
+
+  ```powershell
+  $env:RAIDEN_CAMERA_SOURCE = "fault:no-camera"
+  $env:RAIDEN_START_SCREEN = "onboarding"   # 仍需已通过安全门禁
+  cargo run -p raiden-app
+  ```
+
+无窗口验证：
+
+```powershell
+cargo test -p raiden-app --lib onboarding
+cargo test -p raiden-store session_store::tests
+```
+
+流程、标记字段与取舍见 `docs/adr/0016-first-run-device-check.md`，验收记录见
+`docs/validation/v1-38/README.md`。
+
 ## Cargo workspace
 
 ```text
@@ -406,7 +442,7 @@ crates/
 
 ## 本地存储格式
 
-`session.json` 为 schema v2，按 `safety / training / camera / voice / avatar / ui`
+`session.json` 为 schema v2，按 `safety / onboarding / training / camera / voice / avatar / ui`
 分区，写入采用同目录临时文件 + 原子改名：
 
 ```json
@@ -417,6 +453,7 @@ crates/
     "policy_version": 1,
     "acknowledged_version": 1
   },
+  "onboarding": { "done": false },
   "training": {
     "sets": 3,
     "target_reps": 10,
@@ -433,7 +470,9 @@ crates/
 }
 ```
 
-- 文件缺失：使用分区默认值（未确认、10 次、60 秒）。
+- 文件缺失：使用分区默认值（未确认、10 次、60 秒、未看过首次设备初检）。
+- `onboarding.done` 是「是否已经看过首次设备初检」的唯一真值：完成与「稍后跳过」
+  都写同一个值，回访用户直接进入主壳；只有恢复出厂设置会清除它（ADR-0016）。
 - v1 文件读时迁移：`safety_acknowledged` → `safety.acknowledged` 且
   `acknowledged_version = 0`，`preferences` → `training`；下一次保存写 v2。
   安全复签拦截（已确认版本落后时重新门禁）由 #25 实现，本期只落字段。

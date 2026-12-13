@@ -30,6 +30,8 @@ pub const CORRUPT_BACKUP_COUNT: usize = 3;
 pub struct SessionSnapshot {
     /// Safety-gate acknowledgement and policy versions.
     pub safety: SafetySettings,
+    /// First-run device check marker (#38).
+    pub onboarding: OnboardingSettings,
     /// Training defaults and flow switches.
     pub training: TrainingSettings,
     /// Camera device and preview switches.
@@ -70,6 +72,7 @@ impl SessionSnapshot {
     pub(crate) fn sanitized(self) -> Self {
         Self {
             safety: self.safety.sanitized(),
+            onboarding: self.onboarding,
             training: self.training.sanitized(),
             camera: self.camera.sanitized(),
             voice: self.voice.sanitized(),
@@ -118,6 +121,27 @@ impl SafetySettings {
             policy_version: SAFETY_POLICY_VERSION,
             ..self
         }
+    }
+}
+
+/// Onboarding partition: the first-run device check marker (#38).
+///
+/// One flag is enough because the wizard is a one-time orientation, not a
+/// readiness gate: finishing the three steps and pressing 「稍后跳过」 both mean
+/// "do not show this again on the next launch". Only a factory reset writes
+/// [`SessionSnapshot::default`], which clears the flag and shows the wizard
+/// once more. The wizard never blocks access to the app; the shell is always
+/// one click away.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct OnboardingSettings {
+    /// The user has finished or skipped the first-run device check.
+    pub done: bool,
+}
+
+impl OnboardingSettings {
+    /// A first launch (or a factory reset) has not seen the wizard yet.
+    pub const fn is_first_run(self) -> bool {
+        !self.done
     }
 }
 
@@ -690,6 +714,8 @@ pub(crate) struct PersistedSessionV2 {
     #[serde(default)]
     safety: StoredSafety,
     #[serde(default)]
+    onboarding: StoredOnboarding,
+    #[serde(default)]
     training: StoredTraining,
     #[serde(default)]
     camera: StoredCamera,
@@ -708,6 +734,9 @@ impl PersistedSessionV2 {
                 acknowledged: self.safety.acknowledged,
                 policy_version: self.safety.policy_version,
                 acknowledged_version: self.safety.acknowledged_version,
+            },
+            onboarding: OnboardingSettings {
+                done: self.onboarding.done,
             },
             training: TrainingSettings {
                 sets: self.training.sets,
@@ -766,6 +795,9 @@ impl From<SessionSnapshot> for PersistedSessionV2 {
                 acknowledged: session.safety.acknowledged,
                 policy_version: session.safety.policy_version,
                 acknowledged_version: session.safety.acknowledged_version,
+            },
+            onboarding: StoredOnboarding {
+                done: session.onboarding.done,
             },
             training: StoredTraining {
                 sets: session.training.sets,
@@ -858,6 +890,12 @@ impl Default for StoredSafety {
             acknowledged_version: 0,
         }
     }
+}
+
+#[derive(Debug, Default, Serialize, Deserialize)]
+struct StoredOnboarding {
+    #[serde(default)]
+    done: bool,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -1114,6 +1152,7 @@ mod tests {
                 policy_version: 1,
                 acknowledged_version: 1,
             },
+            onboarding: OnboardingSettings { done: true },
             training: TrainingSettings {
                 sets: 4,
                 target_reps: 11,
@@ -1437,6 +1476,44 @@ mod tests {
         assert_eq!(outcome.session.training.sets, 3);
         assert!(outcome.session.voice.demo_voice);
         assert!(outcome.session.ui.fullscreen_on_workout);
+        assert!(
+            outcome.session.onboarding.is_first_run(),
+            "a file written before #38 has not seen the device check"
+        );
+    }
+
+    #[test]
+    fn the_onboarding_marker_defaults_to_first_run_and_survives_a_restart() {
+        let directory = tempdir().unwrap();
+        let path = directory.path().join("session.json");
+
+        let fresh = SessionStore::new(&path).load();
+        assert_eq!(fresh.status, LoadStatus::Missing);
+        assert!(fresh.session.onboarding.is_first_run());
+
+        {
+            let store = SessionStore::new(&path);
+            let mut session = SessionSnapshot::new(true, WorkoutPreferences::default());
+            assert!(session.onboarding.is_first_run());
+            session.onboarding.done = true;
+            store.save(&session).unwrap();
+        }
+
+        let restarted = SessionStore::new(&path).load();
+        assert_eq!(restarted.status, LoadStatus::Loaded);
+        assert!(restarted.session.onboarding.done);
+        assert!(!restarted.session.onboarding.is_first_run());
+
+        // A wrongly typed flag is rejected instead of guessed at, and unknown
+        // extra fields next to it are ignored like every other partition.
+        fs::write(&path, br#"{"version":2,"onboarding":{"done":"yes"}}"#).unwrap();
+        assert_eq!(
+            SessionStore::new(&path).load().status,
+            LoadStatus::Corrupt,
+            "a wrongly typed flag falls back instead of guessing"
+        );
+        fs::write(&path, br#"{"version":2,"onboarding":{"done":true,"x":1}}"#).unwrap();
+        assert!(SessionStore::new(&path).load().session.onboarding.done);
     }
 
     #[test]
@@ -1450,9 +1527,18 @@ mod tests {
         let value: serde_json::Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
 
         assert_eq!(value["version"], SCHEMA_VERSION);
-        for partition in ["safety", "training", "camera", "voice", "avatar", "ui"] {
+        for partition in [
+            "safety",
+            "onboarding",
+            "training",
+            "camera",
+            "voice",
+            "avatar",
+            "ui",
+        ] {
             assert!(value.get(partition).is_some(), "missing {partition}");
         }
+        assert_eq!(value["onboarding"]["done"], false);
         assert_eq!(value["safety"]["acknowledged"], false);
         assert_eq!(value["safety"]["policy_version"], SAFETY_POLICY_VERSION);
         assert_eq!(value["safety"]["acknowledged_version"], 0);
