@@ -47,6 +47,7 @@ pub fn run() {
             "interface" => Some(SettingsSection::Interface),
             "camera" => Some(SettingsSection::Camera),
             "voice" => Some(SettingsSection::Voice),
+            "data" => Some(SettingsSection::Data),
             "safety" => Some(SettingsSection::Safety),
             _ => None,
         })

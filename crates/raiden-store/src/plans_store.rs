@@ -91,57 +91,14 @@ impl SessionStore {
             Ok(value) => value,
             Err(_) => return corrupt(LoadStatus::Corrupt),
         };
-        if value.get("version").and_then(serde_json::Value::as_u64)
-            != Some(u64::from(PLANS_SCHEMA_VERSION))
-        {
-            return corrupt(LoadStatus::UnsupportedVersion);
-        }
-        let Some(raw_plans) = value.get("plans").and_then(serde_json::Value::as_array) else {
-            return corrupt(LoadStatus::Corrupt);
-        };
-        let active_plan_id = match value.get("active_plan_id") {
-            None | Some(serde_json::Value::Null) => None,
-            Some(serde_json::Value::String(id)) => Some(id.clone()),
-            Some(_) => return corrupt(LoadStatus::Corrupt),
-        };
-        let raw_progress: &[serde_json::Value] = match value.get("progress") {
-            None | Some(serde_json::Value::Null) => &[],
-            Some(serde_json::Value::Array(entries)) => entries,
-            Some(_) => return corrupt(LoadStatus::Corrupt),
-        };
-
-        let mut plans: Vec<Plan> = Vec::new();
-        let mut dropped = 0usize;
-        for raw in raw_plans {
-            let decoded = serde_json::from_value::<PersistedPlan>(raw.clone())
-                .ok()
-                .and_then(PersistedPlan::into_plan);
-            match decoded {
-                Some(plan)
-                    if plans.len() < raiden_plan::MAX_CUSTOM_PLANS
-                        && !plans.iter().any(|existing| existing.id == plan.id) =>
-                {
-                    plans.push(plan);
-                }
-                _ => dropped += 1,
-            }
-        }
-
-        let mut progress: BTreeMap<String, PlanProgress> = BTreeMap::new();
-        for raw in raw_progress {
-            if let Some((plan_id, entry)) = serde_json::from_value::<PersistedProgress>(raw.clone())
-                .ok()
-                .and_then(PersistedProgress::into_entry)
-                && plans.iter().any(|plan| plan.id == plan_id)
-            {
-                progress.entry(plan_id).or_insert(entry);
-            }
-        }
-
-        PlansLoadOutcome {
-            library: PlanLibrary::from_parts(plans, active_plan_id, progress),
-            status: LoadStatus::Loaded,
-            dropped,
+        match decode_plans_tolerant(&value) {
+            Ok(decoded) => PlansLoadOutcome {
+                library: decoded.library,
+                status: LoadStatus::Loaded,
+                dropped: decoded.dropped_plans,
+            },
+            Err(PlansFileError::UnsupportedVersion(_)) => corrupt(LoadStatus::UnsupportedVersion),
+            Err(PlansFileError::Malformed) => corrupt(LoadStatus::Corrupt),
         }
     }
 
@@ -149,7 +106,160 @@ impl SessionStore {
     /// in the same directory is flushed, synced and renamed over
     /// `plans.json`.
     pub fn save_plans(&self, library: &PlanLibrary) -> Result<(), StoreError> {
-        let persisted = PersistedPlans {
+        write_atomic(&self.plans_path(), &plans_bytes(library)?)
+    }
+}
+
+/// Serializes a plan library exactly as `plans.json` stores it, with the
+/// trailing newline the file format uses (#46 backups embed these bytes).
+pub(crate) fn plans_bytes(library: &PlanLibrary) -> Result<Vec<u8>, StoreError> {
+    let persisted = PersistedPlans::from_library(library);
+    let mut bytes = serde_json::to_vec_pretty(&persisted)?;
+    bytes.push(b'\n');
+    Ok(bytes)
+}
+
+/// The JSON object a default `plans.json` would contain, used by backups when
+/// the file does not exist yet (#46).
+pub(crate) fn plans_value(library: &PlanLibrary) -> Result<serde_json::Value, StoreError> {
+    Ok(serde_json::to_value(PersistedPlans::from_library(library))?)
+}
+
+/// Strictly decodes one `plans.json` object for the backup importer (#46).
+///
+/// [`SessionStore::load_plans`] tolerates one bad plan by dropping it; a
+/// backup may not, so any drop or structural problem is reported here.
+pub(crate) fn decode_plans_value(
+    value: &serde_json::Value,
+) -> Result<PlanLibrary, PlansDecodeError> {
+    if value.get("version").and_then(serde_json::Value::as_u64)
+        != Some(u64::from(PLANS_SCHEMA_VERSION))
+    {
+        return Err(PlansDecodeError::UnsupportedVersion(
+            value
+                .get("version")
+                .and_then(serde_json::Value::as_u64)
+                .unwrap_or(0),
+        ));
+    }
+    let decoded = decode_plans_tolerant(value).map_err(|error| match error {
+        PlansFileError::UnsupportedVersion(found) => PlansDecodeError::UnsupportedVersion(found),
+        PlansFileError::Malformed => PlansDecodeError::Malformed,
+    })?;
+    if decoded.dropped_plans > 0 {
+        return Err(PlansDecodeError::InvalidPlan);
+    }
+    if decoded.dropped_progress > 0 {
+        return Err(PlansDecodeError::InvalidProgress);
+    }
+    Ok(decoded.library)
+}
+
+/// Why a backup's `plans` partition cannot be restored.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum PlansDecodeError {
+    /// The partition's `version` is missing or not the supported one.
+    UnsupportedVersion(u64),
+    /// The partition is not shaped like a v1 plans file.
+    Malformed,
+    /// One plan is invalid, duplicated or beyond the 20-plan limit.
+    InvalidPlan,
+    /// One progress entry is invalid or points at no plan in the file.
+    InvalidProgress,
+}
+
+/// Result of the tolerant read used by [`SessionStore::load_plans`].
+struct DecodedPlans {
+    library: PlanLibrary,
+    dropped_plans: usize,
+    dropped_progress: usize,
+}
+
+/// Why a `plans.json` object cannot be read at all.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PlansFileError {
+    UnsupportedVersion(u64),
+    Malformed,
+}
+
+/// Shared reader for loading and backup validation: one bad plan or progress
+/// row is counted instead of failing the library.
+fn decode_plans_tolerant(value: &serde_json::Value) -> Result<DecodedPlans, PlansFileError> {
+    if value.get("version").and_then(serde_json::Value::as_u64)
+        != Some(u64::from(PLANS_SCHEMA_VERSION))
+    {
+        let found = value
+            .get("version")
+            .and_then(serde_json::Value::as_u64)
+            .unwrap_or(0);
+        return Err(PlansFileError::UnsupportedVersion(found));
+    }
+    let Some(raw_plans) = value.get("plans").and_then(serde_json::Value::as_array) else {
+        return Err(PlansFileError::Malformed);
+    };
+    let active_plan_id = match value.get("active_plan_id") {
+        None | Some(serde_json::Value::Null) => None,
+        Some(serde_json::Value::String(id)) => Some(id.clone()),
+        Some(_) => return Err(PlansFileError::Malformed),
+    };
+    let raw_progress: &[serde_json::Value] = match value.get("progress") {
+        None | Some(serde_json::Value::Null) => &[],
+        Some(serde_json::Value::Array(entries)) => entries,
+        Some(_) => return Err(PlansFileError::Malformed),
+    };
+
+    let mut plans: Vec<Plan> = Vec::new();
+    let mut dropped_plans = 0usize;
+    for raw in raw_plans {
+        let decoded = serde_json::from_value::<PersistedPlan>(raw.clone())
+            .ok()
+            .and_then(PersistedPlan::into_plan);
+        match decoded {
+            Some(plan)
+                if plans.len() < raiden_plan::MAX_CUSTOM_PLANS
+                    && !plans.iter().any(|existing| existing.id == plan.id) =>
+            {
+                plans.push(plan);
+            }
+            _ => dropped_plans += 1,
+        }
+    }
+
+    let mut progress: BTreeMap<String, PlanProgress> = BTreeMap::new();
+    let mut dropped_progress = 0usize;
+    for raw in raw_progress {
+        if let Some((plan_id, entry)) = serde_json::from_value::<PersistedProgress>(raw.clone())
+            .ok()
+            .and_then(PersistedProgress::into_entry)
+            && plans.iter().any(|plan| plan.id == plan_id)
+        {
+            progress.entry(plan_id).or_insert(entry);
+        } else {
+            dropped_progress += 1;
+        }
+    }
+
+    Ok(DecodedPlans {
+        library: PlanLibrary::from_parts(plans, active_plan_id, progress),
+        dropped_plans,
+        dropped_progress,
+    })
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+struct PersistedPlans {
+    version: u32,
+    #[serde(default)]
+    plans: Vec<PersistedPlan>,
+    #[serde(default)]
+    active_plan_id: Option<String>,
+    #[serde(default)]
+    progress: Vec<PersistedProgress>,
+}
+
+impl PersistedPlans {
+    fn from_library(library: &PlanLibrary) -> Self {
+        Self {
             version: PLANS_SCHEMA_VERSION,
             plans: library
                 .plans()
@@ -162,22 +272,8 @@ impl SessionStore {
                 .iter()
                 .map(|(plan_id, progress)| PersistedProgress::from_entry(plan_id, progress))
                 .collect(),
-        };
-        let mut bytes = serde_json::to_vec_pretty(&persisted)?;
-        bytes.push(b'\n');
-        write_atomic(&self.plans_path(), &bytes)
+        }
     }
-}
-
-#[derive(Debug, Serialize, Deserialize)]
-struct PersistedPlans {
-    version: u32,
-    #[serde(default)]
-    plans: Vec<PersistedPlan>,
-    #[serde(default)]
-    active_plan_id: Option<String>,
-    #[serde(default)]
-    progress: Vec<PersistedProgress>,
 }
 
 #[derive(Debug, Serialize, Deserialize)]

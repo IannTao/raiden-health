@@ -157,6 +157,18 @@ issue #23 只落地 `session.json` v2 的存储层，不做设置中心 UI（#34
 - **无摄像头降级**：设置页常驻中文指引（设备管理器 + Windows「设置 → 隐私和安全性 → 摄像头」路径），并给出「进入无识别伴练」入口；入口直接以 #30 的 `demo_only` 模式启动当前快速开练参数，跳过站位与倒数，不重复实现手动计数与记录语义。
 - **测试**：设备列表 0/1/多台、选择持久化与重启恢复、选中设备消失的回退与文案、四个开关写入→重建 store→读回、站位/跟练读取同一配置、分辨率/帧率格式化、无摄像头页指引与入口均为无窗口、无设备测试。
 
+## #46 实施备注（2026-12-13）
+
+#46 只落地「数据与隐私」分组、备份导入导出与两项清理动作；不改语音、摄像头、角色选择行为，也不把模型文件打进备份。存储层新增 `crates/raiden-store/src/backup.rs`，应用层新增 `crates/raiden-app/src/data_backup.rs` 与 `screens/settings_data.rs`。
+
+- **备份 schema（`schema_version: 1`）**：单个 JSON 对象 `{ app: "raiden-health", schema_version: 1, exported_at: <RFC 3339 本地时间>, session, plans, history }`。三个分区是**当前运行值**的规范化序列化（不是原始文件字节）：`session.version = 2`、`plans.version = 1`、`history.version = 2`，与磁盘 schema 一致，因此导入端只认精确版本，不做猜测或迁移。
+- **角色与模型**：导出时把 `avatar.cached_file` 置空、`avatar.cache` 置空，`.glb` 内容从不进入 JSON；`avatar.selected_path` 保留，导入后由应用层用 `GlbAvatarLoader` 校验，文件缺失或不可用时调用 `remember_avatar(None)` 回退内置 CC0 角色并在设置页给出中文提示。
+- **替换顺序**：解析整份文档 → 校验 `app`、`schema_version`、三个分区存在且是对象、各自 `version` 精确匹配 → 严格解码（计划不许丢弃任何计划/进度，历史不许丢弃任何记录；超出范围的数值仍按既有规则钳制）→ 全部通过后才捕获现有三文件字节并写 `<file>.<YYYY-MM-DDTHHMMSS>.bak` → 按 `session.json` → `plans.json` → `history.json` 顺序用共享 `write_atomic`（同目录临时文件 + `sync_all` + 改名）替换。
+- **回滚点**：校验失败时一个字节都不写、也不生成 `.bak`；替换阶段任一次写失败时用第一步捕获的字节恢复三份文件（导入前不存在的文件直接删除），并保留已写出的 `.bak` 供人工恢复。导入前备份按 17 位时间戳文件名精确识别，与 `.corrupt.bak` / `.corrupt.bak.N` 的轮转互不干扰，二者各自只保留最近 3 份。
+- **清理范围**：「清空历史记录」只把 `history.json` 写成空 v2 文件；「恢复出厂设置」把三个文件写成默认值（含清除角色选择），因此会回到未确认安全条款的状态。两者都先进入确认卡片，取消路径不写盘；清空/恢复出厂都不可撤销。
+- **应用接缝**：导出内容由 `AppSession::snapshot()` + `PlanLibraryResource` + `TrainingHistoryResource` 生成，`exported_at` 与 `.bak` 时间戳取本机时钟；导入成功后一次性替换 `AppSession`、历史与计划资源，若导入的备份未确认安全条款则回到安全门禁。原生保存/选择对话框沿用 `rfd`，在独立线程运行，与历史导出、角色选择一致。
+- **测试**：备份字段与三部分完整性、不含角色缓存/模型内容；缺字段、错误 `app`、未来 `schema_version`、三个分区各自的版本与内容损坏共 10 种矩阵全部整体拒绝且现有三文件字节不变、无 `.bak` 生成；导出→清空→导入后逐分区（含计划进度、暂停、休息日、`demo_only` 记录）与再导出内容相等；导入前备份与 `.corrupt.bak` 各保留 3 份；清空历史只动历史、恢复出厂重置三部分、取消确认不写盘；角色路径失效回退；文案措辞与中文错误原因。
+
 ## Consequences
 
 - 三个配置文件都有显式 `version`、原子写与损坏回退；备份是跨文件一致性的唯一入口，其他路径不会同时写多个文件。

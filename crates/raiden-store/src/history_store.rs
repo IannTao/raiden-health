@@ -86,36 +86,13 @@ impl SessionStore {
             };
         };
 
-        match value.get("version").and_then(serde_json::Value::as_u64) {
-            Some(version) if version == u64::from(HISTORY_SCHEMA_VERSION) => {
-                let mut kept = Vec::with_capacity(records.len());
-                let mut dropped = 0usize;
-                for raw in records {
-                    // Clone per record so one bad record cannot fail the
-                    // whole file: it is dropped and counted instead.
-                    match serde_json::from_value::<PersistedRecordV2>(raw.clone())
-                        .ok()
-                        .and_then(PersistedRecordV2::into_record)
-                    {
-                        Some(record) => kept.push(record),
-                        None => dropped += 1,
-                    }
-                }
-                HistoryLoadOutcome {
-                    history: TrainingHistory::from_records(kept),
-                    status: LoadStatus::Loaded,
-                    dropped,
-                }
-            }
-            Some(version) if version == HISTORY_V1_SCHEMA_VERSION => {
-                let (history, dropped) = migrate_v1_records(records);
-                HistoryLoadOutcome {
-                    history,
-                    status: LoadStatus::Loaded,
-                    dropped,
-                }
-            }
-            _ => {
+        match decode_history_records(&value, records) {
+            Ok((history, dropped)) => HistoryLoadOutcome {
+                history,
+                status: LoadStatus::Loaded,
+                dropped,
+            },
+            Err(_) => {
                 backup_corrupt_file(&path);
                 HistoryLoadOutcome {
                     history: TrainingHistory::new(),
@@ -129,13 +106,94 @@ impl SessionStore {
     /// Writes the whole history atomically as schema v2: a temporary file in
     /// the same directory is flushed and then renamed over `history.json`.
     pub fn save_history(&self, history: &TrainingHistory) -> Result<(), StoreError> {
-        let persisted = PersistedHistory {
-            version: HISTORY_SCHEMA_VERSION,
-            records: history.records().map(PersistedRecordV2::from).collect(),
-        };
-        let mut bytes = serde_json::to_vec_pretty(&persisted)?;
-        bytes.push(b'\n');
-        write_atomic(&self.history_path(), &bytes)
+        write_atomic(&self.history_path(), &history_bytes(history)?)
+    }
+}
+
+/// Serializes a history exactly as `history.json` stores it, with the
+/// trailing newline the file format uses (#46 backups embed these bytes).
+pub(crate) fn history_bytes(history: &TrainingHistory) -> Result<Vec<u8>, StoreError> {
+    let persisted = PersistedHistory {
+        version: HISTORY_SCHEMA_VERSION,
+        records: history.records().map(PersistedRecordV2::from).collect(),
+    };
+    let mut bytes = serde_json::to_vec_pretty(&persisted)?;
+    bytes.push(b'\n');
+    Ok(bytes)
+}
+
+/// The JSON object a default `history.json` would contain, used by backups
+/// when the file does not exist yet (#46).
+pub(crate) fn history_value(history: &TrainingHistory) -> Result<serde_json::Value, StoreError> {
+    Ok(serde_json::to_value(PersistedHistory {
+        version: HISTORY_SCHEMA_VERSION,
+        records: history.records().map(PersistedRecordV2::from).collect(),
+    })?)
+}
+
+/// Strictly decodes one `history.json` object for the backup importer (#46).
+///
+/// [`SessionStore::load_history`] drops bad records and migrates v1 files; a
+/// backup must restore exactly, so only current v2 files with zero dropped
+/// records are accepted.
+pub(crate) fn decode_history_value(
+    value: &serde_json::Value,
+) -> Result<TrainingHistory, HistoryDecodeError> {
+    if value.get("version").and_then(serde_json::Value::as_u64)
+        != Some(u64::from(HISTORY_SCHEMA_VERSION))
+    {
+        let found = value
+            .get("version")
+            .and_then(serde_json::Value::as_u64)
+            .unwrap_or(0);
+        return Err(HistoryDecodeError::UnsupportedVersion(found));
+    }
+    let Some(records) = value.get("records").and_then(serde_json::Value::as_array) else {
+        return Err(HistoryDecodeError::Malformed);
+    };
+    match decode_history_records(value, records) {
+        Ok((history, 0)) => Ok(history),
+        Ok(_) => Err(HistoryDecodeError::InvalidRecord),
+        Err(_) => Err(HistoryDecodeError::Malformed),
+    }
+}
+
+/// Why a backup's `history` partition cannot be restored.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum HistoryDecodeError {
+    /// The partition's `version` is missing or not the supported one.
+    UnsupportedVersion(u64),
+    /// The partition is not shaped like a history file.
+    Malformed,
+    /// At least one record cannot be rebuilt.
+    InvalidRecord,
+}
+
+/// Reads `records` according to the file's version. Only `Loaded` semantics
+/// are expressed here; the caller decides what to do with the drop count.
+fn decode_history_records(
+    value: &serde_json::Value,
+    records: &[serde_json::Value],
+) -> Result<(TrainingHistory, usize), ()> {
+    match value.get("version").and_then(serde_json::Value::as_u64) {
+        Some(version) if version == u64::from(HISTORY_SCHEMA_VERSION) => {
+            let mut kept = Vec::with_capacity(records.len());
+            let mut dropped = 0usize;
+            for raw in records {
+                // Clone per record so one bad record cannot fail the
+                // whole file: it is dropped and counted instead.
+                match serde_json::from_value::<PersistedRecordV2>(raw.clone())
+                    .ok()
+                    .and_then(PersistedRecordV2::into_record)
+                {
+                    Some(record) => kept.push(record),
+                    None => dropped += 1,
+                }
+            }
+            Ok((TrainingHistory::from_records(kept), dropped))
+        }
+        Some(version) if version == HISTORY_V1_SCHEMA_VERSION => Ok(migrate_v1_records(records)),
+        _ => Err(()),
     }
 }
 
