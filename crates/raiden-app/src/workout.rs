@@ -39,12 +39,15 @@ const FULL_BODY_LOSS_GRACE: Duration = Duration::from_millis(500);
 
 /// Creates the deterministic analyzer for one exercise.
 ///
-/// The goblet squat lives in `raiden-squat`; the biceps curl lives in
-/// `raiden-exercise`. Metadata-only exercises keep returning `None` so a
-/// registration can never break the existing flow.
+/// The goblet squat lives in `raiden-squat`; the biceps curl and standing
+/// press live in `raiden-exercise`. Metadata-only exercises keep returning
+/// `None` so a registration can never break the existing flow.
 fn create_analyzer(id: ExerciseId, target_reps: u8) -> Option<Box<dyn ExerciseAnalyzer>> {
     match id {
         ExerciseId::BicepsCurl => Some(raiden_exercise::biceps_curl::create_analyzer(target_reps)),
+        ExerciseId::StandingPress => Some(raiden_exercise::standing_press::create_analyzer(
+            target_reps,
+        )),
         _ => {
             raiden_squat::create_analyzer(id, SquatConfig::default().with_target_reps(target_reps))
         }
@@ -1485,6 +1488,67 @@ mod tests {
     }
 
     #[test]
+    fn a_standing_press_session_counts_the_real_benchmark_end_to_end() {
+        #[derive(serde::Deserialize)]
+        struct Dump {
+            frames: Vec<DumpFrame>,
+        }
+        #[derive(serde::Deserialize)]
+        struct DumpFrame {
+            timestamp_ms: u64,
+            #[serde(default)]
+            keypoints: Vec<StandardPressKeypoint>,
+        }
+        #[derive(serde::Deserialize)]
+        struct StandardPressKeypoint {
+            x: f32,
+            y: f32,
+            confidence: f32,
+        }
+
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../benchmarks/shoulder_press/standard.keypoints.json");
+        let dump: Dump = serde_json::from_str(
+            &std::fs::read_to_string(&path).expect("read press benchmark keypoints"),
+        )
+        .expect("parse press benchmark keypoints");
+
+        let mut state = WorkoutState::default();
+        state.begin_quick_start_with(QuickStart::new(ExerciseId::StandingPress, 1, 10, 60), false);
+        state.finish_demonstration();
+        state.mark_station_ready();
+        state.start_set();
+        assert_eq!(state.exercise_id(), ExerciseId::StandingPress);
+
+        for frame in &dump.frames {
+            let pose = if frame.keypoints.len() == 17 {
+                let mut keypoints = [Keypoint::missing(); 17];
+                for (slot, keypoint) in keypoints.iter_mut().zip(&frame.keypoints) {
+                    *slot = Keypoint::new(keypoint.x, keypoint.y, keypoint.confidence);
+                }
+                Some(Pose::new(keypoints))
+            } else {
+                None
+            };
+            state.advance(
+                Duration::from_millis(frame.timestamp_ms),
+                pose.as_ref(),
+                false,
+            );
+        }
+
+        assert_eq!(state.reps(), 3);
+        let summary = state.end_set().expect("press set ends manually");
+        assert_eq!(summary.exercise_id, ExerciseId::StandingPress);
+        assert_eq!(summary.reps, 3);
+        assert_eq!(summary.advice.len(), 3);
+        assert!(summary.metrics[0].value >= 0.99);
+        assert!(summary.metrics[1].value >= 0.99);
+        assert_eq!(summary.metrics[2].value, 0.0);
+        assert!(state.live_cue().is_none());
+    }
+
+    #[test]
     fn a_three_set_session_rests_twice_then_completes() {
         let mut state = active_state();
         let first = state.end_set().expect("first set ends");
@@ -2070,11 +2134,7 @@ mod tests {
         // Acceptance #22-5 at the app seam: the registry already carries
         // metadata-only exercises, and an extended registry changes nothing
         // about creating or running the goblet analyzer.
-        for id in [
-            ExerciseId::ReverseLunge,
-            ExerciseId::StandingPress,
-            ExerciseId::LateralRaise,
-        ] {
+        for id in [ExerciseId::ReverseLunge, ExerciseId::LateralRaise] {
             assert!(!id.spec().has_analyzer);
             assert!(
                 create_analyzer(id, 10).is_none(),
@@ -2083,6 +2143,7 @@ mod tests {
             );
         }
         assert!(create_analyzer(ExerciseId::BicepsCurl, 10).is_some());
+        assert!(create_analyzer(ExerciseId::StandingPress, 10).is_some());
         let mut extended: Vec<raiden_exercise::ExerciseSpec> =
             raiden_exercise::all_specs().to_vec();
         extended.push(extended[0]);

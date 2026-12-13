@@ -111,7 +111,9 @@ impl AvatarRig {
             if let Some(angle) = joint_angle(exercise, *role, progress, pose_arms) {
                 transform.rotation *= Quat::from_rotation_x(angle);
             }
-            if exercise != ExerciseId::BicepsCurl && *role == BoneRole::Hips {
+            if !matches!(exercise, ExerciseId::BicepsCurl | ExerciseId::StandingPress)
+                && *role == BoneRole::Hips
+            {
                 transform.translation.y -= 0.36 * progress;
             }
         }
@@ -144,6 +146,10 @@ impl AvatarRig {
 /// For the biceps curl, `progress` runs from extended arms (`0.0`) to the
 /// contracted top (`1.0`): the upper arms stay at the bind pose at the torso
 /// sides and only the forearms rotate around the elbows.
+///
+/// For the standing press, `progress` runs from the start position (`0.0`,
+/// upper arms forward, forearms folded up) to overhead (`1.0`, both arms
+/// extended straight up). The legs and torso stay at the bind pose.
 fn joint_angle(
     exercise: ExerciseId,
     role: BoneRole,
@@ -156,6 +162,19 @@ fn joint_angle(
             BoneRole::LeftForeArm | BoneRole::RightForeArm if pose_arms => {
                 // 0 → straight down, 1 → forearm folded up towards the shoulder.
                 Some(-2.25 * progress)
+            }
+            _ => None,
+        };
+    }
+    if exercise == ExerciseId::StandingPress {
+        return match role {
+            BoneRole::LeftUpperArm | BoneRole::RightUpperArm if pose_arms => {
+                // 0 → upper arm forward, 1 → upper arm overhead.
+                Some(-1.57 - 1.57 * progress)
+            }
+            BoneRole::LeftForeArm | BoneRole::RightForeArm if pose_arms => {
+                // 0 → forearm folded up, 1 → forearm in line overhead.
+                Some(1.57 * (1.0 - progress))
             }
             _ => None,
         };
@@ -223,6 +242,38 @@ mod tests {
         );
         assert_eq!(
             joint_angle(ExerciseId::BicepsCurl, BoneRole::LeftThigh, 1.0, true),
+            None
+        );
+    }
+
+    #[test]
+    fn the_standing_press_raises_both_arms_and_leaves_the_legs_alone() {
+        let bottom_upper =
+            joint_angle(ExerciseId::StandingPress, BoneRole::LeftUpperArm, 0.0, true).unwrap();
+        let top_upper =
+            joint_angle(ExerciseId::StandingPress, BoneRole::LeftUpperArm, 1.0, true).unwrap();
+        assert!(top_upper < bottom_upper, "the upper arm keeps rising");
+        let bottom_fore =
+            joint_angle(ExerciseId::StandingPress, BoneRole::LeftForeArm, 0.0, true).unwrap();
+        let top_fore =
+            joint_angle(ExerciseId::StandingPress, BoneRole::RightForeArm, 1.0, true).unwrap();
+        assert!(bottom_fore > top_fore, "the elbow straightens overhead");
+        assert!((top_fore - 0.0).abs() < 1e-6);
+        assert_eq!(
+            joint_angle(ExerciseId::StandingPress, BoneRole::LeftThigh, 1.0, true),
+            None
+        );
+        assert_eq!(
+            joint_angle(ExerciseId::StandingPress, BoneRole::Hips, 1.0, true),
+            None
+        );
+        assert_eq!(
+            joint_angle(
+                ExerciseId::StandingPress,
+                BoneRole::LeftUpperArm,
+                1.0,
+                false
+            ),
             None
         );
     }

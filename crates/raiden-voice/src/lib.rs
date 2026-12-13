@@ -31,7 +31,8 @@ pub use coach::{CueId, CuePriority, SpeechCue, VoiceCoach};
 pub use narration::{
     BICEPS_CURL_BRIEF_NARRATION, BICEPS_CURL_FULL_NARRATION, BRIEF_DEMO_DURATION_SECONDS,
     BRIEF_NARRATION, DEMO_DURATION_SECONDS, DEMO_NARRATION, DemoNarration, EMPTY_NARRATION,
-    FULL_NARRATION, NarrationCursor, NarrationLine, NarrationStep,
+    FULL_NARRATION, NarrationCursor, NarrationLine, NarrationStep, STANDING_PRESS_BRIEF_NARRATION,
+    STANDING_PRESS_FULL_NARRATION,
 };
 pub use raiden_cue::SpeechPriority;
 pub use recording::{CoachCall, RecordingCoach};

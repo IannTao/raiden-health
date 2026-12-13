@@ -1,0 +1,13 @@
+{
+  "name": "shallow",
+  "description": "合成边界：把每次推举的腕部行程压缩到 35%，始终没有到达有效顶部。",
+  "synthetic": true,
+  "expected": {
+    "reps": 0,
+    "pauses": 0,
+    "amplitude": "incomplete",
+    "symmetry": "symmetric",
+    "tempo": "steady"
+  },
+  "target_reps": 10
+}

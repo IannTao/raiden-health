@@ -59,8 +59,9 @@ impl LiveIssue {
     ///
     /// The four priority classes and their order never change; only the words
     /// follow the movement. The biceps curl maps its tempo / upper-arm drift /
-    /// amplitude issues onto the same classes, and everything not yet
-    /// delivered keeps the goblet-squat wording.
+    /// amplitude issues onto the same classes, the standing press maps its
+    /// tempo / left-right height / amplitude issues onto them, and everything
+    /// not yet delivered keeps the goblet-squat wording.
     pub const fn text_zh_for(self, exercise: ExerciseId) -> &'static str {
         match (exercise, self) {
             (ExerciseId::BicepsCurl, Self::FullBodyLost) => {
@@ -74,6 +75,18 @@ impl LiveIssue {
             }
             (ExerciseId::BicepsCurl, Self::ShallowDepth) => {
                 "这次弯举还可以再收紧一点，在舒适范围内把动作做完整。"
+            }
+            (ExerciseId::StandingPress, Self::FullBodyLost) => {
+                "看不到完整身体了：请退后半步，让肩膀、手臂和手腕重新回到画面。"
+            }
+            (ExerciseId::StandingPress, Self::DescentTooFast) => {
+                "这次推举有点快，下一次试着慢慢放下。"
+            }
+            (ExerciseId::StandingPress, Self::KneeInward) => {
+                "左右手的高度有点不一样，留意让两侧一起向上推。"
+            }
+            (ExerciseId::StandingPress, Self::ShallowDepth) => {
+                "这次推举还可以再举高一点，在舒适范围内把手臂伸展开。"
             }
             _ => self.text_zh(),
         }
@@ -169,6 +182,36 @@ mod tests {
             LiveIssue::ShallowDepth
                 .text_zh_for(ExerciseId::BicepsCurl)
                 .contains("收紧")
+        );
+    }
+
+    #[test]
+    fn the_standing_press_keeps_the_global_priority_but_speaks_its_own_copy() {
+        for issue in LiveIssue::ALL {
+            let squat = issue.text_zh_for(ExerciseId::GobletSquat);
+            let press = issue.text_zh_for(ExerciseId::StandingPress);
+            assert_eq!(squat, issue.text_zh());
+            assert!(!press.trim().is_empty());
+            if issue != LiveIssue::FullBodyLost {
+                assert_ne!(squat, press);
+            }
+        }
+        for issue in LiveIssue::ALL {
+            assert_ne!(
+                issue.text_zh_for(ExerciseId::BicepsCurl),
+                issue.text_zh_for(ExerciseId::StandingPress),
+                "{issue} must follow the movement"
+            );
+        }
+        assert!(
+            LiveIssue::KneeInward
+                .text_zh_for(ExerciseId::StandingPress)
+                .contains("两侧")
+        );
+        assert!(
+            LiveIssue::ShallowDepth
+                .text_zh_for(ExerciseId::StandingPress)
+                .contains("举高")
         );
     }
 

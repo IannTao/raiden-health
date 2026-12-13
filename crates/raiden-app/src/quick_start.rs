@@ -279,11 +279,13 @@ mod tests {
         assert!(quick(ExerciseId::GobletSquat).can_start());
         assert!(quick(ExerciseId::BicepsCurl).can_start());
         assert!(quick(ExerciseId::BicepsCurl).start_block_reason().is_none());
-        for exercise in [
-            ExerciseId::ReverseLunge,
-            ExerciseId::StandingPress,
-            ExerciseId::LateralRaise,
-        ] {
+        assert!(quick(ExerciseId::StandingPress).can_start());
+        assert!(
+            quick(ExerciseId::StandingPress)
+                .start_block_reason()
+                .is_none()
+        );
+        for exercise in [ExerciseId::ReverseLunge, ExerciseId::LateralRaise] {
             let start = quick(exercise);
             assert!(!start.can_start());
             assert!(start.start_block_reason().is_some());

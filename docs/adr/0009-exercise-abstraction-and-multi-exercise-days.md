@@ -193,6 +193,54 @@ flow 阶段语义或实时提示的优先级顺序。
   同一句文本常量。动作详情页显示弯举自己的要点、温和注意点、推荐机位，并
   明确「本动作不评估：躯干摆动、手腕翻转角度」。
 
+## #42 实施备注（站姿哑铃推举，2026-12-13）
+
+#42 在 ADR-0009 的接口上落地第三个真实动作，没有改动 `raiden-pose`、flow
+阶段语义、实时提示优先级顺序，也没有改弯举与深蹲的阈值。
+
+- **分析器位置**：`raiden-exercise::standing_press::StandingPressAnalyzer`，
+  与弯举一样只吃 `(timestamp, Option<&Pose>)`；app 在
+  `workout::create_analyzer` 里按 `ExerciseId` 分派（深蹲 → `raiden-squat`，
+  弯举 / 推举 → `raiden-exercise`），其余动作仍返回 `None`。
+- **元数据**：目标肌群 `三角肌前束与肱三头肌`、器械 `一对哑铃`、推荐机位
+  正面、单次约 6 分钟、次数 8–12（默认 10）、默认 3 组、组间休息 60 秒。
+  三项指标顺序与 `STANDING_PRESS_SPEC` 一致：推举幅度 ↑ / 左右高度对称度 ↑ /
+  上-下节奏 ↓。
+- **有效次数**：双腕从肩线附近的起始位，向上到达肩线上方 1.0 个肩宽的有效
+  顶部，并回到起始位（≤ 0.35 个肩宽），且时长 ≥ 0.4 秒才计数；未到顶部或
+  时长不足只记一次未计数尝试。左右腕高度差在顶部附近（≥ 顶部阈值的 80%）
+  才计入对称度，避免起始/回落段的跟踪抖动被误判。
+- **三项指标**：
+  1. 推举幅度（↑）= 计数组里最高点达到肩线上方 1.3 个肩宽的比例；
+  2. 左右高度对称度（↑）= 计数组里顶部附近左右腕高度差 ≤ 0.20 个肩宽的
+     比例；
+  3. 上-下节奏（↓）= 计数组里单次完整行程短于 1.6 秒的比例。
+- **实时提示**：仍只使用 ADR-0009 的四个语义类别与既有优先级
+  （全身失框 > 节奏过快 > 对齐偏移 > 幅度不足），冷却、同屏单条、每周期单条
+  不变。`LiveIssue::text_zh_for(ExerciseId)` 为推举提供自己的文案：
+  「这次推举有点快」「左右手的高度有点不一样」「这次推举还可以再举高一点」。
+- **基准来源**：任务给出的 CDC
+  `Muscle Strengthening at Home - Overhead Press.webm` 经抽帧确认是**坐姿**
+  推举，未采用。改用 DVIDS 公共领域素材 *Barbell Standing Press*（by Capt.
+  Matthew Holfinger，USMC Training and Education Command，VIRIN
+  `181113-M-JT909-012`；SHA-256
+  `4AFD14841A49EA709A1B60F763CC7C9904B9E4A91531EBBD21FB3FB76D782231`）。
+  仓库只提交 00:11.500–00:21.400 的下半部正面机位、15 FPS、149 帧 JPEG 与
+  `standard.keypoints.json`，原始视频不提交。真实素材是杠铃站姿推举而非哑铃；
+  这是目前能找到的唯一公共领域「站姿、正面、单人、连续多次」推肩素材，分析器
+  只观察肩/肘/腕几何，因此同一行程与指标仍成立，限制已写入
+  `benchmarks/shoulder_press/README.md` 与 `assets/LICENSE.md`。
+  `shallow` / `asym` / `fast` / `occlusion` 从真实关键点派生，只补边界；杠铃
+  本身左右同步，`asym` 用来补足左右高度不一致这一真实素材无法提供的边界。
+- **验收实测**：`cargo test -p raiden-app --test shoulder_press_benchmarks`
+  通过；`standard` 与四个边界共 15/15 项方向一致（100%），有效次数误差 0，
+  occlusion 恰好 1 次暂停 / 1 次恢复，重复运行 summary 完全一致。
+- **示范与讲解**：3D 占位角色双腿与躯干保持绑定姿态，双臂从肩前屈位置一起
+  上推到头顶再放下；7 句独立中文讲解位于
+  `raiden_voice::STANDING_PRESS_FULL_NARRATION`，完整 / 精简两种策略共用同一
+  句文本常量。动作详情页显示推举自己的要点、温和注意点、推荐机位，并明确
+  「本动作不评估：躯干后仰、手腕角度」。
+
 ## Consequences
 
 - `raiden-history::SetMetrics` 与 `history.json` 的 v2 结构由本 ADR 决定：记录携带 `exercise_id`，指标值按动作解释。v1 记录迁移到 `goblet_squat` 分支。

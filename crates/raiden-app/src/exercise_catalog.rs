@@ -11,7 +11,7 @@ use raiden_exercise::{ExerciseId, ExerciseSpec};
 use raiden_history::TrainingHistory;
 
 /// Copy shown on a card whose analyzer and 3D demonstration do not exist yet.
-pub const UNAVAILABLE_HINT: &str = "这个动作的 3D 示范与跟练分析还在准备中，暂时不能进入训练；本版可以先练哑铃高脚杯深蹲或哑铃弯举。";
+pub const UNAVAILABLE_HINT: &str = "这个动作的 3D 示范与跟练分析还在准备中，暂时不能进入训练；本版可以先练哑铃高脚杯深蹲、哑铃弯举或站姿哑铃推举。";
 
 /// One action-list card: registry metadata plus the user's local count.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -130,7 +130,7 @@ mod tests {
     }
 
     #[test]
-    fn the_goblet_squat_and_biceps_curl_are_trainable_and_the_rest_say_so() {
+    fn the_goblet_squat_biceps_curl_and_standing_press_are_trainable() {
         let cards = action_cards(&TrainingHistory::new());
         assert!(cards[0].trainable);
         assert_eq!(cards[0].exercise, ExerciseId::GobletSquat);
@@ -148,10 +148,23 @@ mod tests {
         assert_eq!(curl.spec().muscle_group_zh, "肱二头肌");
         assert!(meta_label(curl.spec()).contains("单只哑铃"));
 
+        // #42 lights up the standing-press card.
+        let press = cards
+            .iter()
+            .find(|card| card.exercise == ExerciseId::StandingPress)
+            .expect("press card");
+        assert!(press.trainable);
+        assert!(press.block_hint().is_none());
+        assert_eq!(availability_label(*press), "可以练习");
+        assert_eq!(press.spec().muscle_group_zh, "三角肌前束与肱三头肌");
+        assert!(meta_label(press.spec()).contains("一对哑铃"));
+        assert!(camera_label(press.spec()).contains("正面"));
+        assert!(duration_label(press.spec()).contains("6"));
+
         for card in cards.iter().filter(|card| {
             !matches!(
                 card.exercise,
-                ExerciseId::GobletSquat | ExerciseId::BicepsCurl
+                ExerciseId::GobletSquat | ExerciseId::BicepsCurl | ExerciseId::StandingPress
             )
         }) {
             assert!(

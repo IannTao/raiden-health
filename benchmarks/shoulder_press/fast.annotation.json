@@ -1,0 +1,13 @@
+{
+  "name": "fast",
+  "description": "合成边界：关键点不变，把时间戳压缩到 40 ms/帧，单次推举短于 1.6 秒。",
+  "synthetic": true,
+  "expected": {
+    "reps": 3,
+    "pauses": 0,
+    "amplitude": "complete",
+    "symmetry": "symmetric",
+    "tempo": "fast"
+  },
+  "target_reps": 10
+}

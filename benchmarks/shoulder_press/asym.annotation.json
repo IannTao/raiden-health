@@ -1,0 +1,13 @@
+{
+  "name": "asym",
+  "description": "合成边界：在推举顶部把左手腕压低 0.30 个肩宽，模拟左右高度不一致。",
+  "synthetic": true,
+  "expected": {
+    "reps": 3,
+    "pauses": 0,
+    "amplitude": "complete",
+    "symmetry": "uneven",
+    "tempo": "steady"
+  },
+  "target_reps": 10
+}
