@@ -31,8 +31,8 @@ pub const TITLE: &str = "先花半分钟，确认设备与机位";
 /// Intro paragraph.
 pub const INTRO: &str = "接下来依次看三件事：摄像头画面、语音试听、机位摆放。\n\
      每一步都可以点「稍后跳过」直接进入首页，之后也能在「应用设置」里随时修改。";
-/// Skip button. Present on every step.
-pub const SKIP_LABEL: &str = "稍后跳过";
+/// Skip button. Pinned to the top-right of every step.
+pub const SKIP_LABEL: &str = "稍后跳过（直达首页）";
 /// Skip explanation under the buttons.
 pub const SKIP_HINT: &str = "跳过只是把这次初检收起来，不会改变任何设置，也不影响之后开练。";
 /// Footer promise.
@@ -65,6 +65,9 @@ pub const VOICE_STEP_LOADING_HINT: &str = "本地语音模型正在加载，通�
 /// Global-mute hint.
 pub const VOICE_STEP_MUTED_HINT: &str =
     "现在是全局静音：可以先在右下角打开声音再试听；文字提示仍会照常显示。";
+/// Where to change the voice coach later.
+pub const VOICE_SETTINGS_HINT: &str =
+    "想换引擎、调语速或关掉某一类语音，可以在「应用设置 → 语音教练」里修改。";
 /// Placement step title.
 pub const PLACEMENT_STEP_TITLE: &str = "第 3 步 · 摆好摄像头与机位";
 /// Placement step body.
@@ -351,6 +354,10 @@ mod tests {
 
     #[test]
     fn skipping_is_offered_on_every_step() {
+        // The top-right button is the acceptance wording, including where it
+        // goes: straight to the shell, no detour.
+        assert!(SKIP_LABEL.contains("稍后跳过"));
+        assert!(SKIP_LABEL.contains("直达首页"));
         let mut flow = OnboardingFlow::default();
         for step in OnboardingStep::ALL {
             assert_eq!(flow.step(), step);
@@ -491,6 +498,7 @@ mod tests {
             VOICE_STEP_READY_HINT,
             VOICE_STEP_LOADING_HINT,
             VOICE_STEP_MUTED_HINT,
+            VOICE_SETTINGS_HINT,
             PLACEMENT_STEP_TITLE,
             PLACEMENT_STEP_BODY,
             PLACEMENT_DISTANCE_LABEL,

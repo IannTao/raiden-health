@@ -52,6 +52,12 @@ struct OnboardingNotice(String);
 #[derive(Component, Clone, Copy)]
 struct StepPanel(OnboardingStep);
 
+#[derive(Component, Clone, Copy)]
+struct StepChip(OnboardingStep);
+
+#[derive(Component, Clone, Copy)]
+struct StepChipLabel(OnboardingStep);
+
 #[derive(Component)]
 struct ProgressText;
 
@@ -102,6 +108,7 @@ pub fn plugin(app: &mut App) {
                 sync_voice_step,
                 sync_voice_preview_button,
                 sync_flow_ui,
+                sync_step_bar,
             )
                 .chain()
                 .run_if(in_state(Screen::Onboarding)),
@@ -152,26 +159,50 @@ fn setup(
                 BorderColor::all(theme::SURFACE_BORDER),
             ))
             .with_children(|card| {
+                // Header: brand, the three-step bar and the always-visible
+                // 「稍后跳过」 from the UI spec's M0-3 layout.
                 card.spawn((
                     Node {
                         width: percent(100),
                         justify_content: JustifyContent::SpaceBetween,
                         align_items: AlignItems::Center,
-                        column_gap: px(12),
+                        column_gap: px(16),
                         ..default()
                     },
                     children![
-                        ui::text("RAIDEN HEALTH", 13.0, theme::ACCENT),
                         (
-                            ui::text(flow.0.progress_label(), 13.0, theme::ACCENT),
-                            ProgressText,
+                            Node {
+                                flex_direction: FlexDirection::Column,
+                                row_gap: px(2),
+                                flex_shrink: 0.0,
+                                ..default()
+                            },
+                            children![
+                                ui::text("RAIDEN HEALTH", 13.0, theme::ACCENT),
+                                ui::text(onboarding::CARD_LABEL, 12.0, theme::TEXT_FAINT),
+                            ],
                         ),
-                        ui::text(onboarding::CARD_LABEL, 13.0, theme::TEXT_FAINT),
+                        step_bar(flow.0),
+                        (
+                            Node {
+                                flex_direction: FlexDirection::Column,
+                                align_items: AlignItems::FlexEnd,
+                                row_gap: px(4),
+                                flex_shrink: 0.0,
+                                ..default()
+                            },
+                            children![skip_button(), progress_label(flow.0)],
+                        ),
                     ],
                 ));
 
                 card.spawn(ui::paragraph(onboarding::TITLE, 30.0, theme::TEXT_PRIMARY));
-                card.spawn(ui::paragraph(onboarding::INTRO, 16.0, theme::TEXT_MUTED));
+                card.spawn(ui::paragraph(onboarding::INTRO, 15.0, theme::TEXT_MUTED));
+                card.spawn(ui::paragraph(
+                    onboarding::SKIP_HINT,
+                    12.5,
+                    theme::TEXT_FAINT,
+                ));
                 card.spawn(ui::divider());
 
                 card.spawn((
@@ -203,6 +234,124 @@ fn setup(
         });
 }
 
+/// Horizontal three-step bar; the active chip follows the flow cursor.
+fn step_bar(flow: OnboardingFlow) -> impl Bundle {
+    (
+        Node {
+            flex_direction: FlexDirection::Row,
+            align_items: AlignItems::Center,
+            column_gap: px(8),
+            ..default()
+        },
+        children![
+            step_chip(OnboardingStep::Camera, flow),
+            step_chip(OnboardingStep::Voice, flow),
+            step_chip(OnboardingStep::Placement, flow),
+        ],
+    )
+}
+
+fn step_chip(step: OnboardingStep, flow: OnboardingFlow) -> impl Bundle {
+    let active = flow.step() == step;
+    (
+        Node {
+            padding: UiRect::axes(px(10), px(5)),
+            border: UiRect::all(px(1)),
+            border_radius: BorderRadius::all(px(999)),
+            ..default()
+        },
+        BackgroundColor(if active {
+            theme::ACCENT.with_alpha(0.16)
+        } else {
+            theme::SURFACE_ALT
+        }),
+        BorderColor::all(if active {
+            theme::ACCENT
+        } else {
+            theme::SURFACE_BORDER
+        }),
+        StepChip(step),
+        children![(
+            ui::text(
+                format!("{} {}", step.number(), step.short_label()),
+                12.5,
+                if active {
+                    theme::ACCENT
+                } else {
+                    theme::TEXT_FAINT
+                },
+            ),
+            StepChipLabel(step),
+        )],
+    )
+}
+
+fn progress_label(flow: OnboardingFlow) -> impl Bundle {
+    (
+        ui::text(flow.progress_label(), 12.0, theme::TEXT_FAINT),
+        ProgressText,
+    )
+}
+
+/// 「稍后跳过（直达首页）」, pinned to the top-right of every step.
+fn skip_button() -> impl Bundle {
+    (
+        ui::button(
+            onboarding::SKIP_LABEL,
+            13.0,
+            ui::ButtonPalette::secondary(),
+            px(190),
+        ),
+        observe(
+            |_: On<PointerClick>,
+             mut session: ResMut<AppSession>,
+             store: Res<SessionStoreResource>,
+             mut status: ResMut<SaveStatus>,
+             mut next_screen: ResMut<NextState<Screen>>| {
+                mark_seen(&mut session, &store, &mut status);
+                info!("首次设备初检：已跳过，之后不再自动出现");
+                next_screen.set(Screen::Home);
+            },
+        ),
+    )
+}
+
+/// Left control column + right guidance column, as the UI spec's M0-3 layout
+/// asks: the live preview / preview button stays on the left, the plain
+/// troubleshooting path on the right.
+fn step_columns(
+    panel: &mut ChildSpawnerCommands<'_>,
+    left: impl FnOnce(&mut ChildSpawnerCommands<'_>),
+    right: impl FnOnce(&mut ChildSpawnerCommands<'_>),
+) {
+    panel
+        .spawn(Node {
+            width: percent(100),
+            flex_direction: FlexDirection::Row,
+            column_gap: px(18),
+            align_items: AlignItems::FlexStart,
+            ..default()
+        })
+        .with_children(|row| {
+            row.spawn(Node {
+                flex_grow: 1.0,
+                min_width: px(0),
+                flex_direction: FlexDirection::Column,
+                row_gap: px(10),
+                ..default()
+            })
+            .with_children(left);
+            row.spawn(Node {
+                width: px(300),
+                flex_shrink: 0.0,
+                flex_direction: FlexDirection::Column,
+                row_gap: px(10),
+                ..default()
+            })
+            .with_children(right);
+        });
+}
+
 fn spawn_camera_panel(parent: &mut ChildSpawnerCommands<'_>) {
     step_panel(parent, OnboardingStep::Camera, |panel| {
         panel.spawn(ui::paragraph(
@@ -210,70 +359,76 @@ fn spawn_camera_panel(parent: &mut ChildSpawnerCommands<'_>) {
             15.0,
             theme::TEXT_MUTED,
         ));
-        panel
-            .spawn((
-                Node {
-                    width: percent(100),
-                    height: px(240),
-                    position_type: PositionType::Relative,
-                    border: UiRect::all(px(1)),
-                    border_radius: BorderRadius::all(px(14)),
-                    overflow: Overflow::clip(),
-                    ..default()
-                },
-                BackgroundColor(Color::srgb(0.02, 0.025, 0.03)),
-                BorderColor::all(theme::SURFACE_BORDER),
-            ))
-            .with_children(|preview| {
-                preview.spawn((
-                    ImageNode::default(),
+        step_columns(
+            panel,
+            |left| {
+                left.spawn((
                     Node {
                         width: percent(100),
-                        height: percent(100),
+                        height: px(240),
+                        position_type: PositionType::Relative,
+                        border: UiRect::all(px(1)),
+                        border_radius: BorderRadius::all(px(14)),
+                        overflow: Overflow::clip(),
                         ..default()
                     },
-                    CameraPreviewImage,
+                    BackgroundColor(Color::srgb(0.02, 0.025, 0.03)),
+                    BorderColor::all(theme::SURFACE_BORDER),
+                ))
+                .with_children(|preview| {
+                    preview.spawn((
+                        ImageNode::default(),
+                        Node {
+                            width: percent(100),
+                            height: percent(100),
+                            ..default()
+                        },
+                        CameraPreviewImage,
+                    ));
+                    preview.spawn((
+                        ui::text("正在检测本机摄像头…", 15.0, theme::TEXT_MUTED),
+                        Node {
+                            position_type: PositionType::Absolute,
+                            left: px(24),
+                            right: px(24),
+                            top: px(100),
+                            justify_content: JustifyContent::Center,
+                            ..default()
+                        },
+                        TextLayout::justify(Justify::Center),
+                        CameraPreviewPlaceholder,
+                    ));
+                });
+                left.spawn((ui::text("", 13.0, theme::TEXT_MUTED), CameraText::Stats));
+            },
+            |right| {
+                right.spawn((
+                    ui::paragraph("", 13.5, theme::TEXT_MUTED),
+                    CameraText::Notice,
                 ));
-                preview.spawn((
-                    ui::text("正在检测本机摄像头…", 15.0, theme::TEXT_MUTED),
-                    Node {
-                        position_type: PositionType::Absolute,
-                        left: px(24),
-                        right: px(24),
-                        top: px(100),
-                        justify_content: JustifyContent::Center,
-                        ..default()
-                    },
-                    TextLayout::justify(Justify::Center),
-                    CameraPreviewPlaceholder,
+                right.spawn((
+                    ui::button(
+                        REFRESH_DEVICES_LABEL,
+                        14.0,
+                        ui::ButtonPalette::secondary(),
+                        percent(100),
+                    ),
+                    observe(
+                        |_: On<PointerClick>,
+                         mut scan: ResMut<OnboardingCameraScan>,
+                         mut runtime: ResMut<PoseRuntime>| {
+                            scan.0 = scan_listing();
+                            runtime.stop();
+                        },
+                    ),
                 ));
-            });
-        panel.spawn((ui::text("", 13.0, theme::TEXT_MUTED), CameraText::Stats));
-        panel.spawn((
-            ui::paragraph("", 13.5, theme::TEXT_MUTED),
-            CameraText::Notice,
-        ));
-        panel.spawn((
-            ui::button(
-                REFRESH_DEVICES_LABEL,
-                14.0,
-                ui::ButtonPalette::secondary(),
-                px(180),
-            ),
-            observe(
-                |_: On<PointerClick>,
-                 mut scan: ResMut<OnboardingCameraScan>,
-                 mut runtime: ResMut<PoseRuntime>| {
-                    scan.0 = scan_listing();
-                    runtime.stop();
-                },
-            ),
-        ));
-        panel.spawn(ui::paragraph(
-            onboarding::CAMERA_STEP_READY_HINT,
-            13.0,
-            theme::TEXT_FAINT,
-        ));
+                right.spawn(ui::paragraph(
+                    onboarding::CAMERA_STEP_READY_HINT,
+                    12.5,
+                    theme::TEXT_FAINT,
+                ));
+            },
+        );
     });
 }
 
@@ -284,42 +439,48 @@ fn spawn_voice_panel(parent: &mut ChildSpawnerCommands<'_>) {
             15.0,
             theme::TEXT_MUTED,
         ));
-        panel
-            .spawn((
-                Node {
-                    width: percent(100),
-                    flex_direction: FlexDirection::Column,
-                    row_gap: px(8),
-                    padding: UiRect::all(px(16)),
-                    border: UiRect::all(px(1)),
-                    border_radius: BorderRadius::all(px(12)),
-                    ..default()
-                },
-                BackgroundColor(theme::SURFACE_ALT),
-                BorderColor::all(theme::SURFACE_BORDER),
-            ))
-            .with_children(|card| {
-                card.spawn((ui::text("", 18.0, theme::TEXT_PRIMARY), VoiceText::Engine));
-                card.spawn(ui::paragraph(TEXT_ONLY_NOTE, 12.5, theme::TEXT_FAINT));
-                card.spawn(Node {
-                    flex_direction: FlexDirection::Row,
-                    flex_wrap: FlexWrap::Wrap,
-                    align_items: AlignItems::Center,
-                    column_gap: px(12),
-                    row_gap: px(6),
-                    ..default()
-                })
-                .with_children(|row| {
-                    row.spawn(preview_button());
-                    row.spawn((ui::text("", 13.5, theme::TEXT_MUTED), VoiceText::Hint));
+        step_columns(
+            panel,
+            |left| {
+                left.spawn((
+                    Node {
+                        width: percent(100),
+                        flex_direction: FlexDirection::Column,
+                        row_gap: px(8),
+                        padding: UiRect::all(px(16)),
+                        border: UiRect::all(px(1)),
+                        border_radius: BorderRadius::all(px(12)),
+                        ..default()
+                    },
+                    BackgroundColor(theme::SURFACE_ALT),
+                    BorderColor::all(theme::SURFACE_BORDER),
+                ))
+                .with_children(|card| {
+                    card.spawn((ui::text("", 18.0, theme::TEXT_PRIMARY), VoiceText::Engine));
+                    card.spawn(Node {
+                        flex_direction: FlexDirection::Row,
+                        flex_wrap: FlexWrap::Wrap,
+                        align_items: AlignItems::Center,
+                        column_gap: px(12),
+                        row_gap: px(6),
+                        ..default()
+                    })
+                    .with_children(|row| {
+                        row.spawn(preview_button());
+                        row.spawn((ui::text("", 13.5, theme::TEXT_MUTED), VoiceText::Hint));
+                    });
+                    card.spawn((ui::paragraph("", 13.0, theme::ACCENT), VoiceText::Notice));
                 });
-                card.spawn((ui::paragraph("", 13.0, theme::ACCENT), VoiceText::Notice));
-            });
-        panel.spawn(ui::paragraph(
-            onboarding::PLACEMENT_SETTINGS_HINT,
-            12.5,
-            theme::TEXT_FAINT,
-        ));
+            },
+            |right| {
+                right.spawn(ui::paragraph(TEXT_ONLY_NOTE, 12.5, theme::TEXT_FAINT));
+                right.spawn(ui::paragraph(
+                    onboarding::VOICE_SETTINGS_HINT,
+                    12.5,
+                    theme::TEXT_FAINT,
+                ));
+            },
+        );
     });
 }
 
@@ -330,23 +491,34 @@ fn spawn_placement_panel(parent: &mut ChildSpawnerCommands<'_>) {
             15.0,
             theme::TEXT_MUTED,
         ));
-        panel.spawn(placement_diagram());
-
-        panel.spawn(recommendation(
-            onboarding::PLACEMENT_FRONT_LABEL,
-            onboarding::PLACEMENT_FRONT_HINT,
-            theme::TEXT_PRIMARY,
-        ));
-        panel.spawn(recommendation(
-            onboarding::PLACEMENT_DIAGONAL_LABEL,
-            onboarding::PLACEMENT_DIAGONAL_HINT,
-            theme::ACCENT,
-        ));
-        panel.spawn(recommendation(
-            onboarding::PLACEMENT_PERSON_CAPTION,
-            onboarding::PLACEMENT_FRAMING_HINT,
-            theme::TEXT_PRIMARY,
-        ));
+        step_columns(
+            panel,
+            |left| {
+                left.spawn(placement_diagram());
+                left.spawn(ui::paragraph(
+                    onboarding::PLACEMENT_SETTINGS_HINT,
+                    12.5,
+                    theme::TEXT_FAINT,
+                ));
+            },
+            |right| {
+                right.spawn(recommendation(
+                    onboarding::PLACEMENT_FRONT_LABEL,
+                    onboarding::PLACEMENT_FRONT_HINT,
+                    theme::TEXT_PRIMARY,
+                ));
+                right.spawn(recommendation(
+                    onboarding::PLACEMENT_DIAGONAL_LABEL,
+                    onboarding::PLACEMENT_DIAGONAL_HINT,
+                    theme::ACCENT,
+                ));
+                right.spawn(recommendation(
+                    onboarding::PLACEMENT_PERSON_CAPTION,
+                    onboarding::PLACEMENT_FRAMING_HINT,
+                    theme::TEXT_PRIMARY,
+                ));
+            },
+        );
     });
 }
 
@@ -505,86 +677,53 @@ fn spawn_footer(parent: &mut ChildSpawnerCommands<'_>) {
     parent
         .spawn(Node {
             width: percent(100),
-            flex_direction: FlexDirection::Column,
-            row_gap: px(8),
+            flex_direction: FlexDirection::Row,
+            align_items: AlignItems::Center,
+            column_gap: px(10),
             ..default()
         })
-        .with_children(|footer| {
-            footer
-                .spawn(Node {
-                    width: percent(100),
-                    flex_direction: FlexDirection::Row,
-                    align_items: AlignItems::Center,
-                    column_gap: px(10),
-                    ..default()
-                })
-                .with_children(|row| {
-                    row.spawn((
-                        ui::button(
-                            onboarding::BACK_LABEL,
-                            15.0,
-                            ui::ButtonPalette::secondary(),
-                            px(120),
-                        ),
-                        BackButton,
-                        observe(
-                            |_: On<PointerClick>, mut flow: ResMut<OnboardingFlowState>| {
-                                flow.0.back();
-                            },
-                        ),
-                    ));
-                    row.spawn(Node {
-                        flex_grow: 1.0,
-                        ..default()
-                    });
-                    row.spawn((
-                        ui::button(
-                            onboarding::SKIP_LABEL,
-                            15.0,
-                            ui::ButtonPalette::secondary(),
-                            px(130),
-                        ),
-                        observe(
-                            |_: On<PointerClick>,
-                             mut session: ResMut<AppSession>,
-                             store: Res<SessionStoreResource>,
-                             mut status: ResMut<SaveStatus>,
-                             mut next_screen: ResMut<NextState<Screen>>| {
-                                mark_seen(&mut session, &store, &mut status);
-                                info!("首次设备初检：已跳过，之后不再自动出现");
-                                next_screen.set(Screen::Home);
-                            },
-                        ),
-                    ));
-                    row.spawn((
-                        ui::button_marked(
-                            onboarding::NEXT_LABEL,
-                            16.0,
-                            ui::ButtonPalette::primary(),
-                            px(240),
-                            NextButtonLabel,
-                        ),
-                        observe(
-                            |_: On<PointerClick>,
-                             mut flow: ResMut<OnboardingFlowState>,
-                             mut session: ResMut<AppSession>,
-                             store: Res<SessionStoreResource>,
-                             mut status: ResMut<SaveStatus>,
-                             mut next_screen: ResMut<NextState<Screen>>| {
-                                if flow.0.advance() {
-                                    return;
-                                }
-                                mark_seen(&mut session, &store, &mut status);
-                                info!("首次设备初检：已完成三步，之后不再自动出现");
-                                next_screen.set(Screen::Home);
-                            },
-                        ),
-                    ));
-                });
-            footer.spawn(ui::paragraph(
-                onboarding::SKIP_HINT,
-                12.5,
-                theme::TEXT_FAINT,
+        .with_children(|row| {
+            row.spawn((
+                ui::button(
+                    onboarding::BACK_LABEL,
+                    15.0,
+                    ui::ButtonPalette::secondary(),
+                    px(120),
+                ),
+                BackButton,
+                observe(
+                    |_: On<PointerClick>, mut flow: ResMut<OnboardingFlowState>| {
+                        flow.0.back();
+                    },
+                ),
+            ));
+            row.spawn(Node {
+                flex_grow: 1.0,
+                ..default()
+            });
+            row.spawn((
+                ui::button_marked(
+                    onboarding::NEXT_LABEL,
+                    16.0,
+                    ui::ButtonPalette::primary(),
+                    px(260),
+                    NextButtonLabel,
+                ),
+                observe(
+                    |_: On<PointerClick>,
+                     mut flow: ResMut<OnboardingFlowState>,
+                     mut session: ResMut<AppSession>,
+                     store: Res<SessionStoreResource>,
+                     mut status: ResMut<SaveStatus>,
+                     mut next_screen: ResMut<NextState<Screen>>| {
+                        if flow.0.advance() {
+                            return;
+                        }
+                        mark_seen(&mut session, &store, &mut status);
+                        info!("首次设备初检：已完成三步，之后不再自动出现");
+                        next_screen.set(Screen::Home);
+                    },
+                ),
             ));
         });
 }
@@ -861,6 +1000,41 @@ fn sync_flow_ui(
             commands.entity(entity).remove::<InteractionDisabled>();
         } else if !back_enabled && !disabled {
             commands.entity(entity).insert(InteractionDisabled);
+        }
+    }
+}
+
+/// Keeps the horizontal step bar in sync with the cursor: the current chip is
+/// filled with the accent colour, the others stay quiet.
+fn sync_step_bar(
+    flow: Res<OnboardingFlowState>,
+    mut chips: Query<(&StepChip, &mut BackgroundColor, &mut BorderColor)>,
+    mut labels: Query<(&StepChipLabel, &mut Text, &mut TextColor)>,
+) {
+    let current = flow.0.step();
+    for (chip, mut background, mut border) in &mut chips {
+        let active = chip.0 == current;
+        background.0 = if active {
+            theme::ACCENT.with_alpha(0.16)
+        } else {
+            theme::SURFACE_ALT
+        };
+        border.set_all(if active {
+            theme::ACCENT
+        } else {
+            theme::SURFACE_BORDER
+        });
+    }
+    for (label, mut text, mut color) in &mut labels {
+        let active = label.0 == current;
+        color.0 = if active {
+            theme::ACCENT
+        } else {
+            theme::TEXT_FAINT
+        };
+        let value = format!("{} {}", label.0.number(), label.0.short_label());
+        if text.as_str() != value {
+            **text = value;
         }
     }
 }
