@@ -1,0 +1,13 @@
+{
+  "name": "fast",
+  "description": "合成边界：关键点不变，时间戳压缩到 26 ms/帧（约 2.6 倍速），单次下蹲短于 0.8 秒。",
+  "synthetic": true,
+  "expected": {
+    "reps": 3,
+    "pauses": 0,
+    "depth": "complete",
+    "valgus": "stable",
+    "tempo": "fast"
+  },
+  "target_reps": 10
+}

@@ -87,7 +87,8 @@ impl AvatarRig {
     /// The goblet squat keeps its hip-drop curve. The biceps curl keeps the
     /// legs and torso at their bind pose and rotates only the forearms around
     /// the elbows, so the upper arm stays pinned to the torso side for the
-    /// whole loop.
+    /// whole loop. The reverse lunge keeps one leg planted in front while the
+    /// other trails behind and the hips drop straight down.
     pub fn animate_exercise(
         &self,
         exercise: ExerciseId,
@@ -111,10 +112,8 @@ impl AvatarRig {
             if let Some(angle) = joint_angle(exercise, *role, progress, pose_arms) {
                 transform.rotation *= Quat::from_rotation_x(angle);
             }
-            if !matches!(exercise, ExerciseId::BicepsCurl | ExerciseId::StandingPress)
-                && *role == BoneRole::Hips
-            {
-                transform.translation.y -= 0.36 * progress;
+            if *role == BoneRole::Hips {
+                transform.translation.y -= hip_drop(exercise) * progress;
             }
         }
     }
@@ -137,6 +136,20 @@ impl AvatarRig {
     }
 }
 
+/// How far the hips drop at the bottom of one repetition, in metres.
+///
+/// The squat drops 0.36 m. The reverse lunge only drops 0.22 m: the front leg
+/// bends less than a full squat, and this value keeps the front ankle at its
+/// standing height while the rear leg trails behind. The curl and the press
+/// keep the hips at the bind pose.
+fn hip_drop(exercise: ExerciseId) -> f32 {
+    match exercise {
+        ExerciseId::BicepsCurl | ExerciseId::StandingPress => 0.0,
+        ExerciseId::ReverseLunge => 0.22,
+        _ => 0.36,
+    }
+}
+
 /// Joint rotation (radians) for one progress value in `0.0..=1.0`.
 ///
 /// Negative X rotation pitches a downward bone forward (+Z). The thigh/shin
@@ -150,6 +163,11 @@ impl AvatarRig {
 /// For the standing press, `progress` runs from the start position (`0.0`,
 /// upper arms forward, forearms folded up) to overhead (`1.0`, both arms
 /// extended straight up). The legs and torso stay at the bind pose.
+///
+/// For the reverse lunge, `progress` runs from standing (`0.0`) to the bottom
+/// of the lunge (`1.0`): the left leg stays in front (thigh forward, shin
+/// nearly vertical), the right leg trails behind, and the torso leans forward
+/// slightly while the arms hold the dumbbells at the sides.
 fn joint_angle(
     exercise: ExerciseId,
     role: BoneRole,
@@ -176,6 +194,27 @@ fn joint_angle(
                 // 0 → forearm folded up, 1 → forearm in line overhead.
                 Some(1.57 * (1.0 - progress))
             }
+            _ => None,
+        };
+    }
+    if exercise == ExerciseId::ReverseLunge {
+        return match role {
+            BoneRole::Hips => Some(-0.08 * progress),
+            BoneRole::Spine => Some(-0.06 * progress),
+            BoneRole::Chest => Some(-0.02 * progress),
+            BoneRole::Head => Some(0.10 * progress),
+            // Front (left) leg: thigh forward, shin back under the shoulder.
+            BoneRole::LeftThigh => Some(-0.90 * progress),
+            BoneRole::LeftShin => Some(1.00 * progress),
+            BoneRole::LeftFoot => Some(-0.15 * progress),
+            // Rear (right) leg: the thigh trails back and the knee folds.
+            BoneRole::RightThigh => Some(0.45 * progress),
+            BoneRole::RightShin => Some(0.34 * progress),
+            BoneRole::RightFoot => Some(-0.50 * progress),
+            BoneRole::LeftUpperArm | BoneRole::RightUpperArm if pose_arms => {
+                Some(-0.12 - 0.05 * progress)
+            }
+            BoneRole::LeftForeArm | BoneRole::RightForeArm if pose_arms => Some(-0.25 * progress),
             _ => None,
         };
     }
@@ -275,6 +314,42 @@ mod tests {
                 false
             ),
             None
+        );
+    }
+
+    #[test]
+    fn the_reverse_lunge_keeps_one_leg_in_front_and_both_feet_near_the_floor() {
+        let thigh = joint_angle(ExerciseId::ReverseLunge, BoneRole::LeftThigh, 1.0, true).unwrap();
+        let shin = joint_angle(ExerciseId::ReverseLunge, BoneRole::LeftShin, 1.0, true).unwrap();
+        let rear_thigh =
+            joint_angle(ExerciseId::ReverseLunge, BoneRole::RightThigh, 1.0, true).unwrap();
+        let rear_shin =
+            joint_angle(ExerciseId::ReverseLunge, BoneRole::RightShin, 1.0, true).unwrap();
+        assert!(thigh < 0.0, "the front thigh swings forward");
+        assert!(shin > 0.0, "the front shin comes back under the knee");
+        assert!(rear_thigh > 0.0, "the trailing thigh swings back");
+        assert!(rear_shin > 0.0, "the trailing knee folds");
+        assert!(thigh.abs() < rear_thigh.abs() + 2.0);
+        assert_eq!(
+            joint_angle(ExerciseId::ReverseLunge, BoneRole::LeftThigh, 0.0, true),
+            Some(0.0)
+        );
+        assert_eq!(hip_drop(ExerciseId::ReverseLunge), 0.22);
+        assert_eq!(hip_drop(ExerciseId::GobletSquat), 0.36);
+        assert_eq!(hip_drop(ExerciseId::BicepsCurl), 0.0);
+        assert_eq!(hip_drop(ExerciseId::StandingPress), 0.0);
+
+        // Forward kinematics: hips at 1.0, thigh 0.42 m, shin 0.40 m. Both
+        // ankles must stay near their standing height (0.12 m) at the bottom,
+        // so the placeholder never sinks into the floor.
+        let hip = 1.0 - hip_drop(ExerciseId::ReverseLunge);
+        let ankle = |thigh: f32, shin: f32| hip - 0.42 * thigh.cos() - 0.40 * (thigh + shin).cos();
+        assert!((ankle(thigh, shin) - 0.12).abs() < 0.03);
+        assert!((ankle(rear_thigh, rear_shin) - 0.12).abs() < 0.03);
+        assert_eq!(
+            joint_angle(ExerciseId::ReverseLunge, BoneRole::LeftThigh, 1.0, false),
+            Some(-0.90),
+            "the legs keep their curve whether or not the arms are posed"
         );
     }
 

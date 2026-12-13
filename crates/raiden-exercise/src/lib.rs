@@ -8,11 +8,11 @@
 //! system, no system clock and no window/render types, so every analyzer can
 //! be driven headlessly from a timestamped keypoint sequence in `cargo test`.
 //!
-//! The goblet squat analyzer lives in `raiden-squat`; the biceps curl and
-//! standing-press analyzers live in [`biceps_curl`] and [`standing_press`]
-//! here. The remaining two V1 exercises are still metadata-only registry
-//! entries with `has_analyzer == false` until their own issues (#41 and #43)
-//! land.
+//! The goblet squat analyzer lives in `raiden-squat`; the biceps curl,
+//! standing-press and reverse-lunge analyzers live in [`biceps_curl`],
+//! [`standing_press`] and [`reverse_lunge`] here. The remaining V1 exercise
+//! (lateral raise, #41) is still a metadata-only registry entry with
+//! `has_analyzer == false` until its own issue lands.
 //!
 //! Deviation from the ADR-0009 sketch, recorded in ADR-0009: there is no
 //! `PoseFrame` wrapper type in the codebase, so the trait keeps the exact
@@ -25,6 +25,7 @@ use std::time::Duration;
 use raiden_pose::keypoint::Pose;
 
 pub mod biceps_curl;
+pub mod reverse_lunge;
 pub mod standing_press;
 
 /// Stable exercise identifier. Written to plans/history in later schema
@@ -83,6 +84,9 @@ pub enum Equipment {
     SingleDumbbell,
     /// A pair of dumbbells.
     PairOfDumbbells,
+    /// A pair of dumbbells or a single one held at the chest; the reverse
+    /// lunge is safe either way and the choice does not change the movement.
+    PairOrSingleDumbbell,
     /// Body weight only.
     Bodyweight,
 }
@@ -93,6 +97,7 @@ impl Equipment {
         match self {
             Self::SingleDumbbell => "单只哑铃",
             Self::PairOfDumbbells => "一对哑铃",
+            Self::PairOrSingleDumbbell => "一对或单只哑铃",
             Self::Bodyweight => "自重",
         }
     }
@@ -330,14 +335,23 @@ pub const GOBLET_SQUAT_SPEC: ExerciseSpec = ExerciseSpec {
     ],
 };
 
-/// 哑铃反向箭步蹲 metadata only (analyzer lands in a later issue).
+/// 哑铃反向箭步蹲 metadata. #43 delivers the analyzer, the procedural 3D
+/// demonstration and the narration. The three headline metrics are the
+/// front-leg bend depth, the front-knee inward tendency and the down-up tempo;
+/// the front / front-oblique camera cannot see torso lean or how high the rear
+/// knee stays, so the detail page declares those as not assessed.
 pub const REVERSE_LUNGE_SPEC: ExerciseSpec = ExerciseSpec {
     id: ExerciseId::ReverseLunge,
     name_zh: "哑铃反向箭步蹲",
-    muscle_group_zh: "下肢",
-    equipment: Equipment::PairOfDumbbells,
+    muscle_group_zh: "股四头肌与臀大肌",
+    equipment: Equipment::PairOrSingleDumbbell,
     camera_position: CameraPosition::Front,
-    not_evaluated_zh: &["躯干前倾", "后腿膝盖离地高度"],
+    not_evaluated_zh: &[
+        "躯干前倾",
+        "后腿膝盖离地高度",
+        "撤步方向（向后还是向前）",
+        "侧视角下的膝踝角度",
+    ],
     typical_duration_minutes: 6,
     rep_range: RepRange {
         min: 8,
@@ -346,7 +360,7 @@ pub const REVERSE_LUNGE_SPEC: ExerciseSpec = ExerciseSpec {
     },
     default_sets: 3,
     default_rest_seconds: 60,
-    has_analyzer: false,
+    has_analyzer: true,
     default_demo_mode: DemoMode::Full,
     tempo_seconds: 4,
     metrics: [
@@ -354,19 +368,34 @@ pub const REVERSE_LUNGE_SPEC: ExerciseSpec = ExerciseSpec {
             name: "前腿屈膝深度",
             direction: MetricDirection::HigherIsBetter,
             unit: "%",
-            trend: HIGHER_TREND,
+            trend: MetricTrendText {
+                insufficient: "组数还少，暂时看不出变化 –",
+                improving: "前腿弯曲得越来越充分 ↑",
+                stable: "整体比较稳定 →",
+                slipping: "深度略有回落，下次可以多留意 ↓",
+            },
         },
         MetricSpec {
             name: "前膝内扣倾向",
             direction: MetricDirection::LowerIsBetter,
             unit: "%",
-            trend: LOWER_TREND,
+            trend: MetricTrendText {
+                insufficient: "数据还少，暂时看不出变化 –",
+                improving: "前膝向内靠的情况在减少 ↑",
+                stable: "整体比较稳定 →",
+                slipping: "前膝向内靠的情况略有增加，可以多留意 ↓",
+            },
         },
         MetricSpec {
             name: "下-上节奏",
             direction: MetricDirection::LowerIsBetter,
             unit: "%",
-            trend: LOWER_TREND,
+            trend: MetricTrendText {
+                insufficient: "数据还少，暂时看不出变化 –",
+                improving: "下蹲偏快的情况在减少 ↑",
+                stable: "整体比较稳定 →",
+                slipping: "下蹲偏快的情况略有增加，可以试着放慢 ↓",
+            },
         },
     ],
 };
@@ -878,8 +907,69 @@ mod tests {
     }
 
     #[test]
+    fn reverse_lunge_spec_matches_the_issue_43_product_values() {
+        let spec = ExerciseId::ReverseLunge.spec();
+        assert_eq!(spec.name_zh, "哑铃反向箭步蹲");
+        assert_eq!(spec.muscle_group_zh, "股四头肌与臀大肌");
+        assert_eq!(spec.equipment, Equipment::PairOrSingleDumbbell);
+        assert_eq!(spec.equipment.label_zh(), "一对或单只哑铃");
+        assert_eq!(spec.camera_position, CameraPosition::Front);
+        assert_eq!(
+            spec.rep_range,
+            RepRange {
+                min: 8,
+                max: 12,
+                default: 10
+            }
+        );
+        assert_eq!(spec.default_sets, 3);
+        assert_eq!(spec.default_rest_seconds, 60);
+        assert_eq!(spec.rep_range.clamp(2), 8);
+        assert_eq!(spec.rep_range.clamp(20), 12);
+        assert!(spec.has_analyzer);
+        assert_eq!(spec.typical_duration_minutes, 6);
+        let names: Vec<&str> = spec.metrics.iter().map(|metric| metric.name).collect();
+        assert_eq!(names, ["前腿屈膝深度", "前膝内扣倾向", "下-上节奏"]);
+        assert_eq!(spec.metrics[0].direction, MetricDirection::HigherIsBetter);
+        assert_eq!(spec.metrics[1].direction, MetricDirection::LowerIsBetter);
+        assert_eq!(spec.metrics[2].direction, MetricDirection::LowerIsBetter);
+        for banned in ["标准", "错误", "不达标", "诊断", "治疗", "医疗"] {
+            for text in [spec.name_zh, spec.muscle_group_zh]
+                .into_iter()
+                .chain(spec.not_evaluated_zh.iter().copied())
+                .chain(spec.metrics.iter().map(|metric| metric.name))
+            {
+                assert!(!text.contains(banned), "{text:?} contains {banned}");
+            }
+        }
+        for item in ["躯干前倾", "后腿膝盖离地高度", "撤步方向（向后还是向前）"]
+        {
+            assert!(
+                spec.not_evaluated_zh.contains(&item),
+                "the detail page must declare that {item} is not assessed"
+            );
+        }
+    }
+
+    #[test]
+    fn reverse_lunge_analyzer_runs_through_the_shared_interface() {
+        let mut analyzer: Box<dyn ExerciseAnalyzer> = reverse_lunge::create_analyzer(
+            spec_for(ExerciseId::ReverseLunge)
+                .unwrap()
+                .rep_range
+                .default,
+        );
+        assert_eq!(analyzer.exercise_id(), ExerciseId::ReverseLunge);
+        let summary = analyzer.finish_set();
+        assert_eq!(summary.exercise_id, ExerciseId::ReverseLunge);
+        assert_eq!(summary.metrics.len(), 3);
+        assert_eq!(summary.target_reps, 10);
+    }
+
+    #[test]
     fn future_exercises_are_metadata_only_until_their_own_issue_lands() {
-        for id in [ExerciseId::ReverseLunge, ExerciseId::LateralRaise] {
+        {
+            let id = ExerciseId::LateralRaise;
             let spec = id.spec();
             assert!(
                 !spec.has_analyzer,
@@ -895,6 +985,10 @@ mod tests {
         assert!(
             ExerciseId::StandingPress.spec().has_analyzer,
             "#42 delivers the standing-press analyzer"
+        );
+        assert!(
+            ExerciseId::ReverseLunge.spec().has_analyzer,
+            "#43 delivers the reverse-lunge analyzer"
         );
         assert_eq!(spec_for(ExerciseId::BicepsCurl).unwrap().rep_range.min, 8);
         assert_eq!(spec_for(ExerciseId::BicepsCurl).unwrap().rep_range.max, 15);

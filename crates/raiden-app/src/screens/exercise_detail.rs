@@ -96,6 +96,21 @@ pub const PRESS_STANCE_HINTS: [&str; 2] = [
     "退后 2–3 米，确认从肩膀到手腕都在画面里；前斜 30°–45° 也能看清两侧高度。",
 ];
 
+/// Reverse-lunge guide: one leg stays in front, the other steps back.
+pub const LUNGE_KEY_POINTS: [&str; 3] = [
+    "双手持哑铃自然垂在身体两侧，双脚站稳。",
+    "重心放在前脚，另一只脚向后撤一步，前脚踩实。",
+    "重心垂直向下，前腿弯曲到比较深的位置，再慢慢站起。",
+];
+pub const LUNGE_CAUTIONS: [&str; 2] = [
+    "先扶墙或椅子找平衡也可以，膝盖有不适就先停下休息。",
+    "如果出现疼痛或明显不适，请立即停止并休息，不必勉强继续。",
+];
+pub const LUNGE_STANCE_HINTS: [&str; 2] = [
+    "把摄像头放在正前方，高度大致与胸口齐平。",
+    "退后 2–3 米，确认从头部到双脚都在画面里；前斜 30°–45° 也能看清前膝方向。",
+];
+
 /// Per-exercise reading-panel copy.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ExerciseGuide {
@@ -117,6 +132,11 @@ pub const fn guide_for(exercise: ExerciseId) -> ExerciseGuide {
             key_points: &PRESS_KEY_POINTS,
             cautions: &PRESS_CAUTIONS,
             stance: &PRESS_STANCE_HINTS,
+        },
+        ExerciseId::ReverseLunge => ExerciseGuide {
+            key_points: &LUNGE_KEY_POINTS,
+            cautions: &LUNGE_CAUTIONS,
+            stance: &LUNGE_STANCE_HINTS,
         },
         _ => ExerciseGuide {
             key_points: &KEY_POINTS,
@@ -918,6 +938,30 @@ mod tests {
     }
 
     #[test]
+    fn the_reverse_lunge_panel_reads_its_own_copy_and_declares_the_compensations() {
+        let guide = guide_for(ExerciseId::ReverseLunge);
+        assert_eq!(guide.key_points, &LUNGE_KEY_POINTS);
+        assert_ne!(guide.key_points, &KEY_POINTS);
+        assert_ne!(guide.key_points, &CURL_KEY_POINTS);
+        assert_ne!(guide.key_points, &PRESS_KEY_POINTS);
+        assert!(
+            guide
+                .key_points
+                .iter()
+                .any(|line| line.contains("向后撤一步"))
+        );
+        let text = not_evaluated_text(ExerciseId::ReverseLunge.spec());
+        for item in [
+            "躯干前倾",
+            "后腿膝盖离地高度",
+            "撤步方向（向后还是向前）",
+            "侧视角下的膝踝角度",
+        ] {
+            assert!(text.contains(item), "{text} must declare {item}");
+        }
+    }
+
+    #[test]
     fn visible_copy_avoids_absolute_and_medical_wording() {
         let banned = [
             "标准",
@@ -963,9 +1007,13 @@ mod tests {
         texts.extend(PRESS_KEY_POINTS.map(str::to_string));
         texts.extend(PRESS_CAUTIONS.map(str::to_string));
         texts.extend(PRESS_STANCE_HINTS.map(str::to_string));
+        texts.extend(LUNGE_KEY_POINTS.map(str::to_string));
+        texts.extend(LUNGE_CAUTIONS.map(str::to_string));
+        texts.extend(LUNGE_STANCE_HINTS.map(str::to_string));
         texts.push(not_evaluated_text(&GOBLET_SQUAT_SPEC));
         texts.push(not_evaluated_text(ExerciseId::BicepsCurl.spec()));
         texts.push(not_evaluated_text(ExerciseId::StandingPress.spec()));
+        texts.push(not_evaluated_text(ExerciseId::ReverseLunge.spec()));
         texts.push(params_summary(QuickStart::new(
             ExerciseId::GobletSquat,
             3,

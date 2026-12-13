@@ -212,9 +212,69 @@ pub const STANDING_PRESS_BRIEF_NARRATION: &[NarrationLine] = &[
     },
 ];
 
+/// 哑铃反向箭步蹲 stance: a pair of dumbbells at the sides (or one at the chest).
+const LUNGE_SETUP_LINE: &str = "双脚站稳，双手持哑铃自然垂在身体两侧。";
+/// The trailing step.
+const LUNGE_STEP_LINE: &str = "重心放在前脚，另一只脚向后撤一步。";
+/// Lowering straight down.
+const LUNGE_LOWER_LINE: &str = "呼气，重心垂直向下，前腿慢慢弯曲。";
+/// Knee tracking, the item the knee-inward metric watches.
+const LUNGE_KNEE_LINE: &str = "前膝对准脚尖，不要向内扣。";
+/// Bottom position.
+const LUNGE_DEPTH_LINE: &str = "下到前腿弯得比较深、身体仍然稳定的位置。";
+/// Standing back up.
+const LUNGE_STAND_LINE: &str = "吸气，前脚踩稳，慢慢站回直立。";
+/// Hand-off to the first set.
+const LUNGE_READY_LINE: &str = "准备开始训练，左右各做几次，动作放稳。";
+
+/// Seven-line 哑铃反向箭步蹲 opening narration, sharing the squat programme
+/// clock.
+pub const REVERSE_LUNGE_FULL_NARRATION: &[NarrationLine] = &[
+    NarrationLine {
+        at_seconds: 0.8,
+        text: LUNGE_SETUP_LINE,
+    },
+    NarrationLine {
+        at_seconds: 5.8,
+        text: LUNGE_STEP_LINE,
+    },
+    NarrationLine {
+        at_seconds: 10.8,
+        text: LUNGE_LOWER_LINE,
+    },
+    NarrationLine {
+        at_seconds: 15.8,
+        text: LUNGE_KNEE_LINE,
+    },
+    NarrationLine {
+        at_seconds: 20.8,
+        text: LUNGE_DEPTH_LINE,
+    },
+    NarrationLine {
+        at_seconds: 25.8,
+        text: LUNGE_STAND_LINE,
+    },
+    NarrationLine {
+        at_seconds: 30.8,
+        text: LUNGE_READY_LINE,
+    },
+];
+
+/// Two core 哑铃反向箭步蹲 lines for the 12-second brief demonstration.
+pub const REVERSE_LUNGE_BRIEF_NARRATION: &[NarrationLine] = &[
+    NarrationLine {
+        at_seconds: 0.8,
+        text: LUNGE_SETUP_LINE,
+    },
+    NarrationLine {
+        at_seconds: 5.8,
+        text: LUNGE_KNEE_LINE,
+    },
+];
+
 /// Historical name of the full script, kept so existing callers and tests keep
 /// compiling. New code should pick [`FULL_NARRATION`] or [`BRIEF_NARRATION`]
-/// explicitly (or the matching biceps-curl script).
+/// explicitly (or the matching exercise script).
 pub const DEMO_NARRATION: &[NarrationLine] = FULL_NARRATION;
 
 /// No narration at all (the 自动跳过 strategy never enters the demo screen).
@@ -549,6 +609,57 @@ mod tests {
     #[test]
     fn standing_press_narration_avoids_absolute_and_medical_wording() {
         for line in STANDING_PRESS_FULL_NARRATION {
+            for banned in ["标准", "错误", "不达标", "诊断", "治疗", "处方", "医疗"]
+            {
+                assert!(
+                    !line.text.contains(banned),
+                    "{:?} contains {banned}",
+                    line.text
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn the_reverse_lunge_has_seven_independent_lines_and_a_two_line_brief() {
+        assert_eq!(REVERSE_LUNGE_FULL_NARRATION.len(), 7);
+        assert_eq!(REVERSE_LUNGE_BRIEF_NARRATION.len(), 2);
+        let mut previous = -1.0;
+        for line in REVERSE_LUNGE_FULL_NARRATION {
+            assert!(line.at_seconds > previous);
+            previous = line.at_seconds;
+            assert!(line.at_seconds < DEMO_DURATION_SECONDS);
+            assert!(!line.text.trim().is_empty());
+            assert!(
+                line.text.chars().count() <= 24,
+                "spoken line is too long: {}",
+                line.text
+            );
+        }
+        for brief in REVERSE_LUNGE_BRIEF_NARRATION {
+            assert!(
+                REVERSE_LUNGE_FULL_NARRATION
+                    .iter()
+                    .any(|full| full.text == brief.text),
+                "brief lunge line must reuse the full wording: {}",
+                brief.text
+            );
+        }
+        // The lunge script must not silently reuse another movement's copy.
+        for line in REVERSE_LUNGE_FULL_NARRATION {
+            assert!(!FULL_NARRATION.iter().any(|other| other.text == line.text));
+            assert!(
+                !BICEPS_CURL_FULL_NARRATION
+                    .iter()
+                    .any(|other| other.text == line.text)
+            );
+            assert!(
+                !STANDING_PRESS_FULL_NARRATION
+                    .iter()
+                    .any(|other| other.text == line.text)
+            );
+        }
+        for line in REVERSE_LUNGE_FULL_NARRATION {
             for banned in ["标准", "错误", "不达标", "诊断", "治疗", "处方", "医疗"]
             {
                 assert!(

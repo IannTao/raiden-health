@@ -1,0 +1,13 @@
+{
+  "name": "standard",
+  "description": "DVIDS Stationary Reverse Lunge（USMC 体能教学）真实视频的连续三次反向箭步蹲，抽帧到 15 FPS。",
+  "synthetic": false,
+  "expected": {
+    "reps": 3,
+    "pauses": 0,
+    "depth": "complete",
+    "valgus": "stable",
+    "tempo": "steady"
+  },
+  "target_reps": 10
+}

@@ -11,7 +11,7 @@ use raiden_exercise::{ExerciseId, ExerciseSpec};
 use raiden_history::TrainingHistory;
 
 /// Copy shown on a card whose analyzer and 3D demonstration do not exist yet.
-pub const UNAVAILABLE_HINT: &str = "这个动作的 3D 示范与跟练分析还在准备中，暂时不能进入训练；本版可以先练哑铃高脚杯深蹲、哑铃弯举或站姿哑铃推举。";
+pub const UNAVAILABLE_HINT: &str = "这个动作的 3D 示范与跟练分析还在准备中，暂时不能进入训练；本版可以先练哑铃高脚杯深蹲、哑铃反向箭步蹲、站姿哑铃推举或哑铃弯举。";
 
 /// One action-list card: registry metadata plus the user's local count.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -130,7 +130,7 @@ mod tests {
     }
 
     #[test]
-    fn the_goblet_squat_biceps_curl_and_standing_press_are_trainable() {
+    fn the_four_delivered_exercises_are_trainable() {
         let cards = action_cards(&TrainingHistory::new());
         assert!(cards[0].trainable);
         assert_eq!(cards[0].exercise, ExerciseId::GobletSquat);
@@ -161,10 +161,27 @@ mod tests {
         assert!(camera_label(press.spec()).contains("正面"));
         assert!(duration_label(press.spec()).contains("6"));
 
+        // #43 lights up the reverse-lunge card with its own metadata.
+        let lunge = cards
+            .iter()
+            .find(|card| card.exercise == ExerciseId::ReverseLunge)
+            .expect("lunge card");
+        assert!(lunge.trainable);
+        assert!(lunge.block_hint().is_none());
+        assert_eq!(availability_label(*lunge), "可以练习");
+        assert_eq!(lunge.spec().muscle_group_zh, "股四头肌与臀大肌");
+        assert!(meta_label(lunge.spec()).contains("一对或单只哑铃"));
+        assert!(camera_label(lunge.spec()).contains("正面"));
+        assert!(duration_label(lunge.spec()).contains("6"));
+        assert_eq!(completed_label(*lunge), "累计完成次数 0");
+
         for card in cards.iter().filter(|card| {
             !matches!(
                 card.exercise,
-                ExerciseId::GobletSquat | ExerciseId::BicepsCurl | ExerciseId::StandingPress
+                ExerciseId::GobletSquat
+                    | ExerciseId::BicepsCurl
+                    | ExerciseId::StandingPress
+                    | ExerciseId::ReverseLunge
             )
         }) {
             assert!(

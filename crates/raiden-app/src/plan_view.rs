@@ -417,7 +417,17 @@ mod tests {
                 10,
                 60
             ))),
-            Some(DayStartBlock::ExerciseUnavailable(ExerciseId::ReverseLunge))
+            None,
+            "#43 makes a single-exercise lunge day startable"
+        );
+        assert_eq!(
+            day_start_block(&PlanDay::single(PlanExercise::new(
+                ExerciseId::LateralRaise,
+                3,
+                12,
+                60
+            ))),
+            Some(DayStartBlock::ExerciseUnavailable(ExerciseId::LateralRaise))
         );
         let multi = PlanDay::new(vec![
             PlanExercise::new(ExerciseId::GobletSquat, 3, 10, 60),

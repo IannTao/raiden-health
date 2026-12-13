@@ -1,0 +1,13 @@
+{
+  "name": "shallow",
+  "description": "合成边界：把髋部垂直下沉压缩到真实的 45%，每次仍然算有效次数，但没有弯到足够深的位置。",
+  "synthetic": true,
+  "expected": {
+    "reps": 3,
+    "pauses": 0,
+    "depth": "incomplete",
+    "valgus": "stable",
+    "tempo": "steady"
+  },
+  "target_reps": 10
+}
