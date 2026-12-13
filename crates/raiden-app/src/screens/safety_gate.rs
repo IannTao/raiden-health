@@ -5,7 +5,9 @@ use bevy::ui_widgets::Button;
 
 use crate::safety_copy::SAFETY_CLAUSES;
 use crate::screens::Screen;
-use crate::session::{AppSession, SaveStatus, SessionStoreResource, persist};
+use crate::session::{
+    AppSession, SaveStatus, SessionStoreResource, initial_screen, persist, screen_after_gate,
+};
 use crate::{theme, ui};
 
 #[derive(Component)]
@@ -28,7 +30,9 @@ fn setup(
     mut next_screen: ResMut<NextState<Screen>>,
 ) {
     if session.can_start_workout() {
-        next_screen.set(Screen::Home);
+        // A stale acknowledgement cannot get here, so this is the first pass
+        // (device check) or a returning user (home).
+        next_screen.set(initial_screen(&session));
         return;
     }
 
@@ -165,7 +169,7 @@ fn setup(
                         match session.confirm_safety_gate() {
                             Ok(()) => {
                                 persist(&session, &store, &mut status);
-                                next_screen.set(Screen::Home);
+                                next_screen.set(screen_after_gate(&session));
                             }
                             Err(_) => {
                                 for (mut text, mut color) in &mut hints {

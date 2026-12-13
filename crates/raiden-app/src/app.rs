@@ -25,6 +25,9 @@ pub fn run() {
             "workout" if app_session.can_start_workout() => Some(screens::Screen::WorkoutPreview),
             "history" if app_session.can_start_workout() => Some(screens::Screen::History),
             "home" if app_session.can_start_workout() => Some(screens::Screen::Home),
+            // Manual acceptance / smoke-test entry for the one-time device
+            // check; like every switch above it never bypasses the gate.
+            "onboarding" if app_session.can_start_workout() => Some(screens::Screen::Onboarding),
             "plan" if app_session.can_start_workout() => Some(screens::Screen::Plan),
             "settings" if app_session.can_start_workout() => Some(screens::Screen::Settings),
             "detail" if app_session.can_start_workout() => Some(screens::Screen::ExerciseDetail),
@@ -110,7 +113,10 @@ pub fn run() {
             crate::beat::BeatSoundPlugin,
             perf::PerfPlugin,
         ))
-        .add_systems(Startup, (setup_camera, font::log_font_availability));
+        .add_systems(
+            Startup,
+            (setup_camera, font::log_font_availability, log_start_screen),
+        );
 
     match outcome.status {
         LoadStatus::Loaded => info!("已恢复本地会话：{store_path}"),
@@ -135,6 +141,18 @@ impl Plugin for RaidenUiPlugin {
         screens::plugin(app);
         voice::plugin(app);
     }
+}
+
+/// One line of acceptance evidence for the launch routing: gate, one-time
+/// device check or the shell. Logged from `Startup` so the tracing subscriber
+/// installed by the default plugins is already listening.
+fn log_start_screen(state: Res<State<screens::Screen>>, session: Res<AppSession>) {
+    info!(
+        "启动界面：{:?}（已通过安全门禁：{}，待完成首次初检：{}）",
+        state.get(),
+        session.can_start_workout(),
+        session.needs_onboarding()
+    );
 }
 
 fn setup_camera(mut commands: Commands) {

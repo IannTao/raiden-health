@@ -4,6 +4,7 @@ mod demonstration;
 mod exercise_detail;
 mod history;
 mod home;
+mod onboarding;
 mod plan;
 mod rest;
 mod safety_gate;
@@ -19,13 +20,18 @@ mod workout_companion;
 mod workout_preview;
 
 /// Top-level UI screens. `Home`, `Plan`, `History` and `Settings` share the
-/// persistent left navigation shell; `Demonstration`, `StationCheck`,
-/// `WorkoutPreview`, `Rest` and `Summary` are the immersive workout flow and
-/// deliberately have no shell.
+/// persistent left navigation shell; `SafetyGate` and `Onboarding` are the
+/// pre-shell pages, and `Demonstration`, `StationCheck`, `WorkoutPreview`,
+/// `Rest` and `Summary` are the immersive workout flow. None of those render
+/// the rail.
 #[derive(States, Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
 pub enum Screen {
     #[default]
     SafetyGate,
+    /// One-time device check shown after a first safety confirmation (#38).
+    /// Full-screen, like the gate: the shell is only one click away through
+    /// 「稍后跳过」.
+    Onboarding,
     Home,
     /// Navigation skeleton for the workout-plan feature (#44).
     Plan,
@@ -75,6 +81,7 @@ impl Screen {
             Self::History => Some(NavSection::History),
             Self::Settings => Some(NavSection::Settings),
             Self::SafetyGate
+            | Self::Onboarding
             | Self::ExerciseDetail
             | Self::Demonstration
             | Self::StationCheck
@@ -196,6 +203,7 @@ pub fn in_3d_stage(state: Res<State<Screen>>) -> bool {
 
 pub fn plugin(app: &mut App) {
     safety_gate::plugin(app);
+    onboarding::plugin(app);
     home::plugin(app);
     plan::plugin(app);
     history::plugin(app);
@@ -245,6 +253,7 @@ mod tests {
         }
         for screen in [
             Screen::SafetyGate,
+            Screen::Onboarding,
             Screen::ExerciseDetail,
             Screen::Demonstration,
             Screen::StationCheck,
@@ -262,6 +271,7 @@ mod tests {
         assert!(Screen::ExerciseDetail.shows_3d_stage());
         for screen in [
             Screen::SafetyGate,
+            Screen::Onboarding,
             Screen::Home,
             Screen::Plan,
             Screen::History,
@@ -288,6 +298,7 @@ mod tests {
         }
         for screen in [
             Screen::SafetyGate,
+            Screen::Onboarding,
             Screen::Home,
             Screen::Plan,
             Screen::History,

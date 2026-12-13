@@ -17,6 +17,7 @@ pub use history_store::HistoryLoadOutcome;
 pub use plans_store::{PLANS_SCHEMA_VERSION, PlansLoadOutcome};
 pub use session_store::{
     AvatarSettings, CORRUPT_BACKUP_COUNT, CachedAvatar, CameraSettings, LoadOutcome, LoadStatus,
-    MAX_CACHED_AVATARS, SAFETY_POLICY_VERSION, SCHEMA_VERSION, SafetySettings, SessionSnapshot,
-    SessionStore, StoreError, TrainingSettings, UiSettings, VoiceRate, VoiceSettings,
+    MAX_CACHED_AVATARS, OnboardingSettings, SAFETY_POLICY_VERSION, SCHEMA_VERSION, SafetySettings,
+    SessionSnapshot, SessionStore, StoreError, TrainingSettings, UiSettings, VoiceRate,
+    VoiceSettings,
 };
