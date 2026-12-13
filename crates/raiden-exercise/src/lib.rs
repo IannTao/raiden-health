@@ -8,10 +8,11 @@
 //! system, no system clock and no window/render types, so every analyzer can
 //! be driven headlessly from a timestamped keypoint sequence in `cargo test`.
 //!
-//! The goblet squat analyzer lives in `raiden-squat`; the biceps curl analyzer
-//! lives in [`biceps_curl`] here. The remaining three V1 exercises are still
-//! metadata-only registry entries with `has_analyzer == false` until their own
-//! issues (#41–#43) land.
+//! The goblet squat analyzer lives in `raiden-squat`; the biceps curl and
+//! standing-press analyzers live in [`biceps_curl`] and [`standing_press`]
+//! here. The remaining two V1 exercises are still metadata-only registry
+//! entries with `has_analyzer == false` until their own issues (#41 and #43)
+//! land.
 //!
 //! Deviation from the ADR-0009 sketch, recorded in ADR-0009: there is no
 //! `PoseFrame` wrapper type in the codebase, so the trait keeps the exact
@@ -24,6 +25,7 @@ use std::time::Duration;
 use raiden_pose::keypoint::Pose;
 
 pub mod biceps_curl;
+pub mod standing_press;
 
 /// Stable exercise identifier. Written to plans/history in later schema
 /// versions, so the string form must never change or be reused.
@@ -369,11 +371,14 @@ pub const REVERSE_LUNGE_SPEC: ExerciseSpec = ExerciseSpec {
     ],
 };
 
-/// 站姿哑铃推举 metadata only (analyzer lands in a later issue).
+/// 站姿哑铃推举 metadata. #42 delivers the analyzer, 3D demo and narration;
+/// the front camera can see both wrists, so the three headline metrics are
+/// reach, left/right height symmetry and tempo. Torso lean-back is explicitly
+/// not assessed and the detail page declares it.
 pub const STANDING_PRESS_SPEC: ExerciseSpec = ExerciseSpec {
     id: ExerciseId::StandingPress,
     name_zh: "站姿哑铃推举",
-    muscle_group_zh: "肩部",
+    muscle_group_zh: "三角肌前束与肱三头肌",
     equipment: Equipment::PairOfDumbbells,
     camera_position: CameraPosition::Front,
     not_evaluated_zh: &["躯干后仰", "手腕角度"],
@@ -385,7 +390,7 @@ pub const STANDING_PRESS_SPEC: ExerciseSpec = ExerciseSpec {
     },
     default_sets: 3,
     default_rest_seconds: 60,
-    has_analyzer: false,
+    has_analyzer: true,
     default_demo_mode: DemoMode::Full,
     tempo_seconds: 3,
     metrics: [
@@ -393,19 +398,34 @@ pub const STANDING_PRESS_SPEC: ExerciseSpec = ExerciseSpec {
             name: "推举幅度",
             direction: MetricDirection::HigherIsBetter,
             unit: "%",
-            trend: HIGHER_TREND,
+            trend: MetricTrendText {
+                insufficient: "组数还少，暂时看不出变化 –",
+                improving: "推举高度在逐步提高 ↑",
+                stable: "整体比较稳定 →",
+                slipping: "略有回落，可以多留意 ↓",
+            },
         },
         MetricSpec {
             name: "左右高度对称度",
             direction: MetricDirection::HigherIsBetter,
             unit: "%",
-            trend: HIGHER_TREND,
+            trend: MetricTrendText {
+                insufficient: "组数还少，暂时看不出变化 –",
+                improving: "左右两侧越来越接近 ↑",
+                stable: "整体比较稳定 →",
+                slipping: "左右高度差异略有增加，可以多留意 ↓",
+            },
         },
         MetricSpec {
             name: "上-下节奏",
             direction: MetricDirection::LowerIsBetter,
             unit: "%",
-            trend: LOWER_TREND,
+            trend: MetricTrendText {
+                insufficient: "数据还少，暂时看不出变化 –",
+                improving: "节奏偏快的情况在减少 ↑",
+                stable: "整体比较稳定 →",
+                slipping: "节奏偏快的情况略有增加，可以试着放慢 ↓",
+            },
         },
     ],
 };
@@ -816,12 +836,50 @@ mod tests {
     }
 
     #[test]
+    fn standing_press_spec_matches_the_issue_42_product_values() {
+        let spec = ExerciseId::StandingPress.spec();
+        assert_eq!(spec.name_zh, "站姿哑铃推举");
+        assert_eq!(spec.muscle_group_zh, "三角肌前束与肱三头肌");
+        assert_eq!(spec.equipment, Equipment::PairOfDumbbells);
+        assert_eq!(spec.camera_position, CameraPosition::Front);
+        assert_eq!(
+            spec.rep_range,
+            RepRange {
+                min: 8,
+                max: 12,
+                default: 10
+            }
+        );
+        assert_eq!(spec.default_sets, 3);
+        assert_eq!(spec.default_rest_seconds, 60);
+        assert_eq!(spec.rep_range.clamp(2), 8);
+        assert_eq!(spec.rep_range.clamp(20), 12);
+        assert!(spec.has_analyzer);
+        let names: Vec<&str> = spec.metrics.iter().map(|metric| metric.name).collect();
+        assert_eq!(names, ["推举幅度", "左右高度对称度", "上-下节奏"]);
+        assert_eq!(spec.metrics[0].direction, MetricDirection::HigherIsBetter);
+        assert_eq!(spec.metrics[1].direction, MetricDirection::HigherIsBetter);
+        assert_eq!(spec.metrics[2].direction, MetricDirection::LowerIsBetter);
+        assert!(spec.not_evaluated_zh.contains(&"躯干后仰"));
+    }
+
+    #[test]
+    fn standing_press_analyzer_runs_through_the_shared_interface() {
+        let mut analyzer: Box<dyn ExerciseAnalyzer> = standing_press::create_analyzer(
+            spec_for(ExerciseId::StandingPress)
+                .unwrap()
+                .rep_range
+                .default,
+        );
+        assert_eq!(analyzer.exercise_id(), ExerciseId::StandingPress);
+        let summary = analyzer.finish_set();
+        assert_eq!(summary.exercise_id, ExerciseId::StandingPress);
+        assert_eq!(summary.metrics.len(), 3);
+    }
+
+    #[test]
     fn future_exercises_are_metadata_only_until_their_own_issue_lands() {
-        for id in [
-            ExerciseId::ReverseLunge,
-            ExerciseId::StandingPress,
-            ExerciseId::LateralRaise,
-        ] {
+        for id in [ExerciseId::ReverseLunge, ExerciseId::LateralRaise] {
             let spec = id.spec();
             assert!(
                 !spec.has_analyzer,
@@ -833,6 +891,10 @@ mod tests {
         assert!(
             ExerciseId::BicepsCurl.spec().has_analyzer,
             "#40 delivers the biceps-curl analyzer"
+        );
+        assert!(
+            ExerciseId::StandingPress.spec().has_analyzer,
+            "#42 delivers the standing-press analyzer"
         );
         assert_eq!(spec_for(ExerciseId::BicepsCurl).unwrap().rep_range.min, 8);
         assert_eq!(spec_for(ExerciseId::BicepsCurl).unwrap().rep_range.max, 15);

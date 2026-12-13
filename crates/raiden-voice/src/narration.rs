@@ -152,6 +152,66 @@ pub const BICEPS_CURL_BRIEF_NARRATION: &[NarrationLine] = &[
     },
 ];
 
+/// 站姿哑铃推举 stance: a pair of dumbbells at shoulder height.
+const PRESS_SETUP_LINE: &str = "双脚与肩同宽站稳，一对哑铃举到肩膀两侧。";
+/// Trunk position, the item the V1 analyzer explicitly does not assess.
+const PRESS_TRUNK_LINE: &str = "收紧腹部，肋骨保持向下，身体不要向后再仰。";
+/// Pressing up.
+const PRESS_RAISE_LINE: &str = "呼气，两侧一起把哑铃向上推起。";
+/// Top position.
+const PRESS_TOP_LINE: &str = "推到手臂自然伸展，哑铃稳定在头顶上方。";
+/// Lowering under control.
+const PRESS_LOWER_LINE: &str = "吸气，慢慢把哑铃放回肩膀两侧。";
+/// Symmetry and tempo reminder.
+const PRESS_PACE_LINE: &str = "全程保持匀速，左右两侧尽量一样高。";
+/// Hand-off to the first set.
+const PRESS_READY_LINE: &str = "准备开始训练，每次推举都把动作做完整。";
+
+/// Seven-line 站姿哑铃推举 opening narration, sharing the squat programme
+/// clock.
+pub const STANDING_PRESS_FULL_NARRATION: &[NarrationLine] = &[
+    NarrationLine {
+        at_seconds: 0.8,
+        text: PRESS_SETUP_LINE,
+    },
+    NarrationLine {
+        at_seconds: 5.8,
+        text: PRESS_TRUNK_LINE,
+    },
+    NarrationLine {
+        at_seconds: 10.8,
+        text: PRESS_RAISE_LINE,
+    },
+    NarrationLine {
+        at_seconds: 15.8,
+        text: PRESS_TOP_LINE,
+    },
+    NarrationLine {
+        at_seconds: 20.8,
+        text: PRESS_LOWER_LINE,
+    },
+    NarrationLine {
+        at_seconds: 25.8,
+        text: PRESS_PACE_LINE,
+    },
+    NarrationLine {
+        at_seconds: 30.8,
+        text: PRESS_READY_LINE,
+    },
+];
+
+/// Two core 站姿哑铃推举 lines for the 12-second brief demonstration.
+pub const STANDING_PRESS_BRIEF_NARRATION: &[NarrationLine] = &[
+    NarrationLine {
+        at_seconds: 0.8,
+        text: PRESS_SETUP_LINE,
+    },
+    NarrationLine {
+        at_seconds: 5.8,
+        text: PRESS_RAISE_LINE,
+    },
+];
+
 /// Historical name of the full script, kept so existing callers and tests keep
 /// compiling. New code should pick [`FULL_NARRATION`] or [`BRIEF_NARRATION`]
 /// explicitly (or the matching biceps-curl script).
@@ -439,6 +499,56 @@ mod tests {
     #[test]
     fn biceps_curl_narration_avoids_absolute_and_medical_wording() {
         for line in BICEPS_CURL_FULL_NARRATION {
+            for banned in ["标准", "错误", "不达标", "诊断", "治疗", "处方", "医疗"]
+            {
+                assert!(
+                    !line.text.contains(banned),
+                    "{:?} contains {banned}",
+                    line.text
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn the_standing_press_has_seven_independent_lines_and_a_two_line_brief() {
+        assert_eq!(STANDING_PRESS_FULL_NARRATION.len(), 7);
+        assert_eq!(STANDING_PRESS_BRIEF_NARRATION.len(), 2);
+        let mut previous = -1.0;
+        for line in STANDING_PRESS_FULL_NARRATION {
+            assert!(line.at_seconds > previous);
+            previous = line.at_seconds;
+            assert!(line.at_seconds < DEMO_DURATION_SECONDS);
+            assert!(!line.text.trim().is_empty());
+            assert!(
+                line.text.chars().count() <= 24,
+                "spoken line is too long: {}",
+                line.text
+            );
+        }
+        for brief in STANDING_PRESS_BRIEF_NARRATION {
+            assert!(
+                STANDING_PRESS_FULL_NARRATION
+                    .iter()
+                    .any(|full| full.text == brief.text),
+                "brief press line must reuse the full wording: {}",
+                brief.text
+            );
+        }
+        // The press script must not silently reuse squat or curl sentences.
+        for line in STANDING_PRESS_FULL_NARRATION {
+            assert!(!FULL_NARRATION.iter().any(|squat| squat.text == line.text));
+            assert!(
+                !BICEPS_CURL_FULL_NARRATION
+                    .iter()
+                    .any(|curl| curl.text == line.text)
+            );
+        }
+    }
+
+    #[test]
+    fn standing_press_narration_avoids_absolute_and_medical_wording() {
+        for line in STANDING_PRESS_FULL_NARRATION {
             for banned in ["标准", "错误", "不达标", "诊断", "治疗", "处方", "医疗"]
             {
                 assert!(

@@ -1,0 +1,13 @@
+{
+  "name": "standard",
+  "description": "DVIDS 美军体能教学「Barbell Standing Press」原始视频中的连续三次站姿推举，正面机位，15 FPS。",
+  "synthetic": false,
+  "expected": {
+    "reps": 3,
+    "pauses": 0,
+    "amplitude": "complete",
+    "symmetry": "symmetric",
+    "tempo": "steady"
+  },
+  "target_reps": 10
+}

@@ -1,0 +1,13 @@
+{
+  "name": "occlusion",
+  "description": "合成边界：开头连续 38 帧（约 2.53 秒）清空关键点，验证丢帧暂停与恢复。",
+  "synthetic": true,
+  "expected": {
+    "reps": 2,
+    "pauses": 1,
+    "amplitude": "complete",
+    "symmetry": "symmetric",
+    "tempo": "steady"
+  },
+  "target_reps": 10
+}
