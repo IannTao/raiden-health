@@ -9,10 +9,9 @@
 //! be driven headlessly from a timestamped keypoint sequence in `cargo test`.
 //!
 //! The goblet squat analyzer lives in `raiden-squat`; the biceps curl,
-//! standing-press and reverse-lunge analyzers live in [`biceps_curl`],
-//! [`standing_press`] and [`reverse_lunge`] here. The remaining V1 exercise
-//! (lateral raise, #41) is still a metadata-only registry entry with
-//! `has_analyzer == false` until its own issue lands.
+//! standing-press, reverse-lunge and lateral-raise analyzers live in
+//! [`biceps_curl`], [`standing_press`], [`reverse_lunge`] and
+//! [`lateral_raise`] here. Every V1 exercise now has a deterministic analyzer.
 //!
 //! Deviation from the ADR-0009 sketch, recorded in ADR-0009: there is no
 //! `PoseFrame` wrapper type in the codebase, so the trait keeps the exact
@@ -25,6 +24,7 @@ use std::time::Duration;
 use raiden_pose::keypoint::Pose;
 
 pub mod biceps_curl;
+pub mod lateral_raise;
 pub mod reverse_lunge;
 pub mod standing_press;
 
@@ -258,24 +258,6 @@ pub struct ExerciseSpec {
     /// Exactly three headline metrics, in display/trend order.
     pub metrics: [MetricSpec; 3],
 }
-
-/// Shared trend phrases for a higher-is-better metric (metadata placeholder
-/// for the not-yet-implemented exercises).
-const HIGHER_TREND: MetricTrendText = MetricTrendText {
-    insufficient: "数据还少，暂时看不出变化 –",
-    improving: "逐步更充分 ↑",
-    stable: "整体比较稳定 →",
-    slipping: "略有回落，可以多留意 ↓",
-};
-
-/// Shared trend phrases for a lower-is-better metric (metadata placeholder
-/// for the not-yet-implemented exercises).
-const LOWER_TREND: MetricTrendText = MetricTrendText {
-    insufficient: "数据还少，暂时看不出变化 –",
-    improving: "倾向在减少 ↑",
-    stable: "整体比较稳定 →",
-    slipping: "略有增加，可以多留意 ↓",
-};
 
 /// 哑铃高脚杯深蹲 metadata. Metric names match the pre-refactor UI labels
 /// (下蹲深度 / 膝盖方向 / 下 / 上节奏) and the trend phrases reproduce the
@@ -517,14 +499,18 @@ pub const BICEPS_CURL_SPEC: ExerciseSpec = ExerciseSpec {
     ],
 };
 
-/// 哑铃侧平举 metadata only (analyzer lands in a later issue).
+/// 哑铃侧平举 metadata. #41 delivers the analyzer, procedural 3D
+/// demonstration and narration. The three headline metrics are the raise
+/// height, the shoulder-elevation (shrug) tendency and the up-down tempo; the
+/// front / front-oblique camera cannot see torso swing or momentum, so the
+/// detail page declares those as not assessed.
 pub const LATERAL_RAISE_SPEC: ExerciseSpec = ExerciseSpec {
     id: ExerciseId::LateralRaise,
     name_zh: "哑铃侧平举",
-    muscle_group_zh: "肩部",
+    muscle_group_zh: "三角肌中束",
     equipment: Equipment::PairOfDumbbells,
     camera_position: CameraPosition::Front,
-    not_evaluated_zh: &["手臂旋转角度", "手腕角度"],
+    not_evaluated_zh: &["躯干代偿（摆动 / 借力）", "手臂旋转角度", "手腕角度"],
     typical_duration_minutes: 5,
     rep_range: RepRange {
         min: 10,
@@ -533,7 +519,7 @@ pub const LATERAL_RAISE_SPEC: ExerciseSpec = ExerciseSpec {
     },
     default_sets: 3,
     default_rest_seconds: 60,
-    has_analyzer: false,
+    has_analyzer: true,
     default_demo_mode: DemoMode::Full,
     tempo_seconds: 3,
     metrics: [
@@ -541,19 +527,34 @@ pub const LATERAL_RAISE_SPEC: ExerciseSpec = ExerciseSpec {
             name: "抬臂高度",
             direction: MetricDirection::HigherIsBetter,
             unit: "%",
-            trend: HIGHER_TREND,
+            trend: MetricTrendText {
+                insufficient: "组数还少，暂时看不出变化 –",
+                improving: "抬臂高度在逐步提高 ↑",
+                stable: "整体比较稳定 →",
+                slipping: "抬臂高度略有回落，可以多留意 ↓",
+            },
         },
         MetricSpec {
             name: "耸肩倾向",
             direction: MetricDirection::LowerIsBetter,
             unit: "%",
-            trend: LOWER_TREND,
+            trend: MetricTrendText {
+                insufficient: "数据还少，暂时看不出变化 –",
+                improving: "耸肩的情况在减少 ↑",
+                stable: "整体比较稳定 →",
+                slipping: "耸肩的情况略有增加，可以多留意 ↓",
+            },
         },
         MetricSpec {
             name: "上-下节奏",
             direction: MetricDirection::LowerIsBetter,
             unit: "%",
-            trend: LOWER_TREND,
+            trend: MetricTrendText {
+                insufficient: "数据还少，暂时看不出变化 –",
+                improving: "节奏偏快的情况在减少 ↑",
+                stable: "整体比较稳定 →",
+                slipping: "节奏偏快的情况略有增加，可以试着放慢 ↓",
+            },
         },
     ],
 };
@@ -967,28 +968,17 @@ mod tests {
     }
 
     #[test]
-    fn future_exercises_are_metadata_only_until_their_own_issue_lands() {
-        {
-            let id = ExerciseId::LateralRaise;
-            let spec = id.spec();
+    fn all_five_v1_exercises_have_analyzers_after_issue_41() {
+        for id in ExerciseId::ALL {
             assert!(
-                !spec.has_analyzer,
-                "{} must not claim an analyzer yet",
+                id.spec().has_analyzer,
+                "#41 closes the registry gap for {}",
                 id.as_str()
             );
         }
-        assert!(ExerciseId::GobletSquat.spec().has_analyzer);
         assert!(
-            ExerciseId::BicepsCurl.spec().has_analyzer,
-            "#40 delivers the biceps-curl analyzer"
-        );
-        assert!(
-            ExerciseId::StandingPress.spec().has_analyzer,
-            "#42 delivers the standing-press analyzer"
-        );
-        assert!(
-            ExerciseId::ReverseLunge.spec().has_analyzer,
-            "#43 delivers the reverse-lunge analyzer"
+            ExerciseId::LateralRaise.spec().has_analyzer,
+            "#41 delivers the lateral-raise analyzer"
         );
         assert_eq!(spec_for(ExerciseId::BicepsCurl).unwrap().rep_range.min, 8);
         assert_eq!(spec_for(ExerciseId::BicepsCurl).unwrap().rep_range.max, 15);
@@ -1011,6 +1001,63 @@ mod tests {
     }
 
     #[test]
+    fn lateral_raise_spec_matches_the_issue_41_product_values() {
+        let spec = ExerciseId::LateralRaise.spec();
+        assert_eq!(spec.name_zh, "哑铃侧平举");
+        assert_eq!(spec.muscle_group_zh, "三角肌中束");
+        assert_eq!(spec.equipment, Equipment::PairOfDumbbells);
+        assert_eq!(spec.equipment.label_zh(), "一对哑铃");
+        assert_eq!(spec.camera_position, CameraPosition::Front);
+        assert_eq!(
+            spec.rep_range,
+            RepRange {
+                min: 10,
+                max: 15,
+                default: 12
+            }
+        );
+        assert_eq!(spec.default_sets, 3);
+        assert_eq!(spec.default_rest_seconds, 60);
+        assert_eq!(spec.rep_range.clamp(2), 10);
+        assert_eq!(spec.rep_range.clamp(20), 15);
+        assert_eq!(spec.typical_duration_minutes, 5);
+        assert!(spec.has_analyzer);
+        let names: Vec<&str> = spec.metrics.iter().map(|metric| metric.name).collect();
+        assert_eq!(names, ["抬臂高度", "耸肩倾向", "上-下节奏"]);
+        assert_eq!(spec.metrics[0].direction, MetricDirection::HigherIsBetter);
+        assert_eq!(spec.metrics[1].direction, MetricDirection::LowerIsBetter);
+        assert_eq!(spec.metrics[2].direction, MetricDirection::LowerIsBetter);
+        assert!(
+            spec.not_evaluated_zh.contains(&"躯干代偿（摆动 / 借力）"),
+            "the detail page must declare that torso swing is not assessed"
+        );
+        for banned in ["标准", "错误", "不达标", "诊断", "治疗", "医疗"] {
+            for text in [spec.name_zh, spec.muscle_group_zh]
+                .into_iter()
+                .chain(spec.not_evaluated_zh.iter().copied())
+                .chain(spec.metrics.iter().map(|metric| metric.name))
+            {
+                assert!(!text.contains(banned), "{text:?} contains {banned}");
+            }
+        }
+    }
+
+    #[test]
+    fn lateral_raise_analyzer_runs_through_the_shared_interface() {
+        let mut analyzer: Box<dyn ExerciseAnalyzer> = lateral_raise::create_analyzer(
+            spec_for(ExerciseId::LateralRaise)
+                .unwrap()
+                .rep_range
+                .default,
+        );
+        assert_eq!(analyzer.exercise_id(), ExerciseId::LateralRaise);
+        let summary = analyzer.finish_set();
+        assert_eq!(summary.exercise_id, ExerciseId::LateralRaise);
+        assert_eq!(summary.metrics.len(), 3);
+        assert_eq!(summary.target_reps, 12);
+    }
+
+    #[test]
     fn a_metadata_only_registry_entry_does_not_disturb_existing_lookup() {
         // Simulate "one more metadata-only action registered": a custom
         // registry slice carrying an extra spec (here reusing a future slot
@@ -1018,6 +1065,7 @@ mod tests {
         // registry untouched.
         let mut trial = LATERAL_RAISE_SPEC;
         trial.name_zh = "侧平举（元数据扩展示例）";
+        trial.has_analyzer = false;
         let custom: Vec<ExerciseSpec> = vec![GOBLET_SQUAT_SPEC, trial];
 
         let goblet = find_spec(&custom, ExerciseId::GobletSquat).expect("goblet still found");

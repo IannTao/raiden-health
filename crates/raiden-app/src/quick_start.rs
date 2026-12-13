@@ -74,11 +74,9 @@ impl QuickStart {
         self.rest_seconds
     }
 
-    /// Whether the current build can actually assess this exercise. The four
-    /// metadata-only exercises stay selectable so their safe ranges are
-    /// visible, but starting them is out of scope until their analyzers land
-    /// (issues #41–#43); the home card explains this gently instead of
-    /// pretending to count.
+    /// Whether the current build can actually assess this exercise. Every V1
+    /// exercise has an analyzer after #41; the guard keeps a future
+    /// metadata-only registration from pretending to count.
     pub fn can_start(self) -> bool {
         self.spec().has_analyzer
     }
@@ -158,7 +156,7 @@ impl QuickStart {
         if self.can_start() {
             None
         } else {
-            Some("这个动作的跟练分析器还在准备中；本版可先用哑铃高脚杯深蹲或哑铃弯举开练。")
+            Some("这个动作的跟练分析器还在准备中，稍后版本会开放。")
         }
     }
 }
@@ -294,8 +292,9 @@ mod tests {
         {
             let exercise = ExerciseId::LateralRaise;
             let start = quick(exercise);
-            assert!(!start.can_start());
-            assert!(start.start_block_reason().is_some());
+            assert!(start.can_start(), "#41 delivers the raise analyzer");
+            assert!(start.start_block_reason().is_none());
+            assert_eq!(start.target_reps(), 10, "clamped into the 10–15 range");
         }
         assert!(
             quick(ExerciseId::GobletSquat)

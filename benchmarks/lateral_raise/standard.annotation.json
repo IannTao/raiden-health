@@ -1,0 +1,13 @@
+{
+  "name": "standard",
+  "description": "DVIDS Banded Lateral Raise 真实素材 00:33.0–00:48.0：6 次完整往复，抬臂到接近肩高，肩膀随肩胛自然上回旋但未明显耸肩，节奏平稳。",
+  "synthetic": false,
+  "target_reps": 12,
+  "expected": {
+    "reps": 6,
+    "pauses": 0,
+    "height": "complete",
+    "shrug": "stable",
+    "tempo": "steady"
+  }
+}

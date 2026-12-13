@@ -272,6 +272,65 @@ pub const REVERSE_LUNGE_BRIEF_NARRATION: &[NarrationLine] = &[
     },
 ];
 
+/// 哑铃侧平举 stance: a pair of dumbbells hanging at the sides.
+const RAISE_SETUP_LINE: &str = "双脚与肩同宽站稳，一对哑铃垂在身体两侧。";
+/// Shoulder position, the item the shrug metric watches.
+const RAISE_SHOULDER_LINE: &str = "肩膀放平，不要耸肩，手臂保持微屈。";
+/// Lifting out to the sides.
+const RAISE_LIFT_LINE: &str = "呼气，两侧手臂慢慢向身体两侧抬起。";
+/// Top position.
+const RAISE_TOP_LINE: &str = "抬到接近肩高即可，手心朝向地面。";
+/// Pausing at the top.
+const RAISE_HOLD_LINE: &str = "在最高点停一下，感受肩膀侧面发力。";
+/// Lowering under control.
+const RAISE_LOWER_LINE: &str = "吸气，慢慢把哑铃放回身体两侧。";
+/// Torso stability, the item the V1 analyzer explicitly does not assess.
+const RAISE_STABLE_LINE: &str = "全程保持身体稳定，不要用摆动借力。";
+
+/// Seven-line 哑铃侧平举 opening narration, sharing the squat programme clock.
+pub const LATERAL_RAISE_FULL_NARRATION: &[NarrationLine] = &[
+    NarrationLine {
+        at_seconds: 0.8,
+        text: RAISE_SETUP_LINE,
+    },
+    NarrationLine {
+        at_seconds: 5.8,
+        text: RAISE_SHOULDER_LINE,
+    },
+    NarrationLine {
+        at_seconds: 10.8,
+        text: RAISE_LIFT_LINE,
+    },
+    NarrationLine {
+        at_seconds: 15.8,
+        text: RAISE_TOP_LINE,
+    },
+    NarrationLine {
+        at_seconds: 20.8,
+        text: RAISE_HOLD_LINE,
+    },
+    NarrationLine {
+        at_seconds: 25.8,
+        text: RAISE_LOWER_LINE,
+    },
+    NarrationLine {
+        at_seconds: 30.8,
+        text: RAISE_STABLE_LINE,
+    },
+];
+
+/// Two core 哑铃侧平举 lines for the 12-second brief demonstration.
+pub const LATERAL_RAISE_BRIEF_NARRATION: &[NarrationLine] = &[
+    NarrationLine {
+        at_seconds: 0.8,
+        text: RAISE_SETUP_LINE,
+    },
+    NarrationLine {
+        at_seconds: 5.8,
+        text: RAISE_LIFT_LINE,
+    },
+];
+
 /// Historical name of the full script, kept so existing callers and tests keep
 /// compiling. New code should pick [`FULL_NARRATION`] or [`BRIEF_NARRATION`]
 /// explicitly (or the matching exercise script).
@@ -660,6 +719,59 @@ mod tests {
             );
         }
         for line in REVERSE_LUNGE_FULL_NARRATION {
+            for banned in ["标准", "错误", "不达标", "诊断", "治疗", "处方", "医疗"]
+            {
+                assert!(
+                    !line.text.contains(banned),
+                    "{:?} contains {banned}",
+                    line.text
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn the_lateral_raise_has_seven_independent_lines_and_a_two_line_brief() {
+        assert_eq!(LATERAL_RAISE_FULL_NARRATION.len(), 7);
+        assert_eq!(LATERAL_RAISE_BRIEF_NARRATION.len(), 2);
+        let mut previous = -1.0;
+        for line in LATERAL_RAISE_FULL_NARRATION {
+            assert!(line.at_seconds > previous);
+            previous = line.at_seconds;
+            assert!(line.at_seconds < DEMO_DURATION_SECONDS);
+            assert!(!line.text.trim().is_empty());
+            assert!(
+                line.text.chars().count() <= 24,
+                "spoken line is too long: {}",
+                line.text
+            );
+        }
+        for brief in LATERAL_RAISE_BRIEF_NARRATION {
+            assert!(
+                LATERAL_RAISE_FULL_NARRATION
+                    .iter()
+                    .any(|full| full.text == brief.text),
+                "brief raise line must reuse the full wording: {}",
+                brief.text
+            );
+        }
+        for line in LATERAL_RAISE_FULL_NARRATION {
+            assert!(!FULL_NARRATION.iter().any(|other| other.text == line.text));
+            assert!(
+                !BICEPS_CURL_FULL_NARRATION
+                    .iter()
+                    .any(|other| other.text == line.text)
+            );
+            assert!(
+                !STANDING_PRESS_FULL_NARRATION
+                    .iter()
+                    .any(|other| other.text == line.text)
+            );
+            assert!(
+                !REVERSE_LUNGE_FULL_NARRATION
+                    .iter()
+                    .any(|other| other.text == line.text)
+            );
             for banned in ["标准", "错误", "不达标", "诊断", "治疗", "处方", "医疗"]
             {
                 assert!(

@@ -672,7 +672,7 @@ fn generic_interface_counts_and_summarises_like_the_detailed_form() {
 }
 
 #[test]
-fn metadata_only_exercises_return_no_analyzer_instead_of_panicking() {
+fn other_exercises_return_no_analyzer_here_instead_of_panicking() {
     use raiden_exercise::ExerciseId;
 
     for id in [
@@ -683,7 +683,7 @@ fn metadata_only_exercises_return_no_analyzer_instead_of_panicking() {
     ] {
         assert!(
             raiden_squat::create_analyzer(id, SquatConfig::default()).is_none(),
-            "{} is metadata-only in #22",
+            "{} is implemented in raiden-exercise, not raiden-squat",
             id.as_str()
         );
     }

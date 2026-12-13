@@ -1,0 +1,13 @@
+{
+  "name": "occlusion",
+  "description": "合成边界：第 88–128 帧（约 2.7 秒）清空关键点，用于验证丢帧超过 2 秒只发一条站位引导并暂停计数；恢复后必须回到双臂垂放位，被打断的半程不补算，因此只剩 4 次完整有效次数。",
+  "synthetic": true,
+  "target_reps": 12,
+  "expected": {
+    "reps": 4,
+    "pauses": 1,
+    "height": "complete",
+    "shrug": "stable",
+    "tempo": "steady"
+  }
+}

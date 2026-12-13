@@ -861,10 +861,10 @@ fn tempo_advice(tempo: &TempoSummary) -> String {
     }
 }
 
-/// Creates the shared-interface analyzer for `id`, if one exists. Only the
-/// goblet squat has an analyzer in #22; metadata-only registry entries
-/// return `None` instead of panicking, so registering another exercise
-/// cannot break the existing single-exercise flow.
+/// Creates the shared-interface analyzer for `id` when this crate implements
+/// it. Only the goblet squat lives here; the other four V1 exercises are
+/// implemented in `raiden-exercise` and return `None` instead of panicking, so
+/// a routing mistake cannot break the squat flow.
 pub fn create_analyzer(id: ExerciseId, config: SquatConfig) -> Option<Box<dyn ExerciseAnalyzer>> {
     match id {
         ExerciseId::GobletSquat => Some(Box::new(SquatAnalyzer::new(config))),

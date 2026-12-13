@@ -100,6 +100,18 @@ impl LiveIssue {
             (ExerciseId::ReverseLunge, Self::ShallowDepth) => {
                 "这次前腿还可以再弯深一点，在稳定前提下慢慢往下坐。"
             }
+            (ExerciseId::LateralRaise, Self::FullBodyLost) => {
+                "看不到完整身体了：请退后半步，让肩膀、手臂和耳朵重新回到画面。"
+            }
+            (ExerciseId::LateralRaise, Self::DescentTooFast) => {
+                "这次抬臂有点快，下一次试着慢慢抬起、再慢慢放下。"
+            }
+            (ExerciseId::LateralRaise, Self::KneeInward) => {
+                "抬臂时肩膀有点向耳朵靠拢，留意让肩膀保持放松。"
+            }
+            (ExerciseId::LateralRaise, Self::ShallowDepth) => {
+                "这次侧平举还可以再抬高一点，在舒适范围内抬到接近肩高。"
+            }
             _ => self.text_zh(),
         }
     }
@@ -262,6 +274,44 @@ mod tests {
             LiveIssue::DescentTooFast
                 .text_zh_for(ExerciseId::ReverseLunge)
                 .contains("下蹲")
+        );
+    }
+
+    #[test]
+    fn the_lateral_raise_keeps_the_global_priority_but_speaks_its_own_copy() {
+        for issue in LiveIssue::ALL {
+            let squat = issue.text_zh_for(ExerciseId::GobletSquat);
+            let raise = issue.text_zh_for(ExerciseId::LateralRaise);
+            assert_eq!(squat, issue.text_zh());
+            assert!(!raise.trim().is_empty());
+            if issue != LiveIssue::FullBodyLost {
+                assert_ne!(squat, raise);
+                assert_ne!(
+                    issue.text_zh_for(ExerciseId::BicepsCurl),
+                    raise,
+                    "{issue} must follow the movement"
+                );
+                assert_ne!(
+                    issue.text_zh_for(ExerciseId::ReverseLunge),
+                    raise,
+                    "{issue} must follow the movement"
+                );
+            }
+        }
+        assert!(
+            LiveIssue::KneeInward
+                .text_zh_for(ExerciseId::LateralRaise)
+                .contains("肩膀")
+        );
+        assert!(
+            LiveIssue::ShallowDepth
+                .text_zh_for(ExerciseId::LateralRaise)
+                .contains("肩高")
+        );
+        assert!(
+            LiveIssue::DescentTooFast
+                .text_zh_for(ExerciseId::LateralRaise)
+                .contains("抬臂")
         );
     }
 

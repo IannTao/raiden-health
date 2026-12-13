@@ -11,7 +11,9 @@ use raiden_exercise::{ExerciseId, ExerciseSpec};
 use raiden_history::TrainingHistory;
 
 /// Copy shown on a card whose analyzer and 3D demonstration do not exist yet.
-pub const UNAVAILABLE_HINT: &str = "这个动作的 3D 示范与跟练分析还在准备中，暂时不能进入训练；本版可以先练哑铃高脚杯深蹲、哑铃反向箭步蹲、站姿哑铃推举或哑铃弯举。";
+/// Every V1 exercise is available after #41; the constant is kept for any
+/// future metadata-only registration.
+pub const UNAVAILABLE_HINT: &str = "这个动作的 3D 示范与跟练分析还在准备中，暂时不能进入训练。";
 
 /// One action-list card: registry metadata plus the user's local count.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -130,7 +132,7 @@ mod tests {
     }
 
     #[test]
-    fn the_four_delivered_exercises_are_trainable() {
+    fn all_five_v1_exercises_are_trainable() {
         let cards = action_cards(&TrainingHistory::new());
         assert!(cards[0].trainable);
         assert_eq!(cards[0].exercise, ExerciseId::GobletSquat);
@@ -175,23 +177,28 @@ mod tests {
         assert!(duration_label(lunge.spec()).contains("6"));
         assert_eq!(completed_label(*lunge), "累计完成次数 0");
 
-        for card in cards.iter().filter(|card| {
-            !matches!(
-                card.exercise,
-                ExerciseId::GobletSquat
-                    | ExerciseId::BicepsCurl
-                    | ExerciseId::StandingPress
-                    | ExerciseId::ReverseLunge
-            )
-        }) {
-            assert!(
-                !card.trainable,
-                "{} must stay closed",
-                card.exercise.as_str()
-            );
-            assert_eq!(availability_label(*card), "尚未提供");
-            assert_eq!(card.block_hint(), Some(UNAVAILABLE_HINT));
-        }
+        // #41 lights up the lateral-raise card and closes the list.
+        let raise = cards
+            .iter()
+            .find(|card| card.exercise == ExerciseId::LateralRaise)
+            .expect("raise card");
+        assert!(raise.trainable);
+        assert!(raise.block_hint().is_none());
+        assert_eq!(availability_label(*raise), "可以练习");
+        assert_eq!(raise.spec().muscle_group_zh, "三角肌中束");
+        assert_eq!(
+            raise.spec().equipment,
+            raiden_exercise::Equipment::PairOfDumbbells
+        );
+        assert!(meta_label(raise.spec()).contains("一对哑铃"));
+        assert!(camera_label(raise.spec()).contains("正面"));
+        assert!(duration_label(raise.spec()).contains("5"));
+        assert_eq!(completed_label(*raise), "累计完成次数 0");
+
+        assert!(
+            cards.iter().all(|card| card.trainable),
+            "every V1 exercise must be trainable after #41"
+        );
     }
 
     #[test]
