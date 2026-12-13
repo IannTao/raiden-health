@@ -1,0 +1,13 @@
+{
+  "name": "valgus",
+  "description": "合成边界：在每次下蹲的最后 45% 把双膝向身体中线移动最多 0.40 个肩宽，模拟前膝内扣。",
+  "synthetic": true,
+  "expected": {
+    "reps": 3,
+    "pauses": 0,
+    "depth": "complete",
+    "valgus": "tendency",
+    "tempo": "steady"
+  },
+  "target_reps": 10
+}

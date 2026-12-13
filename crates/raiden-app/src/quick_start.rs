@@ -285,7 +285,14 @@ mod tests {
                 .start_block_reason()
                 .is_none()
         );
-        for exercise in [ExerciseId::ReverseLunge, ExerciseId::LateralRaise] {
+        assert!(quick(ExerciseId::ReverseLunge).can_start());
+        assert!(
+            quick(ExerciseId::ReverseLunge)
+                .start_block_reason()
+                .is_none()
+        );
+        {
+            let exercise = ExerciseId::LateralRaise;
             let start = quick(exercise);
             assert!(!start.can_start());
             assert!(start.start_block_reason().is_some());

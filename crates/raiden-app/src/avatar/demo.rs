@@ -20,7 +20,8 @@ use raiden_exercise::{DemoMode, ExerciseId};
 use raiden_voice::{
     BICEPS_CURL_BRIEF_NARRATION, BICEPS_CURL_FULL_NARRATION, BRIEF_DEMO_DURATION_SECONDS,
     BRIEF_NARRATION, DEMO_DURATION_SECONDS, FULL_NARRATION, NarrationLine,
-    STANDING_PRESS_BRIEF_NARRATION, STANDING_PRESS_FULL_NARRATION,
+    REVERSE_LUNGE_BRIEF_NARRATION, REVERSE_LUNGE_FULL_NARRATION, STANDING_PRESS_BRIEF_NARRATION,
+    STANDING_PRESS_FULL_NARRATION,
 };
 
 /// Length of one procedural squat repetition.
@@ -34,22 +35,28 @@ pub const BICEPS_CURL_CYCLE_SECONDS: f32 = 3.0;
 /// [`raiden_exercise::ExerciseSpec::tempo_seconds`].
 pub const STANDING_PRESS_CYCLE_SECONDS: f32 = 3.0;
 
+/// Length of one procedural reverse-lunge repetition (one leg per cycle);
+/// matches [`raiden_exercise::ExerciseSpec::tempo_seconds`].
+pub const REVERSE_LUNGE_CYCLE_SECONDS: f32 = 4.0;
+
 /// Procedural demo / companion cycle length for an exercise.
 pub const fn cycle_seconds(exercise: ExerciseId) -> f32 {
     match exercise {
         ExerciseId::BicepsCurl => BICEPS_CURL_CYCLE_SECONDS,
         ExerciseId::StandingPress => STANDING_PRESS_CYCLE_SECONDS,
+        ExerciseId::ReverseLunge => REVERSE_LUNGE_CYCLE_SECONDS,
         _ => SQUAT_CYCLE_SECONDS,
     }
 }
 
-/// Full opening script for an exercise. Only the goblet squat, biceps curl
-/// and standing press have scripts in V1; the rest keep the squat placeholder
-/// until their own issues land.
+/// Full opening script for an exercise. Only the goblet squat, biceps curl,
+/// standing press and reverse lunge have scripts in V1; the rest keep the
+/// squat placeholder until their own issues land.
 pub const fn full_narration(exercise: ExerciseId) -> &'static [NarrationLine] {
     match exercise {
         ExerciseId::BicepsCurl => BICEPS_CURL_FULL_NARRATION,
         ExerciseId::StandingPress => STANDING_PRESS_FULL_NARRATION,
+        ExerciseId::ReverseLunge => REVERSE_LUNGE_FULL_NARRATION,
         _ => FULL_NARRATION,
     }
 }
@@ -59,6 +66,7 @@ pub const fn brief_narration(exercise: ExerciseId) -> &'static [NarrationLine] {
     match exercise {
         ExerciseId::BicepsCurl => BICEPS_CURL_BRIEF_NARRATION,
         ExerciseId::StandingPress => STANDING_PRESS_BRIEF_NARRATION,
+        ExerciseId::ReverseLunge => REVERSE_LUNGE_BRIEF_NARRATION,
         _ => BRIEF_NARRATION,
     }
 }
@@ -387,6 +395,28 @@ mod tests {
         assert_eq!(
             DemoProgram::full_review(ExerciseId::StandingPress).script(),
             raiden_voice::STANDING_PRESS_FULL_NARRATION
+        );
+    }
+
+    #[test]
+    fn the_reverse_lunge_resolves_its_own_seven_line_programme() {
+        let program = DemoProgram::resolve(ExerciseId::ReverseLunge, DemoMode::Full)
+            .expect("full lunge programme");
+        assert_eq!(program.duration(), 36.0);
+        assert_eq!(program.line_count(), 7);
+        assert_eq!(program.script(), raiden_voice::REVERSE_LUNGE_FULL_NARRATION);
+        let brief = DemoProgram::resolve(ExerciseId::ReverseLunge, DemoMode::Brief)
+            .expect("brief lunge programme");
+        assert_eq!(brief.line_count(), 2);
+        assert_eq!(brief.script(), raiden_voice::REVERSE_LUNGE_BRIEF_NARRATION);
+        assert_eq!(cycle_seconds(ExerciseId::ReverseLunge), 4.0);
+        assert!(
+            (DEMO_DURATION_SECONDS / cycle_seconds(ExerciseId::ReverseLunge) - 9.0).abs()
+                < f32::EPSILON
+        );
+        assert_eq!(
+            DemoProgram::full_review(ExerciseId::ReverseLunge).script(),
+            raiden_voice::REVERSE_LUNGE_FULL_NARRATION
         );
     }
 

@@ -88,6 +88,18 @@ impl LiveIssue {
             (ExerciseId::StandingPress, Self::ShallowDepth) => {
                 "这次推举还可以再举高一点，在舒适范围内把手臂伸展开。"
             }
+            (ExerciseId::ReverseLunge, Self::FullBodyLost) => {
+                "看不到完整身体了：请退后半步，让肩膀、髋部、前膝和双脚重新回到画面。"
+            }
+            (ExerciseId::ReverseLunge, Self::DescentTooFast) => {
+                "这次下蹲有点快，下一次试着慢慢下蹲、再慢慢起身。"
+            }
+            (ExerciseId::ReverseLunge, Self::KneeInward) => {
+                "前腿膝盖有点向内靠，留意让前膝朝向脚尖。"
+            }
+            (ExerciseId::ReverseLunge, Self::ShallowDepth) => {
+                "这次前腿还可以再弯深一点，在稳定前提下慢慢往下坐。"
+            }
             _ => self.text_zh(),
         }
     }
@@ -212,6 +224,44 @@ mod tests {
             LiveIssue::ShallowDepth
                 .text_zh_for(ExerciseId::StandingPress)
                 .contains("举高")
+        );
+    }
+
+    #[test]
+    fn the_reverse_lunge_keeps_the_global_priority_but_speaks_its_own_copy() {
+        for issue in LiveIssue::ALL {
+            let squat = issue.text_zh_for(ExerciseId::GobletSquat);
+            let lunge = issue.text_zh_for(ExerciseId::ReverseLunge);
+            assert_eq!(squat, issue.text_zh());
+            assert!(!lunge.trim().is_empty());
+            if issue != LiveIssue::FullBodyLost {
+                assert_ne!(squat, lunge);
+                assert_ne!(
+                    issue.text_zh_for(ExerciseId::BicepsCurl),
+                    lunge,
+                    "{issue} must follow the movement"
+                );
+                assert_ne!(
+                    issue.text_zh_for(ExerciseId::StandingPress),
+                    lunge,
+                    "{issue} must follow the movement"
+                );
+            }
+        }
+        assert!(
+            LiveIssue::KneeInward
+                .text_zh_for(ExerciseId::ReverseLunge)
+                .contains("前膝")
+        );
+        assert!(
+            LiveIssue::ShallowDepth
+                .text_zh_for(ExerciseId::ReverseLunge)
+                .contains("前腿")
+        );
+        assert!(
+            LiveIssue::DescentTooFast
+                .text_zh_for(ExerciseId::ReverseLunge)
+                .contains("下蹲")
         );
     }
 

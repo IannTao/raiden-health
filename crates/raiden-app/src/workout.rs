@@ -48,6 +48,9 @@ fn create_analyzer(id: ExerciseId, target_reps: u8) -> Option<Box<dyn ExerciseAn
         ExerciseId::StandingPress => Some(raiden_exercise::standing_press::create_analyzer(
             target_reps,
         )),
+        ExerciseId::ReverseLunge => {
+            Some(raiden_exercise::reverse_lunge::create_analyzer(target_reps))
+        }
         _ => {
             raiden_squat::create_analyzer(id, SquatConfig::default().with_target_reps(target_reps))
         }
@@ -1549,6 +1552,66 @@ mod tests {
     }
 
     #[test]
+    fn a_reverse_lunge_session_counts_the_real_benchmark_end_to_end() {
+        #[derive(serde::Deserialize)]
+        struct Dump {
+            frames: Vec<DumpFrame>,
+        }
+        #[derive(serde::Deserialize)]
+        struct DumpFrame {
+            timestamp_ms: u64,
+            #[serde(default)]
+            keypoints: Vec<LungeKeypoint>,
+        }
+        #[derive(serde::Deserialize)]
+        struct LungeKeypoint {
+            x: f32,
+            y: f32,
+            confidence: f32,
+        }
+
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../benchmarks/reverse_lunge/standard.keypoints.json");
+        let dump: Dump = serde_json::from_str(
+            &std::fs::read_to_string(&path).expect("read lunge benchmark keypoints"),
+        )
+        .expect("parse lunge benchmark keypoints");
+
+        let mut state = WorkoutState::default();
+        state.begin_quick_start_with(QuickStart::new(ExerciseId::ReverseLunge, 1, 10, 60), false);
+        state.finish_demonstration();
+        state.mark_station_ready();
+        state.start_set();
+        assert_eq!(state.exercise_id(), ExerciseId::ReverseLunge);
+
+        for frame in &dump.frames {
+            let pose = if frame.keypoints.len() == 17 {
+                let mut keypoints = [Keypoint::missing(); 17];
+                for (slot, keypoint) in keypoints.iter_mut().zip(&frame.keypoints) {
+                    *slot = Keypoint::new(keypoint.x, keypoint.y, keypoint.confidence);
+                }
+                Some(Pose::new(keypoints))
+            } else {
+                None
+            };
+            state.advance(
+                Duration::from_millis(frame.timestamp_ms),
+                pose.as_ref(),
+                false,
+            );
+        }
+
+        assert_eq!(state.reps(), 3);
+        let summary = state.end_set().expect("lunge set ends manually");
+        assert_eq!(summary.exercise_id, ExerciseId::ReverseLunge);
+        assert_eq!(summary.reps, 3);
+        assert_eq!(summary.advice.len(), 3);
+        assert!(summary.metrics[0].value >= 0.99);
+        assert_eq!(summary.metrics[1].value, 0.0);
+        assert_eq!(summary.metrics[2].value, 0.0);
+    }
+
+    #[test]
     fn a_three_set_session_rests_twice_then_completes() {
         let mut state = active_state();
         let first = state.end_set().expect("first set ends");
@@ -2134,7 +2197,8 @@ mod tests {
         // Acceptance #22-5 at the app seam: the registry already carries
         // metadata-only exercises, and an extended registry changes nothing
         // about creating or running the goblet analyzer.
-        for id in [ExerciseId::ReverseLunge, ExerciseId::LateralRaise] {
+        {
+            let id = ExerciseId::LateralRaise;
             assert!(!id.spec().has_analyzer);
             assert!(
                 create_analyzer(id, 10).is_none(),
@@ -2144,6 +2208,10 @@ mod tests {
         }
         assert!(create_analyzer(ExerciseId::BicepsCurl, 10).is_some());
         assert!(create_analyzer(ExerciseId::StandingPress, 10).is_some());
+        assert!(
+            create_analyzer(ExerciseId::ReverseLunge, 10).is_some(),
+            "#43 delivers the reverse-lunge analyzer"
+        );
         let mut extended: Vec<raiden_exercise::ExerciseSpec> =
             raiden_exercise::all_specs().to_vec();
         extended.push(extended[0]);

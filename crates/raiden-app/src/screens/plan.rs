@@ -2110,12 +2110,12 @@ mod tests {
 
         let unavailable = library_with(
             Plan::new(
-                "lunge",
-                "箭步蹲",
+                "raise",
+                "侧平举",
                 vec![PlanDay::single(PlanExercise::new(
-                    ExerciseId::ReverseLunge,
+                    ExerciseId::LateralRaise,
                     3,
-                    10,
+                    12,
                     60,
                 ))],
             )
