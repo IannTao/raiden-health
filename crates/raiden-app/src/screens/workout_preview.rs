@@ -129,6 +129,7 @@ fn setup(
     mut commands: Commands,
     mut images: ResMut<Assets<Image>>,
     session: Res<AppSession>,
+    state: Res<WorkoutState>,
     mut next_screen: ResMut<NextState<Screen>>,
 ) {
     if !session.can_start_workout() {
@@ -163,7 +164,7 @@ fn setup(
                 ..default()
             })
             .with_children(|page| {
-                page.spawn(header());
+                page.spawn(header(state.exercise_id()));
                 page.spawn(Node {
                     width: percent(100),
                     flex_direction: FlexDirection::Row,
@@ -190,7 +191,7 @@ fn setup(
                         ..default()
                     })
                     .with_children(|column| {
-                        spawn_live_panel(column);
+                        spawn_live_panel(column, state.exercise_id());
                     });
                 });
             });
@@ -198,7 +199,31 @@ fn setup(
         });
 }
 
-fn header() -> impl Bundle {
+/// One-line rule under the controls, matching the exercise's counting rule.
+fn rep_rule_copy(exercise: raiden_exercise::ExerciseId) -> &'static str {
+    match exercise {
+        raiden_exercise::ExerciseId::BicepsCurl => {
+            "手臂伸直后向上弯举到顶部，再回到起始位置算 1 次。肩、肘、腕任意一处离开画面超过 \
+             2 秒，计数会暂停并给出一次站位引导；回到画面后自动继续。每组结束后\
+             自动进入组间休息。"
+        }
+        _ => {
+            "下蹲过最低点后站回直立算 1 次。肩、髋、膝、踝任意一处离开画面超过 \
+             2 秒，计数会暂停并给出一次站位引导；回到画面后自动继续。每组结束后\
+             自动进入组间休息。"
+        }
+    }
+}
+
+/// The small live-status line while counting is running.
+fn counting_status(exercise: raiden_exercise::ExerciseId) -> &'static str {
+    match exercise {
+        raiden_exercise::ExerciseId::BicepsCurl => "计数中 · 手臂伸直准备弯举",
+        _ => "计数中 · 站稳后下蹲",
+    }
+}
+
+fn header(exercise: raiden_exercise::ExerciseId) -> impl Bundle {
     (
         Node {
             width: percent(100),
@@ -219,7 +244,11 @@ fn header() -> impl Bundle {
                         HeaderSetText
                     ),
                     (
-                        ui::text("哑铃高脚杯深蹲 · 本组进行中", 34.0, theme::TEXT_PRIMARY),
+                        ui::text(
+                            format!("{} · 本组进行中", exercise.spec().name_zh),
+                            34.0,
+                            theme::TEXT_PRIMARY,
+                        ),
                         WorkoutHeaderTitle,
                     ),
                     (
@@ -302,7 +331,7 @@ fn spawn_preview(parent: &mut ChildSpawnerCommands<'_>, placeholder: Handle<Imag
         });
 }
 
-fn spawn_live_panel(parent: &mut ChildSpawnerCommands<'_>) {
+fn spawn_live_panel(parent: &mut ChildSpawnerCommands<'_>, exercise: raiden_exercise::ExerciseId) {
     parent
         .spawn((
             Node {
@@ -499,9 +528,7 @@ fn spawn_live_panel(parent: &mut ChildSpawnerCommands<'_>) {
                 }),
             ));
             panel.spawn(ui::paragraph(
-                "下蹲过最低点后站回直立算 1 次。肩、髋、膝、踝任意一处离开画面超过 \
-                 2 秒，计数会暂停并给出一次站位引导；回到画面后自动继续。每组结束后\
-                 自动进入组间休息。",
+                rep_rule_copy(exercise),
                 13.0,
                 theme::TEXT_MUTED,
             ));
@@ -962,7 +989,10 @@ fn sync_live(
     } else if runtime.observation().is_none() {
         ("正在读取画面…".to_string(), theme::TEXT_MUTED)
     } else {
-        ("计数中 · 站稳后下蹲".to_string(), theme::ACCENT)
+        (
+            counting_status(state.exercise_id()).to_string(),
+            theme::ACCENT,
+        )
     };
     for (mut text, mut text_color) in &mut texts.p1() {
         if text.as_str() != status {
@@ -1024,7 +1054,7 @@ fn sync_live(
             0,
         ));
     let metric = format!(
-        "采集 {capture_fps:.1} FPS · 推理 {inference_fps:.1} FPS（单帧 {latency_ms:.0} ms）· 可见关键点 {visible}/8 · 下蹲幅度 {:.0}%{}",
+        "采集 {capture_fps:.1} FPS · 推理 {inference_fps:.1} FPS（单帧 {latency_ms:.0} ms）· 可见关键点 {visible}/8 · 动作幅度 {:.0}%{}",
         (state.depth() * 100.0).clamp(0.0, 150.0),
         voice
             .last_live_latency_ms()
@@ -1068,14 +1098,15 @@ fn sync_header(
     mut titles: Query<&mut Text, (With<WorkoutHeaderTitle>, Without<HeaderSetText>)>,
     mut sets: Query<&mut Text, (With<HeaderSetText>, Without<WorkoutHeaderTitle>)>,
 ) {
+    let name = state.exercise_id().spec().name_zh;
     let label = if state.is_complete() {
-        "哑铃高脚杯深蹲 · 训练完成"
+        format!("{name} · 训练完成")
     } else if state.is_paused() {
-        "哑铃高脚杯深蹲 · 已暂停"
+        format!("{name} · 已暂停")
     } else if state.is_demo_only() {
-        "无识别伴练 · 本组进行中"
+        "无识别伴练 · 本组进行中".to_string()
     } else {
-        "哑铃高脚杯深蹲 · 本组进行中"
+        format!("{name} · 本组进行中")
     };
     for mut text in &mut titles {
         if text.as_str() != label {
@@ -1139,7 +1170,10 @@ mod tests {
             "训练已暂停 · 计次与倒计时已停止",
             "摄像头不可用 · 计数已停止",
             "Space 暂停 / 继续 · Esc 结束训练",
-            "下蹲过最低点后站回直立算 1 次；关键时刻只出现一条提示。",
+            rep_rule_copy(raiden_exercise::ExerciseId::GobletSquat),
+            rep_rule_copy(raiden_exercise::ExerciseId::BicepsCurl),
+            counting_status(raiden_exercise::ExerciseId::GobletSquat),
+            counting_status(raiden_exercise::ExerciseId::BicepsCurl),
             COMPANION_CLOSED_NOTICE,
         ];
         for line in copy {
@@ -1151,6 +1185,14 @@ mod tests {
             }
             assert!(!line.trim().is_empty());
         }
+    }
+
+    #[test]
+    fn the_biceps_curl_follow_along_uses_its_own_counting_rule() {
+        let curl = rep_rule_copy(raiden_exercise::ExerciseId::BicepsCurl);
+        assert!(curl.contains("弯举"));
+        assert!(!curl.contains("下蹲"));
+        assert!(counting_status(raiden_exercise::ExerciseId::BicepsCurl).contains("弯举"));
     }
 
     #[test]

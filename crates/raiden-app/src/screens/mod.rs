@@ -1,7 +1,7 @@
 use bevy::prelude::*;
 
 mod demonstration;
-mod exercise_detail;
+pub(crate) mod exercise_detail;
 mod history;
 mod home;
 mod onboarding;

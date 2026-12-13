@@ -37,6 +37,20 @@ use crate::voice::VoiceRuntime;
 /// stops.
 const FULL_BODY_LOSS_GRACE: Duration = Duration::from_millis(500);
 
+/// Creates the deterministic analyzer for one exercise.
+///
+/// The goblet squat lives in `raiden-squat`; the biceps curl lives in
+/// `raiden-exercise`. Metadata-only exercises keep returning `None` so a
+/// registration can never break the existing flow.
+fn create_analyzer(id: ExerciseId, target_reps: u8) -> Option<Box<dyn ExerciseAnalyzer>> {
+    match id {
+        ExerciseId::BicepsCurl => Some(raiden_exercise::biceps_curl::create_analyzer(target_reps)),
+        _ => {
+            raiden_squat::create_analyzer(id, SquatConfig::default().with_target_reps(target_reps))
+        }
+    }
+}
+
 /// What happens when the user interrupts training.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Interrupt {
@@ -146,6 +160,7 @@ impl LiveCueRuntime {
 
     fn observe(
         &mut self,
+        exercise: ExerciseId,
         timestamp: Duration,
         cycle: u32,
         issues: IssueFlags,
@@ -155,7 +170,13 @@ impl LiveCueRuntime {
             .with_issues(issues.iter())
             .with_visible(self.display.is_visible(timestamp))
             .with_muted(muted);
-        let decision = self.arbitrator.observe(observation);
+        let decision = match self.arbitrator.observe(observation) {
+            CueDecision::Show { cue, speak } => CueDecision::Show {
+                cue: LiveCue::for_exercise_issue(exercise, cue.issue),
+                speak,
+            },
+            other => other,
+        };
         self.display.apply(timestamp, decision);
         match decision {
             CueDecision::Show { cue, speak } => {
@@ -652,10 +673,7 @@ impl WorkoutState {
         if self.is_demo_only() {
             return;
         }
-        self.analyzer = raiden_squat::create_analyzer(
-            self.exercise_id,
-            SquatConfig::default().with_target_reps(self.target_reps()),
-        );
+        self.analyzer = create_analyzer(self.exercise_id, self.target_reps());
     }
 
     /// Whether this practice runs the no-recognition companion mode (#30).
@@ -734,9 +752,10 @@ impl WorkoutState {
     }
 
     pub fn target_reps(&self) -> u8 {
-        self.flow
-            .as_ref()
-            .map_or(raiden_squat::DEFAULT_TARGET_REPS, FlowMachine::target_reps)
+        self.flow.as_ref().map_or(
+            self.exercise_id.spec().rep_range.default,
+            FlowMachine::target_reps,
+        )
     }
 
     pub fn depth(&self) -> f32 {
@@ -833,8 +852,7 @@ impl WorkoutState {
         let Some(analyzer) = self.analyzer.as_mut() else {
             return Vec::new();
         };
-        let threshold = analyzer.visibility_threshold();
-        let missing = pose.is_none_or(|pose| !pose.visible_required(threshold));
+        let missing = pose.is_none_or(|pose| !analyzer.body_visible(pose));
         if missing {
             self.live.mark_missing(timestamp);
         } else {
@@ -884,7 +902,10 @@ impl WorkoutState {
             let mut issues = IssueFlags::empty();
             issues.insert(LiveIssue::FullBodyLost);
             let cycle = self.live.cycle_between_attempts(attempts);
-            if let Some(cue) = self.live.observe(timestamp, cycle, issues, muted) {
+            if let Some(cue) = self
+                .live
+                .observe(self.exercise_id, timestamp, cycle, issues, muted)
+            {
                 self.pending_cue = Some(cue);
             }
         }
@@ -912,7 +933,10 @@ impl WorkoutState {
             return;
         }
         let cycle = self.live.cycle_for_attempt(attempt);
-        if let Some(cue) = self.live.observe(timestamp, cycle, issues, muted) {
+        if let Some(cue) = self
+            .live
+            .observe(self.exercise_id, timestamp, cycle, issues, muted)
+        {
             self.pending_cue = Some(cue);
         }
     }
@@ -1398,6 +1422,69 @@ mod tests {
     }
 
     #[test]
+    fn a_biceps_curl_session_counts_the_real_benchmark_end_to_end() {
+        #[derive(serde::Deserialize)]
+        struct Dump {
+            frames: Vec<DumpFrame>,
+        }
+        #[derive(serde::Deserialize)]
+        struct DumpFrame {
+            timestamp_ms: u64,
+            #[serde(default)]
+            keypoints: Vec<DumpKeypoint>,
+        }
+        #[derive(serde::Deserialize)]
+        struct DumpKeypoint {
+            x: f32,
+            y: f32,
+            confidence: f32,
+        }
+
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../benchmarks/biceps_curl/standard.keypoints.json");
+        let dump: Dump = serde_json::from_str(
+            &std::fs::read_to_string(&path).expect("read curl benchmark keypoints"),
+        )
+        .expect("parse curl benchmark keypoints");
+
+        let mut state = WorkoutState::default();
+        state.begin_quick_start_with(QuickStart::new(ExerciseId::BicepsCurl, 1, 10, 60), false);
+        state.finish_demonstration();
+        state.mark_station_ready();
+        state.start_set();
+        assert_eq!(state.exercise_id(), ExerciseId::BicepsCurl);
+
+        for frame in &dump.frames {
+            let pose = if frame.keypoints.len() == 17 {
+                let mut keypoints = [Keypoint::missing(); 17];
+                for (slot, keypoint) in keypoints.iter_mut().zip(&frame.keypoints) {
+                    *slot = Keypoint::new(keypoint.x, keypoint.y, keypoint.confidence);
+                }
+                Some(Pose::new(keypoints))
+            } else {
+                None
+            };
+            state.advance(
+                Duration::from_millis(frame.timestamp_ms),
+                pose.as_ref(),
+                false,
+            );
+        }
+
+        assert_eq!(state.reps(), 2);
+        let summary = state.end_set().expect("curl set ends manually");
+        assert_eq!(summary.exercise_id, ExerciseId::BicepsCurl);
+        assert_eq!(summary.reps, 2);
+        assert_eq!(summary.advice.len(), 3);
+        assert!(summary.metrics[0].value >= 0.99);
+        assert_eq!(summary.metrics[1].value, 0.0);
+        assert_eq!(summary.metrics[2].value, 0.0);
+        // The curl's upper-body visibility rule must not mistake the cropped
+        // legs for a lost body and fire the whole-body cue.
+        assert!(state.live_cue().is_none());
+    }
+
+    #[test]
     fn a_three_set_session_rests_twice_then_completes() {
         let mut state = active_state();
         let first = state.end_set().expect("first set ends");
@@ -1569,6 +1656,32 @@ mod tests {
         );
         let cue = state.take_pending_cue().expect("one cue");
         assert_eq!(cue.issue, LiveIssue::DescentTooFast);
+    }
+
+    #[test]
+    fn curl_cues_keep_the_global_priority_and_speak_curl_copy() {
+        let timestamp = Duration::from_secs(10);
+        let mut state = WorkoutState::default();
+        state.begin_quick_start_with(QuickStart::new(ExerciseId::BicepsCurl, 1, 10, 60), false);
+        state.finish_demonstration();
+        state.mark_station_ready();
+        state.start_set();
+        state.observe_attempt(
+            timestamp,
+            &AttemptRecord {
+                index: 1,
+                counted: true,
+                // Curl spec order: amplitude, upper-arm drift, tempo.
+                issues: [true, true, true],
+                completed_at: timestamp,
+            },
+            false,
+        );
+        let cue = state.take_pending_cue().expect("one curl cue");
+        assert_eq!(cue.issue, LiveIssue::DescentTooFast);
+        assert_eq!(cue.priority, CuePriority::Correction);
+        assert!(cue.text.contains("弯举"));
+        assert!(!cue.text.contains("下放"));
     }
 
     #[test]
@@ -1960,16 +2073,16 @@ mod tests {
         for id in [
             ExerciseId::ReverseLunge,
             ExerciseId::StandingPress,
-            ExerciseId::BicepsCurl,
             ExerciseId::LateralRaise,
         ] {
             assert!(!id.spec().has_analyzer);
             assert!(
-                raiden_squat::create_analyzer(id, SquatConfig::default()).is_none(),
-                "{} must stay metadata-only in #22",
+                create_analyzer(id, 10).is_none(),
+                "{} must stay metadata-only for now",
                 id.as_str()
             );
         }
+        assert!(create_analyzer(ExerciseId::BicepsCurl, 10).is_some());
         let mut extended: Vec<raiden_exercise::ExerciseSpec> =
             raiden_exercise::all_specs().to_vec();
         extended.push(extended[0]);

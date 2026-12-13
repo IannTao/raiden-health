@@ -143,7 +143,12 @@ fn setup(
             DespawnOnExit(Screen::Demonstration),
         ))
         .with_children(|root| {
-            root.spawn(top_bar(&state, active, companion));
+            root.spawn(top_bar(
+                &state,
+                active,
+                companion,
+                workout.exercise_id().spec().name_zh,
+            ));
             root.spawn(bottom_bar());
         });
 }
@@ -165,7 +170,12 @@ fn strategy_label(program: DemoProgram) -> String {
     }
 }
 
-fn top_bar(state: &AvatarState, program: DemoProgram, companion: bool) -> impl Bundle {
+fn top_bar(
+    state: &AvatarState,
+    program: DemoProgram,
+    companion: bool,
+    exercise_name: &'static str,
+) -> impl Bundle {
     (
         Node {
             width: percent(100),
@@ -196,7 +206,7 @@ fn top_bar(state: &AvatarState, program: DemoProgram, companion: bool) -> impl B
                         },
                         children![
                             ui::text("RAIDEN HEALTH · 开场示范", 12.0, theme::ACCENT),
-                            ui::text("哑铃高脚杯深蹲", 26.0, theme::TEXT_PRIMARY),
+                            ui::text(exercise_name, 26.0, theme::TEXT_PRIMARY),
                             (
                                 ui::text(strategy_label(program), 13.0, theme::TEXT_MUTED),
                                 DemoStrategyText,
@@ -456,8 +466,9 @@ fn replay_button() -> impl Bundle {
              mut program: ResMut<DemoProgramState>,
              mut status: ResMut<DemoStatus>,
              mut voice: ResMut<VoiceRuntime>,
+             workout: Res<crate::workout::WorkoutState>,
              mut commands: Commands| {
-                let review = DemoProgram::full_review();
+                let review = DemoProgram::full_review(workout.exercise_id());
                 program.0 = Some(review);
                 timeline.0.restart_with(review.duration());
                 status.0 = DemoOutcome::Playing;
@@ -778,12 +789,18 @@ mod tests {
 
     #[test]
     fn the_strategy_header_states_the_seconds_and_line_count() {
-        let full = strategy_label(DemoProgram::full_review());
+        let full = strategy_label(DemoProgram::full_review(
+            raiden_exercise::ExerciseId::GobletSquat,
+        ));
         assert!(full.contains("完整重看"));
         assert!(full.contains("36 秒"));
         assert!(full.contains("7 句"));
 
-        let brief = DemoProgram::resolve(raiden_exercise::DemoMode::Brief).expect("brief");
+        let brief = DemoProgram::resolve(
+            raiden_exercise::ExerciseId::GobletSquat,
+            raiden_exercise::DemoMode::Brief,
+        )
+        .expect("brief");
         let label = strategy_label(brief);
         assert!(label.contains("精简示范"));
         assert!(label.contains("12 秒"));

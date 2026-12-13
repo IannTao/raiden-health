@@ -29,8 +29,9 @@ pub mod settings;
 pub use arbiter::{CueArbiter, DropReason, PREVIEW_CUE_ID, StopReason, SubmitOutcome};
 pub use coach::{CueId, CuePriority, SpeechCue, VoiceCoach};
 pub use narration::{
-    BRIEF_DEMO_DURATION_SECONDS, BRIEF_NARRATION, DEMO_DURATION_SECONDS, DEMO_NARRATION,
-    DemoNarration, EMPTY_NARRATION, FULL_NARRATION, NarrationCursor, NarrationLine, NarrationStep,
+    BICEPS_CURL_BRIEF_NARRATION, BICEPS_CURL_FULL_NARRATION, BRIEF_DEMO_DURATION_SECONDS,
+    BRIEF_NARRATION, DEMO_DURATION_SECONDS, DEMO_NARRATION, DemoNarration, EMPTY_NARRATION,
+    FULL_NARRATION, NarrationCursor, NarrationLine, NarrationStep,
 };
 pub use raiden_cue::SpeechPriority;
 pub use recording::{CoachCall, RecordingCoach};

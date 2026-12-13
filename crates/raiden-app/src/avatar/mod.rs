@@ -21,12 +21,13 @@ use raiden_avatar::{
     AvatarLoadOutcome, AvatarLoadStatus, AvatarLoader, GlbAvatarLoader, SkeletonProfile,
 };
 
+use crate::screens::exercise_detail::ExerciseDetailState;
 use crate::screens::{Screen, in_3d_stage};
 use crate::session::{self, AppSession, SaveStatus, SessionStoreResource};
 use crate::workout::WorkoutState;
 pub use assets::AvatarAssetCache;
 pub use camera::{CameraPreset, OrbitCamera};
-use demo::{DemoOutcome, DemoProgram, DemoTimeline, SQUAT_CYCLE_SECONDS};
+use demo::{DemoOutcome, DemoProgram, DemoTimeline, cycle_seconds};
 pub use picker::AvatarPicker;
 use picker::PickerEvent;
 use rig::AvatarRig;
@@ -368,10 +369,11 @@ fn resolve_demo_program(
     mut workout: ResMut<WorkoutState>,
     mut program: ResMut<DemoProgramState>,
 ) {
+    let exercise = workout.exercise_id();
     program.0 = if workout.take_demo_review() {
-        Some(DemoProgram::full_review())
+        Some(DemoProgram::full_review(exercise))
     } else {
-        DemoProgram::resolve(session.demo_mode())
+        DemoProgram::resolve(exercise, session.demo_mode())
     };
     match program.0 {
         Some(resolved) => info!(
@@ -401,10 +403,11 @@ fn reset_demo_clock(
     *outcome = DemoStatus(DemoOutcome::Playing);
 }
 
-/// The detail page loops one squat cycle; pausing and 0.75x reuse the same
-/// [`DemoTimeline`] controls as the opening demonstration.
-fn reset_detail_clock(mut timeline: ResMut<DemoClock>) {
-    let mut next = DemoTimeline::new(SQUAT_CYCLE_SECONDS);
+/// The detail page loops one repetition of the current exercise; pausing and
+/// 0.75x reuse the same [`DemoTimeline`] controls as the opening
+/// demonstration.
+fn reset_detail_clock(detail: Res<ExerciseDetailState>, mut timeline: ResMut<DemoClock>) {
+    let mut next = DemoTimeline::new(cycle_seconds(detail.exercise));
     next.set_rate(timeline.0.rate());
     timeline.0 = next;
 }
@@ -768,12 +771,25 @@ fn animate_rig(
     state: Res<AvatarState>,
     rig: Res<AvatarRig>,
     timeline: Res<DemoClock>,
+    screen: Res<State<Screen>>,
+    detail: Res<ExerciseDetailState>,
+    workout: Res<WorkoutState>,
     mut transforms: Query<&mut Transform>,
 ) {
     if rig.bound_count() == 0 {
         return;
     }
-    rig.animate(timeline.0.elapsed(), state.pose_arms(), &mut transforms);
+    let exercise = if *screen.get() == Screen::ExerciseDetail {
+        detail.exercise
+    } else {
+        workout.exercise_id()
+    };
+    rig.animate_for(
+        exercise,
+        timeline.0.elapsed(),
+        state.pose_arms(),
+        &mut transforms,
+    );
 }
 
 fn tick_demo(

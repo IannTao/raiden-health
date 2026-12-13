@@ -8,11 +8,10 @@
 //! system, no system clock and no window/render types, so every analyzer can
 //! be driven headlessly from a timestamped keypoint sequence in `cargo test`.
 //!
-//! Issue #22 (prefactor) scope: only the goblet squat has a real analyzer
-//! today (`raiden-squat::SquatAnalyzer` implements [`ExerciseAnalyzer`]). The
-//! other four V1 exercises exist here as metadata-only registry entries with
-//! `has_analyzer == false`; their analyzers, demos and voice scripts are
-//! later issues (#40–#43) and are intentionally not added here.
+//! The goblet squat analyzer lives in `raiden-squat`; the biceps curl analyzer
+//! lives in [`biceps_curl`] here. The remaining three V1 exercises are still
+//! metadata-only registry entries with `has_analyzer == false` until their own
+//! issues (#41–#43) land.
 //!
 //! Deviation from the ADR-0009 sketch, recorded in ADR-0009: there is no
 //! `PoseFrame` wrapper type in the codebase, so the trait keeps the exact
@@ -23,6 +22,8 @@
 use std::time::Duration;
 
 use raiden_pose::keypoint::Pose;
+
+pub mod biceps_curl;
 
 /// Stable exercise identifier. Written to plans/history in later schema
 /// versions, so the string form must never change or be reused.
@@ -409,12 +410,14 @@ pub const STANDING_PRESS_SPEC: ExerciseSpec = ExerciseSpec {
     ],
 };
 
-/// 哑铃弯举 metadata only (analyzer lands in a later issue).
+/// 哑铃弯举 metadata. #40 delivers the analyzer, 3D demo and narration; the
+/// product card follows the issue's single-dumbbell口径 (one arm at a time)
+/// even though the reference benchmark happens to show both arms together.
 pub const BICEPS_CURL_SPEC: ExerciseSpec = ExerciseSpec {
     id: ExerciseId::BicepsCurl,
     name_zh: "哑铃弯举",
-    muscle_group_zh: "手臂",
-    equipment: Equipment::PairOfDumbbells,
+    muscle_group_zh: "肱二头肌",
+    equipment: Equipment::SingleDumbbell,
     camera_position: CameraPosition::Front,
     not_evaluated_zh: &["躯干摆动", "手腕翻转角度"],
     typical_duration_minutes: 5,
@@ -425,7 +428,7 @@ pub const BICEPS_CURL_SPEC: ExerciseSpec = ExerciseSpec {
     },
     default_sets: 3,
     default_rest_seconds: 60,
-    has_analyzer: false,
+    has_analyzer: true,
     default_demo_mode: DemoMode::Full,
     tempo_seconds: 3,
     metrics: [
@@ -433,19 +436,34 @@ pub const BICEPS_CURL_SPEC: ExerciseSpec = ExerciseSpec {
             name: "幅度完整度",
             direction: MetricDirection::HigherIsBetter,
             unit: "%",
-            trend: HIGHER_TREND,
+            trend: MetricTrendText {
+                insufficient: "组数还少，暂时看不出变化 –",
+                improving: "逐步更完整 ↑",
+                stable: "整体比较稳定 →",
+                slipping: "略有回落，可以多留意 ↓",
+            },
         },
         MetricSpec {
             name: "上臂前移漂移",
             direction: MetricDirection::LowerIsBetter,
             unit: "%",
-            trend: LOWER_TREND,
+            trend: MetricTrendText {
+                insufficient: "数据还少，暂时看不出变化 –",
+                improving: "上臂前移的情况在减少 ↑",
+                stable: "整体比较稳定 →",
+                slipping: "上臂前移的情况略有增加，可以多留意 ↓",
+            },
         },
         MetricSpec {
             name: "上-下节奏",
             direction: MetricDirection::LowerIsBetter,
             unit: "%",
-            trend: LOWER_TREND,
+            trend: MetricTrendText {
+                insufficient: "数据还少，暂时看不出变化 –",
+                improving: "节奏偏快的情况在减少 ↑",
+                stable: "整体比较稳定 →",
+                slipping: "节奏偏快的情况略有增加，可以试着放慢 ↓",
+            },
         },
     ],
 };
@@ -656,6 +674,16 @@ pub trait ExerciseAnalyzer: Send + Sync {
     /// The workout screen uses it for full-body-loss marking, matching the
     /// analyzer's own visibility rule.
     fn visibility_threshold(&self) -> f32;
+
+    /// Whether the keypoints this exercise needs are visible in `pose`.
+    ///
+    /// The default keeps the full-body station rule. Exercises whose counting
+    /// only needs an upper-body view (for example the biceps curl) override it
+    /// so a close-up frame does not trigger a false full-body-lost cue, while
+    /// the station self-check keeps its own full-body requirement.
+    fn body_visible(&self, pose: &Pose) -> bool {
+        pose.visible_required(self.visibility_threshold())
+    }
 }
 
 #[cfg(test)]
@@ -751,23 +779,71 @@ mod tests {
     }
 
     #[test]
-    fn future_exercises_are_metadata_only_in_the_prefactor() {
+    fn biceps_curl_spec_matches_the_issue_40_product_values() {
+        let spec = ExerciseId::BicepsCurl.spec();
+        assert_eq!(spec.name_zh, "哑铃弯举");
+        assert_eq!(spec.muscle_group_zh, "肱二头肌");
+        assert_eq!(spec.equipment, Equipment::SingleDumbbell);
+        assert_eq!(
+            spec.rep_range,
+            RepRange {
+                min: 8,
+                max: 15,
+                default: 10
+            }
+        );
+        assert_eq!(spec.default_sets, 3);
+        assert_eq!(spec.default_rest_seconds, 60);
+        assert_eq!(spec.rep_range.clamp(2), 8);
+        assert_eq!(spec.rep_range.clamp(20), 15);
+        let names: Vec<&str> = spec.metrics.iter().map(|metric| metric.name).collect();
+        assert_eq!(names, ["幅度完整度", "上臂前移漂移", "上-下节奏"]);
+        assert_eq!(spec.metrics[0].direction, MetricDirection::HigherIsBetter);
+        assert_eq!(spec.metrics[1].direction, MetricDirection::LowerIsBetter);
+        assert_eq!(spec.metrics[2].direction, MetricDirection::LowerIsBetter);
+        assert!(spec.not_evaluated_zh.contains(&"躯干摆动"));
+    }
+
+    #[test]
+    fn biceps_curl_analyzer_runs_through_the_shared_interface() {
+        let mut analyzer: Box<dyn ExerciseAnalyzer> = biceps_curl::create_analyzer(
+            spec_for(ExerciseId::BicepsCurl).unwrap().rep_range.default,
+        );
+        assert_eq!(analyzer.exercise_id(), ExerciseId::BicepsCurl);
+        let summary = analyzer.finish_set();
+        assert_eq!(summary.exercise_id, ExerciseId::BicepsCurl);
+        assert_eq!(summary.metrics.len(), 3);
+    }
+
+    #[test]
+    fn future_exercises_are_metadata_only_until_their_own_issue_lands() {
         for id in [
             ExerciseId::ReverseLunge,
             ExerciseId::StandingPress,
-            ExerciseId::BicepsCurl,
             ExerciseId::LateralRaise,
         ] {
             let spec = id.spec();
             assert!(
                 !spec.has_analyzer,
-                "{} must not claim an analyzer in #22",
+                "{} must not claim an analyzer yet",
                 id.as_str()
             );
         }
         assert!(ExerciseId::GobletSquat.spec().has_analyzer);
+        assert!(
+            ExerciseId::BicepsCurl.spec().has_analyzer,
+            "#40 delivers the biceps-curl analyzer"
+        );
         assert_eq!(spec_for(ExerciseId::BicepsCurl).unwrap().rep_range.min, 8);
         assert_eq!(spec_for(ExerciseId::BicepsCurl).unwrap().rep_range.max, 15);
+        assert_eq!(
+            spec_for(ExerciseId::BicepsCurl).unwrap().muscle_group_zh,
+            "肱二头肌"
+        );
+        assert_eq!(
+            spec_for(ExerciseId::BicepsCurl).unwrap().equipment,
+            Equipment::SingleDumbbell
+        );
         assert_eq!(
             spec_for(ExerciseId::LateralRaise).unwrap().rep_range.min,
             10

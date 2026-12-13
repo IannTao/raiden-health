@@ -73,7 +73,7 @@ pub fn run() {
         DefaultPlugins
             .set(WindowPlugin {
                 primary_window: Some(Window {
-                    title: "Raiden Health · 哑铃高脚杯深蹲".to_string(),
+                    title: "Raiden Health · 居家力量跟练".to_string(),
                     resolution: (1180, 820).into(),
                     resizable: true,
                     ..default()

@@ -97,7 +97,7 @@ fn setup(mut commands: Commands, state: Res<WorkoutState>) {
                 })
                 .with_children(|row| {
                     spawn_countdown(row, rep_range.min, rep_range.max, demo_only);
-                    spawn_summary(row, demo_only);
+                    spawn_summary(row, demo_only, state.exercise_id());
                 });
                 page.spawn(ui::paragraph(
                     "组间休息时可以喝水、调整站姿。倒计时结束会自动进入下一组站位准备；\
@@ -314,7 +314,11 @@ fn spawn_countdown(
         });
 }
 
-fn spawn_summary(parent: &mut ChildSpawnerCommands<'_>, companion: bool) {
+fn spawn_summary(
+    parent: &mut ChildSpawnerCommands<'_>,
+    companion: bool,
+    exercise: raiden_exercise::ExerciseId,
+) {
     parent
         .spawn((
             Node {
@@ -346,9 +350,8 @@ fn spawn_summary(parent: &mut ChildSpawnerCommands<'_>, companion: bool) {
                 ));
                 return;
             }
-            // Card titles come from the exercise spec's metric names; for
-            // the goblet squat they are exactly the pre-refactor labels.
-            let spec = raiden_exercise::ExerciseId::GobletSquat.spec();
+            // Card titles come from the exercise spec's metric names.
+            let spec = exercise.spec();
             panel.spawn(ui::text("上一组三项总结", 15.0, theme::ACCENT));
             panel.spawn((ui::text("", 18.0, theme::TEXT_MUTED), RestSummaryText));
             panel.spawn(ui::divider());
@@ -544,17 +547,24 @@ fn sync_rest(
 }
 
 fn format_summary(summary: &SetSummary) -> String {
-    // Generic metric ratios (spec metric order) back to per-set counts;
-    // the sentence itself is the unchanged goblet wording.
-    let count =
-        |index: usize| (summary.metrics[index].value * f32::from(summary.reps)).round() as u32;
+    // Metric names and directions come from the exercise registry, so the
+    // same sentence works for every movement without squat-specific nouns.
+    let spec = summary.exercise_id.spec();
+    let percent = |index: usize| {
+        (summary.metrics[index].value * 100.0)
+            .round()
+            .clamp(0.0, 100.0) as u32
+    };
     format!(
-        "有效次数 {} 次，目标 {} 次。下蹲深度较充分 {} 次，膝盖向内靠拢倾向 {} 次，下放偏快 {} 次。",
+        "有效次数 {} 次，目标 {} 次。{} {}%，{} {}%，{} {}%。",
         summary.reps,
         summary.target_reps,
-        count(0),
-        count(1),
-        count(2)
+        spec.metrics[0].name,
+        percent(0),
+        spec.metrics[1].name,
+        percent(1),
+        spec.metrics[2].name,
+        percent(2)
     )
 }
 

@@ -93,9 +93,68 @@ pub const BRIEF_NARRATION: &[NarrationLine] = &[
     },
 ];
 
+/// 哑铃弯举 stance: one dumbbell hanging at the side.
+const CURL_SETUP_LINE: &str = "双脚自然分开，单手持哑铃垂在体侧。";
+/// Upper-arm placement.
+const CURL_UPPER_ARM_LINE: &str = "大臂贴住身体，肘部保持不动。";
+/// Curling up.
+const CURL_RAISE_LINE: &str = "呼气，前臂绕肘慢慢向上弯举。";
+/// Top position.
+const CURL_TOP_LINE: &str = "举到前臂靠近上臂，在顶部停一下。";
+/// Lowering under control.
+const CURL_LOWER_LINE: &str = "吸气，慢慢把哑铃放回起始位置。";
+/// Torso stability, the item the V1 analyzer explicitly does not assess.
+const CURL_STABLE_LINE: &str = "全程保持躯干稳定，不要借力摆动。";
+/// Hand-off to the first set.
+const CURL_READY_LINE: &str = "准备开始训练，每次动作做完整。";
+
+/// Seven-line 哑铃弯举 opening narration, sharing the squat programme clock.
+pub const BICEPS_CURL_FULL_NARRATION: &[NarrationLine] = &[
+    NarrationLine {
+        at_seconds: 0.8,
+        text: CURL_SETUP_LINE,
+    },
+    NarrationLine {
+        at_seconds: 5.8,
+        text: CURL_UPPER_ARM_LINE,
+    },
+    NarrationLine {
+        at_seconds: 10.8,
+        text: CURL_RAISE_LINE,
+    },
+    NarrationLine {
+        at_seconds: 15.8,
+        text: CURL_TOP_LINE,
+    },
+    NarrationLine {
+        at_seconds: 20.8,
+        text: CURL_LOWER_LINE,
+    },
+    NarrationLine {
+        at_seconds: 25.8,
+        text: CURL_STABLE_LINE,
+    },
+    NarrationLine {
+        at_seconds: 30.8,
+        text: CURL_READY_LINE,
+    },
+];
+
+/// Two core 哑铃弯举 lines for the 12-second brief demonstration.
+pub const BICEPS_CURL_BRIEF_NARRATION: &[NarrationLine] = &[
+    NarrationLine {
+        at_seconds: 0.8,
+        text: CURL_SETUP_LINE,
+    },
+    NarrationLine {
+        at_seconds: 5.8,
+        text: CURL_UPPER_ARM_LINE,
+    },
+];
+
 /// Historical name of the full script, kept so existing callers and tests keep
 /// compiling. New code should pick [`FULL_NARRATION`] or [`BRIEF_NARRATION`]
-/// explicitly.
+/// explicitly (or the matching biceps-curl script).
 pub const DEMO_NARRATION: &[NarrationLine] = FULL_NARRATION;
 
 /// No narration at all (the 自动跳过 strategy never enters the demo screen).
@@ -341,6 +400,53 @@ mod tests {
             previous = line.at_seconds;
             assert!(!line.text.trim().is_empty());
             assert!(line.text.chars().count() <= 24);
+        }
+    }
+
+    #[test]
+    fn the_biceps_curl_has_seven_independent_lines_and_a_two_line_brief() {
+        assert_eq!(BICEPS_CURL_FULL_NARRATION.len(), 7);
+        assert_eq!(BICEPS_CURL_BRIEF_NARRATION.len(), 2);
+        let mut previous = -1.0;
+        for line in BICEPS_CURL_FULL_NARRATION {
+            assert!(line.at_seconds > previous);
+            previous = line.at_seconds;
+            assert!(line.at_seconds < DEMO_DURATION_SECONDS);
+            assert!(!line.text.trim().is_empty());
+            assert!(
+                line.text.chars().count() <= 24,
+                "spoken line is too long: {}",
+                line.text
+            );
+        }
+        for brief in BICEPS_CURL_BRIEF_NARRATION {
+            assert!(
+                BICEPS_CURL_FULL_NARRATION
+                    .iter()
+                    .any(|full| full.text == brief.text),
+                "brief curl line must reuse the full wording: {}",
+                brief.text
+            );
+        }
+        // The curl script must not silently reuse squat sentences.
+        assert!(
+            BICEPS_CURL_FULL_NARRATION
+                .iter()
+                .all(|line| !FULL_NARRATION.iter().any(|squat| squat.text == line.text))
+        );
+    }
+
+    #[test]
+    fn biceps_curl_narration_avoids_absolute_and_medical_wording() {
+        for line in BICEPS_CURL_FULL_NARRATION {
+            for banned in ["标准", "错误", "不达标", "诊断", "治疗", "处方", "医疗"]
+            {
+                assert!(
+                    !line.text.contains(banned),
+                    "{:?} contains {banned}",
+                    line.text
+                );
+            }
         }
     }
 

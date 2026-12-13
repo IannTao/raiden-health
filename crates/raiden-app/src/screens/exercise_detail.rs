@@ -66,6 +66,46 @@ pub const STANCE_HINTS: [&str; 2] = [
     "退后 2–3 米，确认从脚踝到头部都在画面里；前斜 30°–45° 也能看清轨迹。",
 ];
 
+/// Biceps-curl guide: one dumbbell, fixed elbow, forearm rotates.
+pub const CURL_KEY_POINTS: [&str; 3] = [
+    "单手持哑铃垂在身体一侧，双脚自然分开站稳。",
+    "大臂贴住身体，肘部位置固定，前臂绕肘向上弯举。",
+    "举到前臂靠近上臂后停一下，再慢慢放回起始位置。",
+];
+pub const CURL_CAUTIONS: [&str; 2] = [
+    "全程用舒适的速度，不必追求很快或很重；肘部有不适就先停下。",
+    "如果出现疼痛或明显不适，请立即停止并休息，不必勉强继续。",
+];
+pub const CURL_STANCE_HINTS: [&str; 2] = [
+    "把摄像头放在正前方，高度大致与胸口齐平。",
+    "退后 2–3 米，确认从肩膀到手腕都在画面里；前斜 30°–45° 也能看清上臂位置。",
+];
+
+/// Per-exercise reading-panel copy.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ExerciseGuide {
+    pub key_points: &'static [&'static str],
+    pub cautions: &'static [&'static str],
+    pub stance: &'static [&'static str],
+}
+
+/// Guide copy for `exercise`. Movements delivered after #40 add their own
+/// entry here; the goblet squat remains the fallback.
+pub const fn guide_for(exercise: ExerciseId) -> ExerciseGuide {
+    match exercise {
+        ExerciseId::BicepsCurl => ExerciseGuide {
+            key_points: &CURL_KEY_POINTS,
+            cautions: &CURL_CAUTIONS,
+            stance: &CURL_STANCE_HINTS,
+        },
+        _ => ExerciseGuide {
+            key_points: &KEY_POINTS,
+            cautions: &CAUTIONS,
+            stance: &STANCE_HINTS,
+        },
+    }
+}
+
 /// Runtime selection for the detail page.
 #[derive(Resource, Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ExerciseDetailState {
@@ -392,6 +432,7 @@ fn preset_button(label: &'static str, preset: CameraPreset) -> impl Bundle {
 
 fn read_panel(quick: QuickStart, completed_runs: usize) -> impl Bundle {
     let spec = quick.spec();
+    let guide = guide_for(quick.exercise());
     (
         Node {
             width: px(462),
@@ -428,9 +469,9 @@ fn read_panel(quick: QuickStart, completed_runs: usize) -> impl Bundle {
                         13.0,
                         theme::TEXT_MUTED
                     ),
-                    guide_section("动作要点", &KEY_POINTS),
-                    guide_section("温和注意点", &CAUTIONS),
-                    guide_section("推荐站位示意", &STANCE_HINTS),
+                    guide_section("动作要点", guide.key_points),
+                    guide_section("温和注意点", guide.cautions),
+                    guide_section("推荐站位示意", guide.stance),
                     not_evaluated_box(spec),
                 ],
             ),
@@ -836,6 +877,16 @@ mod tests {
     }
 
     #[test]
+    fn the_biceps_curl_panel_reads_its_own_copy_and_declares_torso_swing() {
+        let guide = guide_for(ExerciseId::BicepsCurl);
+        assert_eq!(guide.key_points, &CURL_KEY_POINTS);
+        assert_ne!(guide.key_points, &KEY_POINTS);
+        assert!(guide.key_points.iter().any(|line| line.contains("前臂")));
+        let text = not_evaluated_text(ExerciseId::BicepsCurl.spec());
+        assert!(text.contains("躯干摆动"), "{text}");
+    }
+
+    #[test]
     fn visible_copy_avoids_absolute_and_medical_wording() {
         let banned = [
             "标准",
@@ -875,7 +926,11 @@ mod tests {
         texts.extend(KEY_POINTS.map(str::to_string));
         texts.extend(CAUTIONS.map(str::to_string));
         texts.extend(STANCE_HINTS.map(str::to_string));
+        texts.extend(CURL_KEY_POINTS.map(str::to_string));
+        texts.extend(CURL_CAUTIONS.map(str::to_string));
+        texts.extend(CURL_STANCE_HINTS.map(str::to_string));
         texts.push(not_evaluated_text(&GOBLET_SQUAT_SPEC));
+        texts.push(not_evaluated_text(ExerciseId::BicepsCurl.spec()));
         texts.push(params_summary(QuickStart::new(
             ExerciseId::GobletSquat,
             3,

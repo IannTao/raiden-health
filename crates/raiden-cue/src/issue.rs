@@ -7,6 +7,8 @@
 
 use std::fmt;
 
+use raiden_exercise::ExerciseId;
+
 /// A problem detected from the current pose / rep.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum LiveIssue {
@@ -40,12 +42,40 @@ impl LiveIssue {
     }
 
     /// A short, non-judgemental label for the UI and the speech path.
+    ///
+    /// This is the goblet-squat wording, kept for the pre-#40 call sites.
+    /// Exercise-aware screens should use [`Self::text_zh_for`] so the same
+    /// priority class speaks the current movement's copy.
     pub const fn text_zh(self) -> &'static str {
         match self {
             Self::FullBodyLost => "看不到完整身体了：请让肩膀、髋部、膝盖和脚踝重新回到画面。",
             Self::DescentTooFast => "这次下放有点快，下一次试着数两秒慢慢下。",
             Self::KneeInward => "膝盖有点向内靠，留意让膝盖朝向脚尖。",
             Self::ShallowDepth => "这次还可以再坐低一点，在稳定前提下慢慢加深。",
+        }
+    }
+
+    /// Non-judgemental cue copy for `exercise`.
+    ///
+    /// The four priority classes and their order never change; only the words
+    /// follow the movement. The biceps curl maps its tempo / upper-arm drift /
+    /// amplitude issues onto the same classes, and everything not yet
+    /// delivered keeps the goblet-squat wording.
+    pub const fn text_zh_for(self, exercise: ExerciseId) -> &'static str {
+        match (exercise, self) {
+            (ExerciseId::BicepsCurl, Self::FullBodyLost) => {
+                "看不到完整身体了：请退后半步，让肩膀、肘部和手腕重新回到画面。"
+            }
+            (ExerciseId::BicepsCurl, Self::DescentTooFast) => {
+                "这次弯举有点快，下一次试着慢慢放下。"
+            }
+            (ExerciseId::BicepsCurl, Self::KneeInward) => {
+                "上臂有点向前移，留意让肘部贴近身体两侧。"
+            }
+            (ExerciseId::BicepsCurl, Self::ShallowDepth) => {
+                "这次弯举还可以再收紧一点，在舒适范围内把动作做完整。"
+            }
+            _ => self.text_zh(),
         }
     }
 }
@@ -111,6 +141,47 @@ impl Extend<LiveIssue> for IssueFlags {
     fn extend<T: IntoIterator<Item = LiveIssue>>(&mut self, iter: T) {
         for issue in iter {
             self.insert(issue);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_biceps_curl_keeps_the_global_priority_but_speaks_its_own_copy() {
+        for issue in LiveIssue::ALL {
+            let squat = issue.text_zh_for(ExerciseId::GobletSquat);
+            let curl = issue.text_zh_for(ExerciseId::BicepsCurl);
+            assert_eq!(squat, issue.text_zh());
+            assert!(!curl.trim().is_empty());
+            if issue != LiveIssue::FullBodyLost {
+                assert_ne!(squat, curl);
+            }
+        }
+        assert!(
+            LiveIssue::KneeInward
+                .text_zh_for(ExerciseId::BicepsCurl)
+                .contains("上臂")
+        );
+        assert!(
+            LiveIssue::ShallowDepth
+                .text_zh_for(ExerciseId::BicepsCurl)
+                .contains("收紧")
+        );
+    }
+
+    #[test]
+    fn every_cue_text_stays_gentle() {
+        for exercise in ExerciseId::ALL {
+            for issue in LiveIssue::ALL {
+                let text = issue.text_zh_for(exercise);
+                for banned in ["标准", "错误", "不达标", "诊断", "治疗", "处方", "医疗"]
+                {
+                    assert!(!text.contains(banned), "{text:?} contains {banned}");
+                }
+            }
         }
     }
 }

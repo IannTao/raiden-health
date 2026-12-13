@@ -152,6 +152,47 @@ issue #22 在不改阈值、不改文案、不动存储 schema 的前提下完�
 
 注册表落地为编译期常量 `ALL_SPECS`（五条）+ `find_spec(specs, id)` 切片查找；只有 `goblet_squat` 的 `has_analyzer` 为真，`raiden_squat::create_analyzer` 对其余四项返回 `None` 而非 panic。`history.json` 仍为 v1、30 条滚动环不变（v2 与取消上限见 #23），v1 字段名按位置映射到通用指标值。
 
+## #40 实施备注（哑铃弯举，2026-12-13）
+
+#40 在 ADR-0009 的接口上落地第二个真实动作，没有改动 `raiden-pose` 阈值、
+flow 阶段语义或实时提示的优先级顺序。
+
+- **分析器位置**：`raiden-exercise::biceps_curl::BicepsCurlAnalyzer`。它和
+  `raiden-squat` 一样是纯状态机，只吃 `(timestamp, Option<&Pose>)`；app 在
+  `workout::create_analyzer` 里按 `ExerciseId` 分派（深蹲 → `raiden-squat`，
+  弯举 → `raiden-exercise`），其余动作仍返回 `None`。
+- **单只哑铃口径**：ADR-0009 上表把弯举记为「一对哑铃」，#40 的验收口径是
+  「单只哑铃」；注册表已改为 `Equipment::SingleDumbbell`、目标肌群
+  `肱二头肌`，次数安全范围 8–15、默认 3 组、组间休息 60 秒不变。分析器按
+  「更弯的那只手臂」计数，所以单臂交替与双臂同时弯举都只按一次完整行程计
+  一次，不重复计。
+- **有效次数**：手臂伸直位（肘角 ≥ 150°）→ 顶部（肘角 ≤ 80°）→ 回到伸直
+  位，且时长 ≥ 0.4 秒才计数；未到顶部或时长不足只记一次未计数尝试。
+- **三项指标**（顺序与 `BICEPS_CURL_SPEC` 一致）：
+  1. 幅度完整度（↑）= 计数组里顶部肘角 ≤ 50° 的比例；
+  2. 上臂前移漂移（↓）= 计数组里肘部水平偏移超过底部基线 0.22 个肩宽的比
+     例。正面 / 前斜机位无法直接测深度，这里用肘部离开躯干侧面的水平投影
+     作为可观察代理；右侧视角与躯干摆动仍明确不评估；
+  3. 上-下节奏（↓）= 计数组里单次行程短于 1.8 秒的比例。
+- **实时提示**：仍只使用 ADR-0009 的四个语义类别与既有优先级
+  （全身失框 > 节奏过快 > 对齐偏移 > 幅度不足），冷却、同屏单条、每周期单条
+  不变。`LiveIssue::text_zh_for(ExerciseId)` 只替换当前动作的文案；弯举分别
+  映射为「弯举有点快」「上臂有点向前移」「弯举还可以再收紧一点」。
+- **基准来源**：Wikimedia Commons
+  `File:Muscle_Strengthening_at_Home_-_Bicep_Curls.webm`（CDC
+  *Growing Stronger*，美国联邦政府作品，公共领域；SHA-256
+  `33475133CA9947637F053FCFE60077B63BCC0BF667AE5FE4F33A675665506EFF`）。
+  仓库只提交 00:46.400–00:59.600 右半栏单人、15 FPS、199 帧 JPEG 与
+  `standard.keypoints.json`；原始视频不提交。`shallow` / `drift` / `fast` /
+  `occlusion` 从真实关键点派生，只补边界。
+- **验收实测**：`cargo test -p raiden-app --test biceps_curl_benchmarks`
+  通过；`standard` 与四个边界共 15/15 项方向一致（100%），有效次数误差 0，
+  occlusion 恰好 1 次暂停 / 1 次恢复，重复运行 summary 完全一致。
+- **示范与讲解**：3D 占位角色只旋转前臂、上臂固定在体侧；7 句独立中文讲解
+  位于 `raiden_voice::BICEPS_CURL_FULL_NARRATION`，完整 / 精简两种策略共用
+  同一句文本常量。动作详情页显示弯举自己的要点、温和注意点、推荐机位，并
+  明确「本动作不评估：躯干摆动、手腕翻转角度」。
+
 ## Consequences
 
 - `raiden-history::SetMetrics` 与 `history.json` 的 v2 结构由本 ADR 决定：记录携带 `exercise_id`，指标值按动作解释。v1 记录迁移到 `goblet_squat` 分支。

@@ -2110,6 +2110,22 @@ mod tests {
 
         let unavailable = library_with(
             Plan::new(
+                "lunge",
+                "箭步蹲",
+                vec![PlanDay::single(PlanExercise::new(
+                    ExerciseId::ReverseLunge,
+                    3,
+                    10,
+                    60,
+                ))],
+            )
+            .unwrap(),
+        );
+        let notice = plan_day_launch(&unavailable, 0).unwrap_err();
+        assert_eq!(notice.text, plan_view::EXERCISE_NOT_READY);
+        // #40: a single-exercise curl day is now startable.
+        let curl = library_with(
+            Plan::new(
                 "curl",
                 "弯举",
                 vec![PlanDay::single(PlanExercise::new(
@@ -2121,8 +2137,7 @@ mod tests {
             )
             .unwrap(),
         );
-        let notice = plan_day_launch(&unavailable, 0).unwrap_err();
-        assert_eq!(notice.text, plan_view::EXERCISE_NOT_READY);
+        assert!(plan_day_launch(&curl, 0).is_ok());
 
         let paused = {
             let mut library = library_with(
