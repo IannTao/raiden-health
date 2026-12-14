@@ -207,6 +207,11 @@ fn rep_rule_copy(exercise: raiden_exercise::ExerciseId) -> &'static str {
              2 秒，计数会暂停并给出一次站位引导；回到画面后自动继续。每组结束后\
              自动进入组间休息。"
         }
+        raiden_exercise::ExerciseId::LateralRaise => {
+            "手臂从身体两侧抬到接近肩高、再放回起始位置算 1 次。肩、肘、腕任意一处离开画面超过 \
+             2 秒，计数会暂停并给出一次站位引导；回到画面后自动继续，被打断的半程不补算。\
+             每组结束后自动进入组间休息。"
+        }
         _ => {
             "下蹲过最低点后站回直立算 1 次。肩、髋、膝、踝任意一处离开画面超过 \
              2 秒，计数会暂停并给出一次站位引导；回到画面后自动继续。每组结束后\
@@ -219,6 +224,7 @@ fn rep_rule_copy(exercise: raiden_exercise::ExerciseId) -> &'static str {
 fn counting_status(exercise: raiden_exercise::ExerciseId) -> &'static str {
     match exercise {
         raiden_exercise::ExerciseId::BicepsCurl => "计数中 · 手臂伸直准备弯举",
+        raiden_exercise::ExerciseId::LateralRaise => "计数中 · 手臂垂在身体两侧",
         _ => "计数中 · 站稳后下蹲",
     }
 }
@@ -1193,6 +1199,15 @@ mod tests {
         assert!(curl.contains("弯举"));
         assert!(!curl.contains("下蹲"));
         assert!(counting_status(raiden_exercise::ExerciseId::BicepsCurl).contains("弯举"));
+    }
+
+    #[test]
+    fn the_lateral_raise_follow_along_uses_its_own_counting_rule() {
+        let raise = rep_rule_copy(raiden_exercise::ExerciseId::LateralRaise);
+        assert!(raise.contains("肩高"));
+        assert!(raise.contains("两侧"));
+        assert!(!raise.contains("下蹲"));
+        assert!(counting_status(raiden_exercise::ExerciseId::LateralRaise).contains("两侧"));
     }
 
     #[test]

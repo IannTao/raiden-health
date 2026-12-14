@@ -1,0 +1,13 @@
+{
+  "name": "shrug",
+  "description": "合成边界：在每次抬臂的顶部把整个肩带（双肩与双臂）向上平移最多 0.18 个肩宽，模拟明显的耸肩倾向。",
+  "synthetic": true,
+  "target_reps": 12,
+  "expected": {
+    "reps": 6,
+    "pauses": 0,
+    "height": "complete",
+    "shrug": "tendency",
+    "tempo": "steady"
+  }
+}

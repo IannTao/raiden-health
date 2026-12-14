@@ -472,6 +472,7 @@ fn spawn_metric_row(
     let spec = exercise.spec();
     let (first_phase, second_phase) = match exercise {
         raiden_exercise::ExerciseId::BicepsCurl => ("弯举", "下放"),
+        raiden_exercise::ExerciseId::LateralRaise => ("抬臂", "下放"),
         _ => ("下放", "起身"),
     };
     let (amplitude_line, alignment_line) = match exercise {
@@ -484,6 +485,13 @@ fn spawn_metric_row(
                 "{:.0}% 的有效次数出现上臂前移倾向",
                 aggregate.values[1] * 100.0
             ),
+        ),
+        raiden_exercise::ExerciseId::LateralRaise => (
+            format!(
+                "{:.0}% 的有效次数抬到了接近肩高的位置",
+                aggregate.values[0] * 100.0
+            ),
+            format!("{:.0}% 的有效次数出现耸肩倾向", aggregate.values[1] * 100.0),
         ),
         _ => (
             format!("{:.0}% 的有效次数下蹲比较充分", aggregate.values[0] * 100.0),

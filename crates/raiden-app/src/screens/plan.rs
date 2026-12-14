@@ -2121,8 +2121,8 @@ mod tests {
             )
             .unwrap(),
         );
-        let notice = plan_day_launch(&unavailable, 0).unwrap_err();
-        assert_eq!(notice.text, plan_view::EXERCISE_NOT_READY);
+        // #41: a single-exercise lateral-raise day is now startable too.
+        assert!(plan_day_launch(&unavailable, 0).is_ok());
         // #40: a single-exercise curl day is now startable.
         let curl = library_with(
             Plan::new(

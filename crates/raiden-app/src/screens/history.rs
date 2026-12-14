@@ -515,6 +515,7 @@ fn spawn_trend_card(
                     if index == 2 {
                         let (first_phase, second_phase) = match exercise {
                             raiden_exercise::ExerciseId::BicepsCurl => ("弯举", "下放"),
+                            raiden_exercise::ExerciseId::LateralRaise => ("抬臂", "下放"),
                             _ => ("下放", "起身"),
                         };
                         row.spawn(ui::text(

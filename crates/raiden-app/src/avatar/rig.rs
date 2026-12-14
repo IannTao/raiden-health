@@ -109,7 +109,12 @@ impl AvatarRig {
             transform.translation = state.translation;
             transform.rotation = state.rotation;
 
-            if let Some(angle) = joint_angle(exercise, *role, progress, pose_arms) {
+            if exercise == ExerciseId::LateralRaise {
+                if let Some((pitch, roll)) = lateral_raise_rotation(*role, progress, pose_arms) {
+                    transform.rotation *=
+                        Quat::from_rotation_x(pitch) * Quat::from_rotation_z(roll);
+                }
+            } else if let Some(angle) = joint_angle(exercise, *role, progress, pose_arms) {
                 transform.rotation *= Quat::from_rotation_x(angle);
             }
             if *role == BoneRole::Hips {
@@ -144,9 +149,31 @@ impl AvatarRig {
 /// keep the hips at the bind pose.
 fn hip_drop(exercise: ExerciseId) -> f32 {
     match exercise {
-        ExerciseId::BicepsCurl | ExerciseId::StandingPress => 0.0,
+        ExerciseId::BicepsCurl | ExerciseId::StandingPress | ExerciseId::LateralRaise => 0.0,
         ExerciseId::ReverseLunge => 0.22,
         _ => 0.36,
+    }
+}
+
+/// One frame of the lateral-raise loop, as a pitch (forward) and roll
+/// (outward) rotation in radians.
+///
+/// `progress` runs from the arms hanging at the sides (`0.0`) to upper arms at
+/// shoulder height (`1.0`). The left arm rolls towards +X and the right arm
+/// towards -X, so the pair abducts in the coronal plane exactly like a dumbbell
+/// lateral raise; the elbows stay almost straight. Legs, hips and torso keep
+/// their bind pose.
+fn lateral_raise_rotation(role: BoneRole, progress: f32, pose_arms: bool) -> Option<(f32, f32)> {
+    if !pose_arms {
+        return None;
+    }
+    let lift = std::f32::consts::FRAC_PI_2 * progress;
+    match role {
+        BoneRole::LeftUpperArm => Some((0.0, lift)),
+        BoneRole::RightUpperArm => Some((0.0, -lift)),
+        BoneRole::LeftForeArm => Some((0.0, 0.08 * progress)),
+        BoneRole::RightForeArm => Some((0.0, -0.08 * progress)),
+        _ => None,
     }
 }
 
@@ -174,6 +201,10 @@ fn joint_angle(
     progress: f32,
     pose_arms: bool,
 ) -> Option<f32> {
+    if exercise == ExerciseId::LateralRaise {
+        // The raise drives the arms with a roll around Z, not this pitch curve.
+        return None;
+    }
     if exercise == ExerciseId::BicepsCurl {
         return match role {
             BoneRole::LeftUpperArm | BoneRole::RightUpperArm if pose_arms => Some(0.0),
@@ -350,6 +381,32 @@ mod tests {
             joint_angle(ExerciseId::ReverseLunge, BoneRole::LeftThigh, 1.0, false),
             Some(-0.90),
             "the legs keep their curve whether or not the arms are posed"
+        );
+    }
+
+    #[test]
+    fn the_lateral_raise_abducts_both_arms_and_leaves_the_legs_alone() {
+        assert_eq!(
+            lateral_raise_rotation(BoneRole::LeftUpperArm, 0.0, true),
+            Some((0.0, 0.0))
+        );
+        let left =
+            lateral_raise_rotation(BoneRole::LeftUpperArm, 1.0, true).expect("left upper arm");
+        let right =
+            lateral_raise_rotation(BoneRole::RightUpperArm, 1.0, true).expect("right upper arm");
+        assert!((left.1 - std::f32::consts::FRAC_PI_2).abs() < 1e-6);
+        assert!((right.1 + std::f32::consts::FRAC_PI_2).abs() < 1e-6);
+        assert_eq!(lateral_raise_rotation(BoneRole::LeftThigh, 1.0, true), None);
+        assert_eq!(lateral_raise_rotation(BoneRole::Hips, 1.0, true), None);
+        assert_eq!(
+            lateral_raise_rotation(BoneRole::LeftUpperArm, 1.0, false),
+            None
+        );
+        assert_eq!(hip_drop(ExerciseId::LateralRaise), 0.0);
+        assert_eq!(
+            joint_angle(ExerciseId::LateralRaise, BoneRole::LeftUpperArm, 1.0, true),
+            None,
+            "the raise never reuses the squat arm pitch"
         );
     }
 

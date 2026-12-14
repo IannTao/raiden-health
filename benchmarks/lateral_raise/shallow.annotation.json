@@ -1,0 +1,13 @@
+{
+  "name": "shallow",
+  "description": "合成边界：把双侧上臂相对肩关节的抬臂角度压缩到真实的 50%，每次只到约 60°，不到肩高，只留未计数尝试。",
+  "synthetic": true,
+  "target_reps": 12,
+  "expected": {
+    "reps": 0,
+    "pauses": 0,
+    "height": "incomplete",
+    "shrug": "stable",
+    "tempo": "steady"
+  }
+}

@@ -51,6 +51,9 @@ fn create_analyzer(id: ExerciseId, target_reps: u8) -> Option<Box<dyn ExerciseAn
         ExerciseId::ReverseLunge => {
             Some(raiden_exercise::reverse_lunge::create_analyzer(target_reps))
         }
+        ExerciseId::LateralRaise => {
+            Some(raiden_exercise::lateral_raise::create_analyzer(target_reps))
+        }
         _ => {
             raiden_squat::create_analyzer(id, SquatConfig::default().with_target_reps(target_reps))
         }
@@ -1612,6 +1615,69 @@ mod tests {
     }
 
     #[test]
+    fn a_lateral_raise_session_counts_the_real_benchmark_end_to_end() {
+        #[derive(serde::Deserialize)]
+        struct Dump {
+            frames: Vec<DumpFrame>,
+        }
+        #[derive(serde::Deserialize)]
+        struct DumpFrame {
+            timestamp_ms: u64,
+            #[serde(default)]
+            keypoints: Vec<LateralRaiseKeypoint>,
+        }
+        #[derive(serde::Deserialize)]
+        struct LateralRaiseKeypoint {
+            x: f32,
+            y: f32,
+            confidence: f32,
+        }
+
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../benchmarks/lateral_raise/standard.keypoints.json");
+        let dump: Dump = serde_json::from_str(
+            &std::fs::read_to_string(&path).expect("read raise benchmark keypoints"),
+        )
+        .expect("parse raise benchmark keypoints");
+
+        let mut state = WorkoutState::default();
+        state.begin_quick_start_with(QuickStart::new(ExerciseId::LateralRaise, 1, 12, 60), false);
+        state.finish_demonstration();
+        state.mark_station_ready();
+        state.start_set();
+        assert_eq!(state.exercise_id(), ExerciseId::LateralRaise);
+
+        for frame in &dump.frames {
+            let pose = if frame.keypoints.len() == 17 {
+                let mut keypoints = [Keypoint::missing(); 17];
+                for (slot, keypoint) in keypoints.iter_mut().zip(&frame.keypoints) {
+                    *slot = Keypoint::new(keypoint.x, keypoint.y, keypoint.confidence);
+                }
+                Some(Pose::new(keypoints))
+            } else {
+                None
+            };
+            state.advance(
+                Duration::from_millis(frame.timestamp_ms),
+                pose.as_ref(),
+                false,
+            );
+        }
+
+        assert_eq!(state.reps(), 6);
+        let summary = state.end_set().expect("raise set ends manually");
+        assert_eq!(summary.exercise_id, ExerciseId::LateralRaise);
+        assert_eq!(summary.reps, 6);
+        assert_eq!(summary.advice.len(), 3);
+        assert!(summary.metrics[0].value >= 0.99);
+        assert_eq!(summary.metrics[1].value, 0.0);
+        assert_eq!(summary.metrics[2].value, 0.0);
+        // The raise's upper-body visibility rule must not mistake the cropped
+        // legs for a lost body and fire the whole-body cue.
+        assert!(state.live_cue().is_none());
+    }
+
+    #[test]
     fn a_three_set_session_rests_twice_then_completes() {
         let mut state = active_state();
         let first = state.end_set().expect("first set ends");
@@ -1809,6 +1875,57 @@ mod tests {
         assert_eq!(cue.priority, CuePriority::Correction);
         assert!(cue.text.contains("弯举"));
         assert!(!cue.text.contains("下放"));
+    }
+
+    #[test]
+    fn lateral_raise_cues_keep_the_global_priority_and_speak_raise_copy() {
+        let timestamp = Duration::from_secs(10);
+        let mut state = WorkoutState::default();
+        state.begin_quick_start_with(QuickStart::new(ExerciseId::LateralRaise, 1, 12, 60), false);
+        state.finish_demonstration();
+        state.mark_station_ready();
+        state.start_set();
+        state.observe_attempt(
+            timestamp,
+            &AttemptRecord {
+                index: 1,
+                counted: true,
+                // Raise spec order: height, shrug, tempo.
+                issues: [true, true, true],
+                completed_at: timestamp,
+            },
+            false,
+        );
+        let cue = state.take_pending_cue().expect("one raise cue");
+        assert_eq!(cue.issue, LiveIssue::DescentTooFast);
+        assert_eq!(cue.priority, CuePriority::Correction);
+        assert!(cue.text.contains("抬臂"));
+        assert!(!cue.text.contains("下蹲"));
+    }
+
+    #[test]
+    fn lateral_raise_shrug_maps_to_the_alignment_class() {
+        let timestamp = Duration::from_secs(10);
+        let mut state = WorkoutState::default();
+        state.begin_quick_start_with(QuickStart::new(ExerciseId::LateralRaise, 1, 12, 60), false);
+        state.finish_demonstration();
+        state.mark_station_ready();
+        state.start_set();
+        state.observe_attempt(
+            timestamp,
+            &AttemptRecord {
+                index: 1,
+                counted: true,
+                issues: [false, true, false],
+                completed_at: timestamp,
+            },
+            false,
+        );
+        let cue = state.take_pending_cue().expect("one shrug cue");
+        assert_eq!(cue.issue, LiveIssue::KneeInward);
+        assert_eq!(cue.priority, CuePriority::Correction);
+        assert!(cue.text.contains("肩膀"));
+        assert!(cue.text.contains("耳朵"));
     }
 
     #[test]
@@ -2199,10 +2316,10 @@ mod tests {
         // about creating or running the goblet analyzer.
         {
             let id = ExerciseId::LateralRaise;
-            assert!(!id.spec().has_analyzer);
+            assert!(id.spec().has_analyzer, "#41 delivers the raise analyzer");
             assert!(
-                create_analyzer(id, 10).is_none(),
-                "{} must stay metadata-only for now",
+                create_analyzer(id, 12).is_some(),
+                "{} must be routable after #41",
                 id.as_str()
             );
         }

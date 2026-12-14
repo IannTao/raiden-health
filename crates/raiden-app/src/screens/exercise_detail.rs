@@ -111,6 +111,21 @@ pub const LUNGE_STANCE_HINTS: [&str; 2] = [
     "退后 2–3 米，确认从头部到双脚都在画面里；前斜 30°–45° 也能看清前膝方向。",
 ];
 
+/// Lateral-raise guide: a pair of dumbbells lifted out to shoulder height.
+pub const RAISE_KEY_POINTS: [&str; 3] = [
+    "双脚与肩同宽站稳，一对哑铃自然垂在身体两侧。",
+    "肩膀放平、手臂微屈，向身体两侧把哑铃抬起来。",
+    "抬到接近肩高停一下，再慢慢放回身体两侧。",
+];
+pub const RAISE_CAUTIONS: [&str; 2] = [
+    "肩膀或手腕有不适时先停下休息，不必勉强继续。",
+    "如果出现疼痛或明显不适，请立即停止并休息。",
+];
+pub const RAISE_STANCE_HINTS: [&str; 2] = [
+    "把摄像头放在正前方，高度大致与胸口齐平。",
+    "退后 2–3 米，确认从肩膀到手腕都在画面里；前斜 30°–45° 也能看清抬臂高度。",
+];
+
 /// Per-exercise reading-panel copy.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ExerciseGuide {
@@ -137,6 +152,11 @@ pub const fn guide_for(exercise: ExerciseId) -> ExerciseGuide {
             key_points: &LUNGE_KEY_POINTS,
             cautions: &LUNGE_CAUTIONS,
             stance: &LUNGE_STANCE_HINTS,
+        },
+        ExerciseId::LateralRaise => ExerciseGuide {
+            key_points: &RAISE_KEY_POINTS,
+            cautions: &RAISE_CAUTIONS,
+            stance: &RAISE_STANCE_HINTS,
         },
         _ => ExerciseGuide {
             key_points: &KEY_POINTS,
@@ -959,6 +979,18 @@ mod tests {
         ] {
             assert!(text.contains(item), "{text} must declare {item}");
         }
+    }
+
+    #[test]
+    fn the_lateral_raise_panel_reads_its_own_copy_and_declares_torso_swing() {
+        let guide = guide_for(ExerciseId::LateralRaise);
+        assert_eq!(guide.key_points, &RAISE_KEY_POINTS);
+        assert_ne!(guide.key_points, &KEY_POINTS);
+        assert_ne!(guide.key_points, &CURL_KEY_POINTS);
+        assert!(guide.key_points.iter().any(|line| line.contains("两侧")));
+        let text = not_evaluated_text(ExerciseId::LateralRaise.spec());
+        assert!(text.contains("躯干代偿"), "{text}");
+        assert!(text.contains("摆动"), "{text}");
     }
 
     #[test]
