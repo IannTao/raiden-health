@@ -30,10 +30,8 @@ pub const CUSTOM_PLANS_HINT: &str =
 /// Hint shown when an all-skipped day is still the pointer day.
 pub const SKIPPED_DAY_HINT: &str =
     "这一天的动作都被跳过了，所以还没有算完成；想练时仍然可以直接补练。";
-/// Multi-exercise days are explicitly parked for the follow-up issue.
-pub const MULTI_EXERCISE_UNSUPPORTED: &str =
-    "多动作训练日尚未支持：本版一次只串联一个动作，完整串联会在后续版本开放。";
-/// Single-exercise days of an exercise without an analyzer are also parked.
+/// Multi-exercise days run end to end since #45; this hint only appears when a
+/// day references an exercise whose analyzer is still missing.
 pub const EXERCISE_NOT_READY: &str = "这个动作的跟练分析器还在准备中，稍后版本会开放。";
 /// Home card alternative to the plan day.
 pub const SWITCH_TO_QUICK_START: &str = "改为快速单动作";
@@ -125,26 +123,22 @@ pub fn plan_shape_label(plan: &Plan) -> String {
 /// Why a training day cannot be started on this build, if it cannot.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DayStartBlock {
-    /// More than one exercise: the multi-exercise flow lands in #45.
-    MultiExercise,
-    /// A single exercise whose analyzer is not available yet.
+    /// One exercise of the day has no analyzer yet.
     ExerciseUnavailable(ExerciseId),
 }
 
-/// Whether this build can run the day end to end.
+/// Whether this build can run the day end to end. Multi-exercise days are
+/// supported since #45: every exercise is chained through the day flow.
 pub fn day_start_block(day: &PlanDay) -> Option<DayStartBlock> {
-    match day.exercises.as_slice() {
-        [] => Some(DayStartBlock::MultiExercise),
-        [slot] if slot.exercise_id.spec().has_analyzer => None,
-        [slot] => Some(DayStartBlock::ExerciseUnavailable(slot.exercise_id)),
-        _ => Some(DayStartBlock::MultiExercise),
-    }
+    day.exercises
+        .iter()
+        .find(|slot| !slot.exercise_id.spec().has_analyzer)
+        .map(|slot| DayStartBlock::ExerciseUnavailable(slot.exercise_id))
 }
 
 /// Gentle reason shown on a disabled start button.
 pub const fn day_start_hint(block: DayStartBlock) -> &'static str {
     match block {
-        DayStartBlock::MultiExercise => MULTI_EXERCISE_UNSUPPORTED,
         DayStartBlock::ExerciseUnavailable(_) => EXERCISE_NOT_READY,
     }
 }
@@ -433,12 +427,11 @@ mod tests {
             PlanExercise::new(ExerciseId::GobletSquat, 3, 10, 60),
             PlanExercise::new(ExerciseId::BicepsCurl, 3, 10, 60),
         ]);
-        assert_eq!(day_start_block(&multi), Some(DayStartBlock::MultiExercise));
         assert_eq!(
-            day_start_hint(DayStartBlock::MultiExercise),
-            MULTI_EXERCISE_UNSUPPORTED
+            day_start_block(&multi),
+            None,
+            "#45 runs multi-exercise days end to end"
         );
-        assert!(MULTI_EXERCISE_UNSUPPORTED.contains("尚未支持"));
         assert!(EXERCISE_NOT_READY.contains("分析器还在准备中"));
     }
 
@@ -615,7 +608,6 @@ mod tests {
             CUSTOM_PLANS_TITLE,
             CUSTOM_PLANS_HINT,
             SKIPPED_DAY_HINT,
-            MULTI_EXERCISE_UNSUPPORTED,
             EXERCISE_NOT_READY,
             SWITCH_TO_QUICK_START,
             BACK_TO_TODAY_PLAN,

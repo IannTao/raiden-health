@@ -9,7 +9,8 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use bevy::prelude::*;
 use chrono::{DateTime, FixedOffset, Local, TimeZone};
-use raiden_history::{TrainingHistory, TrainingRecord};
+use raiden_exercise::ExerciseId;
+use raiden_history::{RecordMode, TrainingHistory, TrainingRecord};
 use raiden_store::SessionStore;
 
 use crate::session::SessionStoreResource;
@@ -39,11 +40,128 @@ impl HistoryWrite {
     }
 }
 
-/// The finished session currently shown on the summary screen.
+/// One exercise row of the training-day summary (#45).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DaySummaryRow {
+    /// Exercise of the slot.
+    pub exercise_id: ExerciseId,
+    /// Sets finished in this session.
+    pub completed_sets: u8,
+    /// Target sets of the slot.
+    pub target_sets: u8,
+    /// Assessed or companion mode.
+    pub mode: RecordMode,
+    /// The user explicitly skipped the exercise.
+    pub skipped: bool,
+}
+
+impl DaySummaryRow {
+    /// 「2/3 组」.
+    pub fn sets_label(&self) -> String {
+        format!("{}/{} 组", self.completed_sets, self.target_sets)
+    }
+
+    /// Whether this slot reached its target.
+    pub fn target_reached(&self) -> bool {
+        !self.skipped && self.completed_sets >= self.target_sets
+    }
+}
+
+/// Plan progress shown on the training-day summary: 「今日计划已完成」 or the
+/// remaining progress.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DayPlanProgress {
+    /// Plan display name.
+    pub plan_name: String,
+    /// Zero-based day index that was trained.
+    pub day_index: usize,
+    /// Training days in the current cycle.
+    pub total_days: usize,
+    /// Whether the pure plan layer counts the day as completed.
+    pub day_completed: bool,
+    /// Whether this attempt newly completed the day (补练不重复).
+    pub newly_completed: bool,
+    /// Whether a non-repeating plan is now finished.
+    pub finished: bool,
+    /// Next pointer after the attempt.
+    pub next_day_index: usize,
+    /// Completed days of the current cycle.
+    pub completed_days: usize,
+    /// Completed cycles of a repeating plan.
+    pub completed_cycles: u32,
+}
+
+impl DayPlanProgress {
+    /// Remaining training days of the current cycle.
+    pub fn remaining_days(&self) -> usize {
+        self.total_days.saturating_sub(self.completed_days)
+    }
+}
+
+/// The finished session(s) currently shown on the summary screen. One training
+/// day with several exercises produces one record and one [`DaySummaryRow`]
+/// per exercise, all sharing `session_group`.
 #[derive(Resource, Debug, Default)]
 pub struct SummaryState {
-    pub record: Option<TrainingRecord>,
+    /// Records written for this training day, in exercise order.
+    pub records: Vec<TrainingRecord>,
+    /// Latest local write result (feel/note edits update it).
     pub write: Option<HistoryWrite>,
+    /// Every exercise of the day, including skipped / never-attempted slots.
+    pub rows: Vec<DaySummaryRow>,
+    /// Plan progress of the day, when it ran under a plan.
+    pub plan: Option<DayPlanProgress>,
+}
+
+impl SummaryState {
+    /// First record of the day, used by the single-exercise metric cards and
+    /// by the feel buttons.
+    pub fn primary(&self) -> Option<&TrainingRecord> {
+        self.records.first()
+    }
+
+    /// Whether the day had more than one exercise.
+    pub fn is_multi_exercise(&self) -> bool {
+        self.rows.len() > 1
+    }
+
+    /// Sum of finished sets across the day (skipped / unattempted slots count
+    /// zero, their targets still count in [`Self::total_sets`]).
+    pub fn completed_sets(&self) -> u32 {
+        if self.rows.is_empty() {
+            self.records
+                .iter()
+                .map(|record| u32::from(record.completed_sets()))
+                .sum()
+        } else {
+            self.rows
+                .iter()
+                .map(|row| u32::from(row.completed_sets))
+                .sum()
+        }
+    }
+
+    /// Sum of target sets across the day.
+    pub fn total_sets(&self) -> u32 {
+        if self.rows.is_empty() {
+            self.records
+                .iter()
+                .map(|record| u32::from(record.total_sets()))
+                .sum()
+        } else {
+            self.rows.iter().map(|row| u32::from(row.target_sets)).sum()
+        }
+    }
+
+    /// Sum of counted reps across the day.
+    pub fn total_reps(&self) -> u32 {
+        self.records.iter().map(TrainingRecord::total_reps).sum()
+    }
+
+    /// Clears everything for the next day.
+    pub fn reset(&mut self) {
+        *self = Self::default();
+    }
 }
 
 /// Seconds since the Unix epoch, clamped at zero.

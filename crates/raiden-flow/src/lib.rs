@@ -35,6 +35,13 @@ use raiden_domain::{REST_EXTEND_SECONDS, REST_SECONDS_MAX, REST_SECONDS_MIN, Res
 use raiden_exercise::{ExerciseId, MetricValue, SetEndReason, SetSummary};
 use raiden_history::{Feel, PlanSnapshot, RecordMode, TrainingRecord};
 
+mod day;
+pub use day::{
+    DEFAULT_INTER_EXERCISE_REST_SECONDS, DayConfig, DayExercise, DayExerciseOutcome, DayFlow,
+    INTER_EXERCISE_REST_EXTEND_SECONDS, MAX_INTER_EXERCISE_REST_SECONDS,
+    MIN_INTER_EXERCISE_REST_SECONDS,
+};
+
 /// Upper bound accepted for the configured set count. The UI only offers 1–5,
 /// but the record schema already allows up to 12 sets.
 pub const MAX_TOTAL_SETS: u8 = 12;
@@ -77,6 +84,10 @@ pub enum Stage {
     Training,
     /// Between-set rest countdown showing the finished set's summary.
     Rest,
+    /// Rest between two exercises of the same training day (#45). The day
+    /// flow owns its timer; the page announces the next exercise and its
+    /// camera position.
+    InterExerciseRest,
     /// The practice finished with at least one set; the pending record must be
     /// written before the summary page can be shown.
     AwaitingSave,
@@ -102,6 +113,7 @@ impl Stage {
                 | Self::Countdown
                 | Self::Training
                 | Self::Rest
+                | Self::InterExerciseRest
         )
     }
 }
@@ -235,6 +247,10 @@ pub enum FlowEvent {
     /// Stop for good: save + summary when at least one set finished,
     /// otherwise home.
     EndSession,
+    /// Skip the current exercise and continue with the rest of the training
+    /// day (#45). Finished sets are kept as a partial record; a skip with zero
+    /// sets writes nothing.
+    SkipExercise,
     /// "重做本组": discard the in-progress set and go back to the station
     /// check with the same set number.
     RedoSet,
@@ -356,6 +372,48 @@ pub enum FlowPrompt {
     SessionDiscarded,
     /// The practice switched to the no-recognition companion mode.
     DemoOnlyEnabled,
+    /// A new exercise of the training day started (day flow only).
+    ExerciseStarted {
+        /// Zero-based slot index.
+        index: usize,
+        /// Exercise that just started.
+        exercise_id: ExerciseId,
+    },
+    /// The current exercise was explicitly skipped with zero sets; the next
+    /// exercise (or the day summary) follows at once.
+    ExerciseSkipped {
+        /// Skipped exercise.
+        exercise_id: ExerciseId,
+    },
+    /// The inter-exercise rest started before the next exercise.
+    InterExerciseRestStarted {
+        /// Configured rest seconds.
+        seconds: u16,
+        /// Zero-based index of the next exercise.
+        next_index: usize,
+        /// Next exercise to practice.
+        next_exercise: ExerciseId,
+    },
+    /// The inter-exercise rest was extended by "+15 秒".
+    InterExerciseRestExtended {
+        /// Whole seconds left after the extension.
+        remaining_seconds: u64,
+    },
+    /// The inter-exercise rest was ended early ("提前开始下一动作").
+    InterExerciseRestSkipped,
+    /// The inter-exercise rest reached zero.
+    InterExerciseRestFinished {
+        /// Zero-based index of the exercise that starts now.
+        index: usize,
+        /// Exercise that starts now.
+        exercise_id: ExerciseId,
+    },
+    /// Ten seconds of the inter-exercise rest remain (voice reminder).
+    InterRestTenSeconds,
+    /// Five seconds of the inter-exercise rest remain (voice reminder).
+    InterRestFiveSeconds,
+    /// Every exercise of the day reached the day summary.
+    DaySummaryReady,
 }
 
 /// The record content the flow produces before the app stamps wall-clock
@@ -571,6 +629,9 @@ impl FlowMachine {
             FlowEvent::EndSession => {
                 self.end_session(&mut prompts);
             }
+            // Day-level intent (#45): a single exercise has nothing to skip
+            // to, so the machine ignores it instead of failing.
+            FlowEvent::SkipExercise => {}
             FlowEvent::RedoSet => {
                 self.redo_set(&mut prompts);
             }
@@ -658,7 +719,7 @@ impl FlowMachine {
                 // Keep the current stage and count; the next taps use the
                 // manual "完成一次 / 完成本组" controls.
             }
-            Stage::AwaitingSave | Stage::Summary | Stage::Ended => {}
+            Stage::AwaitingSave | Stage::Summary | Stage::Ended | Stage::InterExerciseRest => {}
         }
     }
 

@@ -533,6 +533,17 @@ fn spawn_live_panel(parent: &mut ChildSpawnerCommands<'_>, exercise: raiden_exer
                     state.end_set();
                 }),
             ));
+            panel.spawn((
+                ui::button(
+                    crate::workout::SKIP_EXERCISE_LABEL,
+                    16.0,
+                    ui::ButtonPalette::secondary(),
+                    percent(100),
+                ),
+                observe(|_: On<PointerClick>, mut state: ResMut<WorkoutState>| {
+                    state.skip_exercise();
+                }),
+            ));
             panel.spawn(ui::paragraph(
                 rep_rule_copy(exercise),
                 13.0,

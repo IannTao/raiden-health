@@ -136,6 +136,38 @@ PlanProgress {
 - **多动作训练日**：本票明确标注「多动作训练日尚未支持」并禁用开练入口（模板仍可列表与启用、可复制后编辑）；完整串联由 #45 点亮。单动作但分析器未就绪的动作同样禁用并给出温和说明。
 - **日期滚动**：进入首页或计划页时以注入的今天清理过期的 `rest_date`（`clear_stale_rest_dates`），休息日不会变成永久状态。
 
+## #45 实施备注（多动作训练日落库、跳过与部分完成，2026-12-14）
+
+#45 不改本 ADR 的调度语义（按序打卡、漏练顺延、同一时刻最多 1 个激活计划、上限 20、
+休息日不改指针、暂停恢复、补练不重复计数）。落地的是「一个训练日含多个动作」的
+记录路径与完成判定输入：
+
+- **启动上下文**：`PlanLaunch` 现在携带整个 `PlanDay`（动作、组数、目标次数、组间休息
+  与动作间休息），不再只带一个动作。计划页与首页把整日交给
+  `WorkoutLaunch::request_plan(PlanLaunch)`，跟练入口据此构建 `DayConfig`。
+- **逐动作写历史**：每天的第一个动作到达保存门时，app 取一次
+  `history.next_session_group()` 并缓存；之后每个动作的记录都复用它，所以历史页
+  默认折叠为一个训练日。
+- **完成判定输入**：`plan_state::record_day_outcomes(library, launch, baseline, outcomes)`
+  把 `DayFlow` 的每个 `DayExerciseOutcome` 映射成 `ExerciseAttempt`：
+  - 显式跳过 → `ExerciseAttempt::skipped`（0 组，不产生历史记录）；
+  - 已练动作 → `ExerciseAttempt::completed(exercise_id, baseline + 本会话组数)`；
+  - 从未开始的剩余动作**不出现在 attempts 里**，保留既有部分组数并阻挡完成。
+- **续练基线**：训练日启动时 `day_baseline()` 读取每个动作已累计的组数并缓存到
+  `WorkoutState`。同一天里每次动作写盘都会再次调用 `record_day_outcomes`（早退、崩溃
+  前也能留下进度），基线保证这些重复写入是幂等的，不会把「本会话 2 组」写成 4 组。
+- **完成与指针**：全部未跳过动作都达到目标 → 完成该训练日并推进 `next_day_index`；
+  跳过某个动作不妨碍完成（ADR-0010 规则不变）。补练已完成的训练日仍返回
+  `recordable` 供写历史，但 `newly_completed = false`，`completed_days` 不重复增加。
+- **总结页输入**：`SummaryState` 现在保存当天全部记录、逐动作行（含未练习 / 已跳过 /
+  部分完成 / 已达标）、最近一次 `DayAttemptResult` 与当前计划进度；页面据此显示
+  「今日计划已完成」或「这一天还没有完成 + 计划还剩 N 个训练日」，并给出
+  「返回首页」「查看历史回顾」两个入口。
+- **验收**：`raiden-app` 单测覆盖三动作循环（共享 `session_group`、每条记录带计划快照、
+  指针推进到 1）、跳过推举只写深蹲 + 弯举仍完成训练日、只练一个动作后结束则训练日
+  未完成且指针不动、补练不重复计数、跳过单动作日不进总结；`raiden-plan` 原有
+  `record_day_attempt` 单测全部保持通过。
+
 ## Consequences
 
 - 计划逻辑可完全无头单测：推进、顺延、休息日不变、暂停恢复、跳过、补练不重复计数、上限 20、重启一致。

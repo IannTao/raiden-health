@@ -659,8 +659,9 @@ fn spawn_quick_start_card(
 
 /// The 「今日训练」 main card shown when the active plan has a training day
 /// today. It carries the plan name, day number, per-exercise sets×reps, the
-/// deterministic estimate and the one-tap start; multi-exercise days and
-/// exercises without an analyzer are honest disabled entries.
+/// deterministic estimate and the one-tap start; multi-exercise days chain
+/// every action since #45, and only an exercise without an analyzer is still a
+/// disabled entry.
 fn spawn_plan_task_card(
     parent: &mut ChildSpawnerCommands<'_>,
     plan_id: &str,
@@ -804,21 +805,12 @@ fn spawn_plan_task_card(
                         if plan_view::day_start_block(&day_for_start).is_some() {
                             return;
                         }
-                        let slot = &day_for_start.exercises[0];
-                        launch.request_plan(
-                            QuickStart::new(
-                                slot.exercise_id,
-                                slot.sets,
-                                slot.target_reps,
-                                slot.rest_seconds,
-                            ),
-                            PlanLaunch {
-                                plan_id: plan_id.clone(),
-                                plan_name: plan_name.clone(),
-                                day_index,
-                                exercise_id: slot.exercise_id,
-                            },
-                        );
+                        launch.request_plan(PlanLaunch::new(
+                            plan_id.clone(),
+                            plan_name.clone(),
+                            day_index,
+                            day_for_start.clone(),
+                        ));
                         next_screen.set(session.workout_entry_screen());
                     },
                 ),

@@ -17,14 +17,19 @@ use raiden_cue::{
 };
 use raiden_domain::{DEFAULT_SETS, REST_SECONDS_DEFAULT};
 use raiden_exercise::{AttemptRecord, ExerciseAnalyzer, ExerciseEvent, ExerciseId, SetSummary};
-use raiden_flow::{FlowConfig, FlowEvent, FlowMachine, FlowPrompt, SaveStatus, Stage};
+use raiden_flow::{
+    DayConfig, DayExercise, DayExerciseOutcome, DayFlow, FlowEvent, FlowPrompt, Stage,
+};
 use raiden_history::{Feel, RecordMode, TrainingRecord};
+use raiden_plan::PlanExercise;
 use raiden_pose::Pose;
 use raiden_squat::SquatConfig;
 use raiden_voice::{CuePriority, SpeechPriority};
 
 use crate::history::{SummaryState, TrainingHistoryResource, now_unix_seconds, save_record};
-use crate::plan_state::{PlanLibraryResource, persist_plans, record_plan_attempt};
+use crate::plan_state::{
+    PlanLaunch, PlanLibraryResource, day_baseline, persist_plans, record_day_outcomes,
+};
 use crate::pose::PoseRuntime;
 use crate::quick_start::QuickStart;
 use crate::screens::Screen;
@@ -121,6 +126,10 @@ pub fn rep_count_text(reps: u8) -> String {
 pub const REST_TEN_SECONDS_TEXT: &str = "休息还剩十秒";
 pub const REST_FIVE_SECONDS_TEXT: &str = "休息还剩五秒";
 
+/// "跳过这个动作": a skipped exercise with zero sets writes no record; finished
+/// sets are kept as a partial record (#45).
+pub const SKIP_EXERCISE_LABEL: &str = "跳过这个动作";
+
 #[derive(Debug, Default)]
 struct LiveCueRuntime {
     arbitrator: LiveCueArbitrator,
@@ -212,7 +221,7 @@ impl LiveCueRuntime {
 pub struct WorkoutLaunch {
     quick: Option<QuickStart>,
     mode: Option<RecordMode>,
-    plan: Option<crate::plan_state::PlanLaunch>,
+    plan: Option<PlanLaunch>,
 }
 
 impl WorkoutLaunch {
@@ -223,12 +232,16 @@ impl WorkoutLaunch {
         self.plan = None;
     }
 
-    /// Queues a training day of the active plan (#44). The next workout writes
-    /// its record with a plan snapshot and applies the finished sets back to
-    /// the plan pointer.
-    pub fn request_plan(&mut self, quick_start: QuickStart, plan: crate::plan_state::PlanLaunch) {
-        self.quick = Some(quick_start);
+    /// Queues one training day of the active plan (#44/#45). The whole day —
+    /// every exercise, its sets and the inter-exercise rest — rides along, so
+    /// the flow can chain them and write one record each with a shared
+    /// `session_group`.
+    pub fn request_plan(&mut self, plan: PlanLaunch) {
         self.mode = Some(RecordMode::Assessed);
+        self.quick = plan.first_exercise().map(|exercise| {
+            let slot = &plan.day.exercises[0];
+            QuickStart::new(exercise, slot.sets, slot.target_reps, slot.rest_seconds)
+        });
         self.plan = Some(plan);
     }
 
@@ -245,14 +258,17 @@ impl WorkoutLaunch {
     pub fn take_launch(
         &mut self,
         fallback: QuickStart,
-    ) -> (
-        QuickStart,
-        RecordMode,
-        Option<crate::plan_state::PlanLaunch>,
-    ) {
-        let quick = self.quick.take().unwrap_or(fallback);
-        let mode = self.mode.take().unwrap_or(RecordMode::Assessed);
+    ) -> (QuickStart, RecordMode, Option<PlanLaunch>) {
         let plan = self.plan.take();
+        let quick = match (self.quick.take(), plan.as_ref()) {
+            (Some(quick), _) => quick,
+            (None, Some(plan)) => plan.first_exercise().map_or(fallback, |exercise| {
+                let slot = &plan.day.exercises[0];
+                QuickStart::new(exercise, slot.sets, slot.target_reps, slot.rest_seconds)
+            }),
+            (None, None) => fallback,
+        };
+        let mode = self.mode.take().unwrap_or(RecordMode::Assessed);
         (quick, mode, plan)
     }
 
@@ -271,10 +287,11 @@ impl WorkoutLaunch {
     }
 }
 
-/// Shared live-workout state for the workout and rest screens.
+/// Shared live-workout state for the workout, rest, transition and summary
+/// screens.
 #[derive(Resource)]
 pub struct WorkoutState {
-    flow: Option<FlowMachine>,
+    flow: Option<DayFlow>,
     exercise_id: ExerciseId,
     analyzer: Option<Box<dyn ExerciseAnalyzer>>,
     last_timestamp: Option<Duration>,
@@ -287,23 +304,38 @@ pub struct WorkoutState {
     /// Whether a locked station starts the automatic countdown. Read from the
     /// local session configuration (#26); `false` keeps manual click-to-start.
     auto_countdown: bool,
-    /// Wall-clock start of the current session, stamped by the app layer
-    /// (gameplay never reads it); `None` until the first workout screen.
-    started_at_unix_seconds: Option<i64>,
-    /// Whether the terminal stage has already written the record/routed away.
-    finalized: bool,
+    /// Wall-clock start of the current exercise, stamped by the app layer
+    /// (gameplay never reads it); `None` until its first set starts.
+    exercise_started_at: Option<i64>,
+    /// Wall-clock start of the whole training day.
+    day_started_at: Option<i64>,
+    /// Whether the terminal stage has already been turned into the summary or
+    /// the 0-set home exit.
+    day_finalized: bool,
     /// Set when the demonstration was explicitly re-opened ("重看示范"), so the
     /// demo page plays the full programme even if the stored strategy is
     /// 精简 or 自动跳过.
     demo_review_requested: bool,
+    /// Exercise index whose 自动跳过 strategy was already applied, so a
+    /// re-opened demonstration is never skipped again.
+    demo_skip_applied: Option<usize>,
     /// Monotonic id of the training session this state belongs to. It only
     /// exists so render-side features (the #27 companion window) can tell a
     /// new session from a new set of the same session; the flow never reads
     /// it.
     session_serial: u64,
-    /// Plan training day this session belongs to, if any (#44). The flow never
-    /// reads it; the record snapshot and the post-save pointer update do.
-    plan_launch: Option<crate::plan_state::PlanLaunch>,
+    /// Plan training day this session belongs to, if any (#44/#45). The flow
+    /// never reads it; the record snapshot and the post-save pointer update
+    /// do.
+    plan_launch: Option<PlanLaunch>,
+    /// `session_group` shared by every record of this training day, allocated
+    /// when the first record reaches its save gate.
+    session_group: Option<u64>,
+    /// Cumulative sets of each slot before this session (续练 baseline),
+    /// captured once so repeated per-exercise writes stay idempotent.
+    plan_baseline: Option<Vec<u8>>,
+    /// Latest plan verdict of this day, used by the summary page.
+    plan_result: Option<raiden_plan::DayAttemptResult>,
 }
 
 // Manual Debug: the trait-object analyzer has no Debug impl, and the full
@@ -334,11 +366,16 @@ impl Default for WorkoutState {
             pending_cue: None,
             pending_voice: None,
             auto_countdown: true,
-            started_at_unix_seconds: None,
-            finalized: false,
+            exercise_started_at: None,
+            day_started_at: None,
+            day_finalized: false,
             demo_review_requested: false,
+            demo_skip_applied: None,
             session_serial: 0,
             plan_launch: None,
+            session_group: None,
+            plan_baseline: None,
+            plan_result: None,
         }
     }
 }
@@ -380,52 +417,98 @@ impl WorkoutState {
         auto_countdown: bool,
         mode: RecordMode,
     ) {
-        self.exercise_id = quick_start.exercise();
-        self.auto_countdown = auto_countdown;
-        self.session_serial = self.session_serial.wrapping_add(1);
-        let mut config = FlowConfig::new(
+        let exercise = DayExercise::new(
+            quick_start.exercise(),
             quick_start.sets(),
             quick_start.target_reps(),
             quick_start.rest_seconds(),
         )
-        .with_exercise(quick_start.exercise());
-        if mode == RecordMode::DemoOnly {
-            config = config.demo_only();
-        } else if auto_countdown {
+        .in_mode(mode);
+        let mut config = DayConfig::single(exercise);
+        if auto_countdown && mode != RecordMode::DemoOnly {
             config = config.with_auto_countdown();
         }
-        self.flow = Some(FlowMachine::new(config));
+        self.begin_day(config, auto_countdown);
+    }
+
+    /// Starts one whole plan training day (#45): every exercise in plan order,
+    /// the plan's inter-exercise rest and the selected mode per slot.
+    pub fn begin_plan_day(&mut self, plan: &PlanLaunch, auto_countdown: bool) {
+        // Plan days start assessed; a missing camera can still switch the
+        // running day to the no-recognition companion mode mid-session.
+        let mode = RecordMode::Assessed;
+        let exercises: Vec<DayExercise> = plan
+            .day
+            .exercises
+            .iter()
+            .map(|slot: &PlanExercise| {
+                DayExercise::new(
+                    slot.exercise_id,
+                    slot.sets,
+                    slot.target_reps,
+                    slot.rest_seconds,
+                )
+                .in_mode(mode)
+            })
+            .collect();
+        let mut config = DayConfig::new(exercises)
+            .with_inter_exercise_rest(plan.day.inter_exercise_rest_seconds);
+        if auto_countdown && mode != RecordMode::DemoOnly {
+            config = config.with_auto_countdown();
+        }
+        self.begin_day(config, auto_countdown);
+        self.plan_launch = Some(plan.clone());
+    }
+
+    /// Common construction for the quick-start and plan-day entry points.
+    fn begin_day(&mut self, config: DayConfig, auto_countdown: bool) {
+        self.exercise_id = config
+            .exercises
+            .first()
+            .map_or(ExerciseId::GobletSquat, |slot| slot.exercise_id);
+        self.auto_countdown = auto_countdown;
+        self.session_serial = self.session_serial.wrapping_add(1);
+        self.flow = Some(DayFlow::new(config));
         self.analyzer = None;
         self.guidance = None;
-        self.started_at_unix_seconds = None;
-        self.finalized = false;
+        self.exercise_started_at = None;
+        self.day_started_at = None;
+        self.day_finalized = false;
         self.demo_review_requested = false;
+        self.demo_skip_applied = None;
         self.plan_launch = None;
+        self.session_group = None;
+        self.plan_baseline = None;
+        self.plan_result = None;
         self.reset_set_view();
     }
 
     /// Attaches the plan training day this session belongs to. Called by the
     /// entry screens right after the flow is initialised.
-    pub fn set_plan_launch(&mut self, plan_launch: crate::plan_state::PlanLaunch) {
+    #[cfg(test)]
+    pub fn set_plan_launch(&mut self, plan_launch: PlanLaunch) {
         self.plan_launch = Some(plan_launch);
     }
 
     /// Plan training day of this session, if it was started from a plan.
-    pub fn plan_launch(&self) -> Option<&crate::plan_state::PlanLaunch> {
+    pub fn plan_launch(&self) -> Option<&PlanLaunch> {
         self.plan_launch.as_ref()
     }
 
     /// Stamps the wall-clock session start once (app layer only; the pure
     /// session rules never read it).
     pub fn mark_session_started(&mut self, started_at_unix_seconds: i64) {
-        if self.started_at_unix_seconds.is_none() {
-            self.started_at_unix_seconds = Some(started_at_unix_seconds);
+        if self.day_started_at.is_none() {
+            self.day_started_at = Some(started_at_unix_seconds);
+        }
+        if self.exercise_started_at.is_none() {
+            self.exercise_started_at = Some(started_at_unix_seconds);
         }
     }
 
-    /// Wall-clock session start stamped by the app layer, if any.
+    /// Wall-clock start of the current exercise, if any.
     pub fn started_at_unix_seconds(&self) -> Option<i64> {
-        self.started_at_unix_seconds
+        self.exercise_started_at.or(self.day_started_at)
     }
 
     /// Clears everything when returning home.
@@ -449,20 +532,21 @@ impl WorkoutState {
 
     /// Current stage, or `None` before a session starts.
     pub fn stage(&self) -> Option<Stage> {
-        self.flow.as_ref().map(FlowMachine::stage)
+        self.flow.as_ref().map(DayFlow::stage)
     }
 
     /// Whether the record is waiting for this module's write.
     pub fn is_awaiting_save(&self) -> bool {
-        self.stage() == Some(Stage::AwaitingSave)
+        self.flow.as_ref().is_some_and(DayFlow::is_awaiting_save)
     }
 
     /// Whether the write outcome is known and the summary page can render it.
-    pub fn save_status(&self) -> Option<SaveStatus> {
+    #[cfg(test)]
+    pub fn save_status(&self) -> Option<raiden_flow::SaveStatus> {
         self.flow
             .as_ref()
-            .map(FlowMachine::save_status)
-            .filter(|status| !matches!(status, SaveStatus::NotRequested))
+            .map(DayFlow::save_status)
+            .filter(|status| !matches!(status, raiden_flow::SaveStatus::NotRequested))
     }
 
     /// Timestamp of the latest forwarded frame, or zero before the first one.
@@ -472,10 +556,27 @@ impl WorkoutState {
 
     fn send(&mut self, event: FlowEvent) -> Vec<FlowPrompt> {
         let at = self.event_time();
+        let previous_exercise = self.flow.as_ref().map(DayFlow::exercise_index);
         let prompts = self
             .flow
             .as_mut()
             .map_or_else(Vec::new, |flow| flow.handle(at, event));
+        let index_changed = match (previous_exercise, self.flow.as_ref()) {
+            (Some(previous), Some(flow)) => previous != flow.exercise_index(),
+            _ => false,
+        };
+        if index_changed {
+            // A new exercise of the same day: its own demonstration, its own
+            // analyzer, its own wall-clock start.
+            self.exercise_started_at = None;
+            self.analyzer = None;
+            self.reps = 0;
+            self.depth = 0.0;
+            self.reset_set_view();
+        }
+        if let Some(flow) = self.flow.as_ref() {
+            self.exercise_id = flow.current_exercise();
+        }
         self.log_prompts(&prompts);
         prompts
     }
@@ -574,6 +675,70 @@ impl WorkoutState {
                         priority: SpeechPriority::StationGuidance,
                     });
                 }
+                FlowPrompt::ExerciseStarted { index, exercise_id } => info!(
+                    "训练日第 {} / {} 个动作：{}",
+                    index + 1,
+                    self.exercise_count(),
+                    exercise_id.spec().name_zh
+                ),
+                FlowPrompt::ExerciseSkipped { exercise_id } => {
+                    info!("已跳过这个动作：{}", exercise_id.spec().name_zh);
+                    self.pending_voice = Some(PendingVoice {
+                        text: "已跳过这个动作".to_string(),
+                        priority: SpeechPriority::StationGuidance,
+                    });
+                }
+                FlowPrompt::InterExerciseRestStarted {
+                    seconds,
+                    next_index,
+                    next_exercise,
+                } => {
+                    info!(
+                        "进入动作间休息 {} 秒；下一个动作：第 {} 个 {}",
+                        seconds,
+                        next_index + 1,
+                        next_exercise.spec().name_zh
+                    );
+                    self.pending_voice = Some(PendingVoice {
+                        text: format!("下一个动作：{}", next_exercise.spec().name_zh),
+                        priority: SpeechPriority::RestReminder,
+                    });
+                }
+                FlowPrompt::InterExerciseRestExtended { remaining_seconds } => {
+                    info!("动作间休息延长 15 秒，剩余 {remaining_seconds} 秒")
+                }
+                FlowPrompt::InterExerciseRestSkipped => info!("提前开始下一个动作"),
+                FlowPrompt::InterExerciseRestFinished { index, exercise_id } => {
+                    info!(
+                        "动作间休息结束：开始第 {} 个动作 {} 的开场示范",
+                        index + 1,
+                        exercise_id.spec().name_zh
+                    );
+                    self.pending_voice = Some(PendingVoice {
+                        text: format!("开始{}", exercise_id.spec().name_zh),
+                        priority: SpeechPriority::StationGuidance,
+                    });
+                }
+                FlowPrompt::InterRestTenSeconds => {
+                    debug!("动作间休息剩余 10 秒");
+                    self.pending_voice = Some(PendingVoice {
+                        text: REST_TEN_SECONDS_TEXT.to_string(),
+                        priority: SpeechPriority::RestReminder,
+                    });
+                }
+                FlowPrompt::InterRestFiveSeconds => {
+                    debug!("动作间休息剩余 5 秒");
+                    self.pending_voice = Some(PendingVoice {
+                        text: REST_FIVE_SECONDS_TEXT.to_string(),
+                        priority: SpeechPriority::RestReminder,
+                    });
+                }
+                FlowPrompt::DaySummaryReady => info!(
+                    "训练日结束：本次共完成 {} 组，进入训练总结",
+                    self.flow
+                        .as_ref()
+                        .map_or(0, raiden_flow::DayFlow::total_completed_sets)
+                ),
             }
         }
     }
@@ -601,6 +766,21 @@ impl WorkoutState {
         std::mem::take(&mut self.demo_review_requested)
     }
 
+    /// Applies the 自动跳过 demonstration strategy once per exercise of the
+    /// day. Returns `true` when this call should skip the demonstration; a
+    /// re-opened demonstration for the same exercise is never skipped again.
+    pub fn apply_demo_skip_strategy(&mut self, skip_configured: bool) -> bool {
+        if !skip_configured {
+            return false;
+        }
+        let index = self.exercise_index();
+        if self.demo_skip_applied == Some(index) {
+            return false;
+        }
+        self.demo_skip_applied = Some(index);
+        true
+    }
+
     /// The station check unlocked. In the default configuration this starts
     /// the automatic three-second countdown; in manual mode it starts the set
     /// directly.
@@ -620,9 +800,9 @@ impl WorkoutState {
 
     /// Time left on the automatic countdown.
     pub fn countdown_remaining(&self) -> Duration {
-        self.flow
-            .as_ref()
-            .map_or(Duration::ZERO, FlowMachine::countdown_remaining)
+        self.flow.as_ref().map_or(Duration::ZERO, |flow| {
+            flow.exercise_flow().countdown_remaining()
+        })
     }
 
     /// Whole seconds left on the countdown, rounded up for display.
@@ -687,7 +867,7 @@ impl WorkoutState {
 
     /// Whether this practice runs the no-recognition companion mode (#30).
     pub fn is_demo_only(&self) -> bool {
-        self.flow.as_ref().is_some_and(FlowMachine::is_demo_only)
+        self.flow.as_ref().is_some_and(DayFlow::is_demo_only)
     }
 
     /// Switches an in-progress practice to `demo_only` without losing the
@@ -710,7 +890,10 @@ impl WorkoutState {
             return false;
         }
         self.send(FlowEvent::ManualRepCompleted);
-        self.reps = self.flow.as_ref().map_or(0, FlowMachine::current_reps);
+        self.reps = self
+            .flow
+            .as_ref()
+            .map_or(0, |flow| flow.exercise_flow().current_reps());
         true
     }
 
@@ -721,7 +904,10 @@ impl WorkoutState {
             return None;
         }
         self.send(FlowEvent::ManualSetFinished);
-        self.reps = self.flow.as_ref().map_or(0, FlowMachine::current_reps);
+        self.reps = self
+            .flow
+            .as_ref()
+            .map_or(0, |flow| flow.exercise_flow().current_reps());
         self.last_summary().cloned()
     }
 
@@ -736,11 +922,20 @@ impl WorkoutState {
     }
 
     pub fn stage_is_active(&self) -> bool {
-        self.flow.as_ref().is_some_and(FlowMachine::is_training)
+        self.flow
+            .as_ref()
+            .is_some_and(|flow| flow.exercise_flow().is_training())
     }
 
     pub fn is_resting(&self) -> bool {
-        self.flow.as_ref().is_some_and(FlowMachine::is_resting)
+        self.flow
+            .as_ref()
+            .is_some_and(|flow| flow.exercise_flow().is_resting())
+    }
+
+    /// Whether the day is between two exercises (#45).
+    pub fn is_inter_resting(&self) -> bool {
+        self.flow.as_ref().is_some_and(DayFlow::is_inter_resting)
     }
 
     pub fn is_complete(&self) -> bool {
@@ -753,7 +948,7 @@ impl WorkoutState {
     }
 
     pub fn is_paused(&self) -> bool {
-        self.flow.as_ref().is_some_and(FlowMachine::is_paused)
+        self.flow.as_ref().is_some_and(DayFlow::is_paused)
     }
 
     pub fn reps(&self) -> u8 {
@@ -761,10 +956,11 @@ impl WorkoutState {
     }
 
     pub fn target_reps(&self) -> u8 {
-        self.flow.as_ref().map_or(
-            self.exercise_id.spec().rep_range.default,
-            FlowMachine::target_reps,
-        )
+        self.flow
+            .as_ref()
+            .map_or(self.exercise_id.spec().rep_range.default, |flow| {
+                flow.exercise_flow().target_reps()
+            })
     }
 
     pub fn depth(&self) -> f32 {
@@ -776,17 +972,118 @@ impl WorkoutState {
     }
 
     pub fn last_summary(&self) -> Option<&SetSummary> {
-        self.flow.as_ref().and_then(|flow| flow.summaries().last())
+        self.flow
+            .as_ref()
+            .and_then(|flow| flow.exercise_flow().summaries().last())
     }
 
     pub fn completed_sets(&self) -> u8 {
-        self.flow.as_ref().map_or(0, FlowMachine::completed_sets)
+        self.flow
+            .as_ref()
+            .map_or(0, |flow| flow.exercise_flow().completed_sets())
     }
 
     pub fn total_sets(&self) -> u8 {
         self.flow
             .as_ref()
-            .map_or(DEFAULT_SETS, FlowMachine::total_sets)
+            .map_or(DEFAULT_SETS, |flow| flow.exercise_flow().total_sets())
+    }
+
+    /// Number of exercises in this training day (1 for a quick start).
+    pub fn exercise_count(&self) -> usize {
+        self.flow.as_ref().map_or(1, |flow| flow.exercises().len())
+    }
+
+    /// Zero-based index of the exercise currently practiced.
+    pub fn exercise_index(&self) -> usize {
+        self.flow.as_ref().map_or(0, DayFlow::exercise_index)
+    }
+
+    /// The exercise the inter-exercise rest is waiting for.
+    pub fn next_exercise(&self) -> Option<ExerciseId> {
+        self.flow.as_ref().and_then(DayFlow::next_exercise)
+    }
+
+    /// Zero-based index of the exercise the inter-exercise rest waits for.
+    pub fn next_exercise_index(&self) -> usize {
+        self.flow.as_ref().map_or(0, DayFlow::next_exercise_index)
+    }
+
+    /// Whole seconds left on the inter-exercise rest.
+    pub fn inter_rest_remaining_seconds(&self) -> u64 {
+        self.flow
+            .as_ref()
+            .map_or(0, DayFlow::inter_rest_remaining_seconds)
+    }
+
+    /// Total seconds of the inter-exercise rest currently shown.
+    pub fn inter_rest_total_seconds(&self) -> u16 {
+        self.flow
+            .as_ref()
+            .map_or(0, DayFlow::inter_rest_total_seconds)
+    }
+
+    /// Per-exercise outcome list of the day.
+    pub fn day_outcomes(&self) -> Vec<DayExerciseOutcome> {
+        self.flow.as_ref().map_or_else(Vec::new, DayFlow::outcomes)
+    }
+
+    /// Exercises of the day with their targets, for the summary page.
+    pub fn day_exercises(&self) -> Vec<DayExercise> {
+        self.flow
+            .as_ref()
+            .map(|flow| flow.exercises().to_vec())
+            .unwrap_or_default()
+    }
+
+    /// "跳过这个动作": keeps finished sets as a partial record and moves on to
+    /// the next exercise (or the day summary).
+    pub fn skip_exercise(&mut self) {
+        if !matches!(
+            self.stage(),
+            Some(Stage::Demonstration)
+                | Some(Stage::StationCheck)
+                | Some(Stage::Countdown)
+                | Some(Stage::Training)
+                | Some(Stage::Rest)
+                | Some(Stage::InterExerciseRest)
+        ) {
+            return;
+        }
+        self.send(FlowEvent::SkipExercise);
+        self.analyzer = None;
+        self.guidance = None;
+        self.pending_cue = None;
+        self.live.clear();
+    }
+
+    /// Captured plan baseline, if any.
+    pub fn plan_baseline(&self) -> Option<&[u8]> {
+        self.plan_baseline.as_deref()
+    }
+
+    /// Allocates (once) and returns the `session_group` every record of this
+    /// training day shares.
+    pub fn take_session_group(&mut self, next: impl FnOnce() -> u64) -> u64 {
+        *self.session_group.get_or_insert_with(next)
+    }
+
+    /// Captures the plan baseline (cumulative sets before this session) once
+    /// so repeated per-exercise writes stay idempotent.
+    pub fn set_plan_baseline(&mut self, baseline: Vec<u8>) {
+        if self.plan_baseline.is_none() {
+            self.plan_baseline = Some(baseline);
+        }
+    }
+
+    /// Latest plan verdict of this day.
+    pub fn plan_result(&self) -> Option<&raiden_plan::DayAttemptResult> {
+        self.plan_result.as_ref()
+    }
+
+    /// Stores the plan verdict returned by the recording helper.
+    pub fn set_plan_result(&mut self, result: raiden_plan::DayAttemptResult) {
+        self.plan_result = Some(result);
     }
 
     /// Snapshot of the finished session for the local history. Returns `None`
@@ -805,28 +1102,28 @@ impl WorkoutState {
             session_group,
             started_at_unix_seconds,
             finished_at_unix_seconds,
-            self.plan_launch
-                .as_ref()
-                .map(crate::plan_state::PlanLaunch::snapshot),
+            self.plan_launch.as_ref().map(PlanLaunch::snapshot),
         )
     }
 
     /// 1-based number shown while a set is active; during rest this is the set
     /// that just finished.
     pub fn current_set(&self) -> u8 {
-        self.flow.as_ref().map_or(1, FlowMachine::current_set)
+        self.flow
+            .as_ref()
+            .map_or(1, |flow| flow.exercise_flow().current_set())
     }
 
     pub fn rest_remaining_seconds(&self) -> u64 {
         self.flow
             .as_ref()
-            .map_or(0, FlowMachine::rest_remaining_seconds)
+            .map_or(0, |flow| flow.exercise_flow().rest_remaining_seconds())
     }
 
     pub fn rest_seconds(&self) -> u16 {
-        self.flow
-            .as_ref()
-            .map_or(REST_SECONDS_DEFAULT, FlowMachine::rest_seconds)
+        self.flow.as_ref().map_or(REST_SECONDS_DEFAULT, |flow| {
+            flow.exercise_flow().rest_seconds()
+        })
     }
 
     /// The cue that should currently be visible, if any.
@@ -964,27 +1261,27 @@ impl WorkoutState {
         Some(summary)
     }
 
-    /// Advances the rest countdown. Returns `true` when it just reached zero;
-    /// the stage then becomes the next station check.
+    /// Advances a rest countdown — between sets or between exercises — by the
+    /// frame delta. Returns `true` when the rest just ended.
     pub fn tick_rest(&mut self, delta: Duration) -> bool {
-        if !self.is_resting() {
+        if !self.is_resting() && !self.is_inter_resting() {
             return false;
         }
         self.send(FlowEvent::RestTick(delta));
-        !self.is_resting()
+        !self.is_resting() && !self.is_inter_resting()
     }
 
-    /// "+15 秒".
+    /// "+15 秒" on either rest page.
     pub fn extend_rest(&mut self) {
-        if !self.is_resting() {
+        if !self.is_resting() && !self.is_inter_resting() {
             return;
         }
         self.send(FlowEvent::RestExtended);
     }
 
-    /// "提前开始下一组": ends the countdown and unlocks the station check.
+    /// "提前开始": ends the between-set or inter-exercise rest early.
     pub fn skip_rest(&mut self) {
-        if !self.is_resting() {
+        if !self.is_resting() && !self.is_inter_resting() {
             return;
         }
         self.send(FlowEvent::RestSkipped);
@@ -1030,7 +1327,7 @@ impl WorkoutState {
         }
         if !matches!(
             self.stage(),
-            Some(Stage::Training | Stage::Rest | Stage::Countdown)
+            Some(Stage::Training | Stage::Rest | Stage::Countdown | Stage::InterExerciseRest)
         ) {
             return;
         }
@@ -1089,12 +1386,12 @@ impl WorkoutState {
 
     /// Latest feel selected through the flow.
     pub fn feel(&self) -> Option<Feel> {
-        self.flow.as_ref().and_then(FlowMachine::feel)
+        self.flow.as_ref().and_then(DayFlow::feel)
     }
 
     /// Latest note edited through the flow.
     pub fn note(&self) -> Option<&str> {
-        self.flow.as_ref().and_then(FlowMachine::note)
+        self.flow.as_ref().and_then(DayFlow::note)
     }
 }
 
@@ -1145,46 +1442,59 @@ impl Plugin for WorkoutPlugin {
                 Update,
                 handle_shortcuts.run_if(in_state(Screen::WorkoutPreview)),
             )
+            .add_systems(
+                Update,
+                handle_shortcuts.run_if(in_state(Screen::Transition)),
+            )
             .add_systems(Update, handle_shortcuts.run_if(in_state(Screen::Rest)));
     }
+}
+
+/// Starts the queued launch (quick start or a whole plan day) once.
+fn start_launch(session: &AppSession, launch: &mut WorkoutLaunch, state: &mut WorkoutState) {
+    if state.flow.is_some() {
+        return;
+    }
+    let (quick, mode, plan) = launch.take_launch(session.quick_start());
+    if let Some(plan) = plan {
+        state.begin_plan_day(&plan, session.auto_countdown());
+    } else {
+        state.begin_quick_start_in_mode(quick, session.auto_countdown(), mode);
+    }
+    state.mark_session_started(now_unix_seconds());
 }
 
 fn prepare_demonstration(
     session: Res<AppSession>,
     mut launch: ResMut<WorkoutLaunch>,
     mut state: ResMut<WorkoutState>,
+    mut summary: ResMut<SummaryState>,
 ) {
     if !session.can_start_workout() {
         return;
     }
     if state.flow.is_none() {
-        let (quick, mode, plan) = launch.take_launch(session.quick_start());
-        state.begin_quick_start_in_mode(quick, session.auto_countdown(), mode);
-        if let Some(plan) = plan {
-            state.set_plan_launch(plan);
-        }
-        state.mark_session_started(now_unix_seconds());
-        // 自动跳过策略: the freshly opened practice leaves the demonstration
-        // stage immediately, so `drive_flow_screen` routes to the station
-        // check even if the demonstration page was entered directly.
-        if session.demo_mode() == raiden_exercise::DemoMode::Skip {
-            state.skip_demonstration();
-        }
+        summary.reset();
     }
+    start_launch(&session, &mut launch, &mut state);
+    // 自动跳过策略 applies once per exercise of the day, so a re-opened
+    // demonstration ("完整重看") is never skipped again.
+    if state.apply_demo_skip_strategy(session.demo_mode() == raiden_exercise::DemoMode::Skip) {
+        state.skip_demonstration();
+    }
+    state.mark_session_started(now_unix_seconds());
 }
 
 fn prepare_station(
     session: Res<AppSession>,
     mut launch: ResMut<WorkoutLaunch>,
     mut state: ResMut<WorkoutState>,
+    mut summary: ResMut<SummaryState>,
 ) {
     if state.flow.is_none() {
-        let (quick, mode, plan) = launch.take_launch(session.quick_start());
-        state.begin_quick_start_in_mode(quick, session.auto_countdown(), mode);
-        if let Some(plan) = plan {
-            state.set_plan_launch(plan);
-        }
+        summary.reset();
     }
+    start_launch(&session, &mut launch, &mut state);
     // A direct station entry (developer switch or a fresh session) skips the
     // demonstration without touching completed sets.
     if state.stage() == Some(Stage::Demonstration) {
@@ -1197,14 +1507,12 @@ fn prepare_workout(
     session: Res<AppSession>,
     mut launch: ResMut<WorkoutLaunch>,
     mut state: ResMut<WorkoutState>,
+    mut summary: ResMut<SummaryState>,
 ) {
     if state.flow.is_none() {
-        let (quick, mode, plan) = launch.take_launch(session.quick_start());
-        state.begin_quick_start_in_mode(quick, session.auto_countdown(), mode);
-        if let Some(plan) = plan {
-            state.set_plan_launch(plan);
-        }
+        summary.reset();
     }
+    start_launch(&session, &mut launch, &mut state);
     if state.stage() == Some(Stage::Demonstration) {
         state.finish_demonstration();
     }
@@ -1226,9 +1534,10 @@ fn reset_session(mut state: ResMut<WorkoutState>) {
     state.reset_session();
 }
 
-/// Writes the finished practice once it reaches the flow's save gate, then
-/// reports the outcome back. A zero-set abort is routed home without touching
-/// the stored history.
+/// Writes each finished exercise once it reaches the flow's save gate, feeds
+/// the day's outcomes back to the plan, and turns the terminal stage into the
+/// day summary (or the 0-set home exit). Every record of the day shares one
+/// `session_group`.
 fn finalize_flow(
     mut state: ResMut<WorkoutState>,
     mut history: ResMut<TrainingHistoryResource>,
@@ -1237,65 +1546,115 @@ fn finalize_flow(
     store: Res<SessionStoreResource>,
     mut next_screen: ResMut<NextState<Screen>>,
 ) {
-    if state.finalized {
-        return;
-    }
     if state.is_awaiting_save() {
         let finished_at = now_unix_seconds();
         let started_at = state.started_at_unix_seconds().unwrap_or(finished_at);
-        // One group per training session today; a multi-exercise training
-        // day (#45) takes this once at day start and reuses it for every
-        // exercise.
-        let session_group = history.0.next_session_group();
+        let session_group = state.take_session_group(|| history.0.next_session_group());
         let Some(record) = state.training_record(session_group, started_at, finished_at) else {
             error!("训练流到达保存门但没有可写记录，按未写入处理");
-            state.finalized = true;
             state.reset_session();
             next_screen.set(Screen::Home);
             return;
         };
         info!(
-            "本次训练结束：完成 {}，共 {} 次有效次数，写入本地训练记录",
+            "训练日动作结束：{}，共 {} 次{}，写入本地训练记录（session_group {session_group}）",
             record.sets_label(),
-            record.total_reps()
+            record.total_reps(),
+            if record.mode() == RecordMode::DemoOnly {
+                "完成次数"
+            } else {
+                "有效次数"
+            }
         );
         let write = save_record(&mut history.0, &store, record.clone());
-        summary.record = Some(record.clone());
+        summary.records.push(record);
         summary.write = Some(write);
+        // Moves the day flow on: next exercise's inter rest, or the summary.
         state.report_save(write);
-        // A plan training day advances only after its record is written. A
-        // single-exercise day records the finished sets cumulatively; the pure
-        // plan layer decides completion, replay counting and the next pointer.
-        if let Some(launch) = state.plan_launch().cloned() {
-            match record_plan_attempt(
-                &mut plans.0,
-                &launch,
-                record.completed_sets(),
-                record.mode(),
-            ) {
-                Ok(result) => {
-                    info!(
-                        "计划训练日已记录：第 {} 天，完成 {}，下一天 {}",
-                        result.day_index + 1,
-                        result.day_completed,
-                        result.next_day_index
-                    );
-                    if !persist_plans(&plans.0, &store) {
-                        warn!("计划进度未能写入磁盘，仅当前运行可见");
-                    }
-                }
-                Err(error) => warn!("计划训练日未能记录：{error}"),
+        apply_plan_progress(&mut state, &mut plans, &store);
+        match write {
+            crate::history::HistoryWrite::Saved => info!("训练记录已保存到本机"),
+            crate::history::HistoryWrite::Failed => {
+                warn!("训练记录未写入磁盘，仅当前运行可见")
             }
         }
-        match state.save_status() {
-            Some(SaveStatus::Saved) => info!("训练记录已保存到本机"),
-            Some(SaveStatus::Failed) => warn!("训练记录未写入磁盘，仅当前运行可见"),
-            _ => {}
-        }
-    } else if state.is_ended() {
-        state.finalized = true;
+    }
+
+    if state.is_complete() && !state.day_finalized {
+        state.day_finalized = true;
+        finish_summary(&state, &mut summary, &plans);
+    } else if state.is_ended() && !state.day_finalized {
+        state.day_finalized = true;
+        summary.reset();
+        state.reset_session();
         next_screen.set(Screen::Home);
     }
+}
+
+/// Records the day's cumulative outcomes in the plan library. Safe to call
+/// after every exercise: the baseline keeps the values idempotent and the pure
+/// plan layer owns completion, skipping and replay counting.
+fn apply_plan_progress(
+    state: &mut WorkoutState,
+    plans: &mut PlanLibraryResource,
+    store: &SessionStoreResource,
+) {
+    let Some(launch) = state.plan_launch().cloned() else {
+        return;
+    };
+    if state.plan_baseline().is_none() {
+        state.set_plan_baseline(day_baseline(&plans.0, &launch));
+    }
+    let baseline = state.plan_baseline().unwrap_or_default().to_vec();
+    let outcomes = state.day_outcomes();
+    match record_day_outcomes(&mut plans.0, &launch, &baseline, &outcomes) {
+        Ok(result) => {
+            info!(
+                "计划训练日已记录：第 {} 天，完成 {}，下一天 {}",
+                result.day_index + 1,
+                result.day_completed,
+                result.next_day_index
+            );
+            state.set_plan_result(result);
+            if !persist_plans(&plans.0, store) {
+                warn!("计划进度未能写入磁盘，仅当前运行可见");
+            }
+        }
+        Err(error) => warn!("计划训练日未能记录：{error}"),
+    }
+}
+
+/// Fills the summary page's per-exercise rows and plan progress.
+fn finish_summary(state: &WorkoutState, summary: &mut SummaryState, plans: &PlanLibraryResource) {
+    summary.rows = state
+        .day_outcomes()
+        .into_iter()
+        .map(|outcome| crate::history::DaySummaryRow {
+            exercise_id: outcome.exercise_id,
+            completed_sets: outcome.completed_sets,
+            target_sets: outcome.target_sets,
+            mode: outcome.mode,
+            skipped: outcome.skipped,
+        })
+        .collect();
+    let Some(launch) = state.plan_launch() else {
+        summary.plan = None;
+        return;
+    };
+    let plan = plans.0.plan(&launch.plan_id);
+    let progress = plans.0.progress_for(&launch.plan_id);
+    let result = state.plan_result();
+    summary.plan = Some(crate::history::DayPlanProgress {
+        plan_name: launch.plan_name.clone(),
+        day_index: launch.day_index,
+        total_days: plan.map_or(0, |plan| plan.days.len()),
+        day_completed: result.is_some_and(|result| result.day_completed),
+        newly_completed: result.is_some_and(|result| result.newly_completed),
+        finished: result.is_some_and(|result| result.finished),
+        next_day_index: progress.map_or(0, |progress| progress.next_day_index()),
+        completed_days: progress.map_or(0, |progress| progress.completed_count()),
+        completed_cycles: progress.map_or(0, |progress| progress.completed_cycles()),
+    });
 }
 
 /// Keeps the visible screen on the stage the pure flow reports. The save gate
@@ -1311,7 +1670,11 @@ fn drive_flow_screen(
     };
     if !matches!(
         current.get(),
-        Screen::Demonstration | Screen::StationCheck | Screen::WorkoutPreview | Screen::Rest
+        Screen::Demonstration
+            | Screen::StationCheck
+            | Screen::WorkoutPreview
+            | Screen::Rest
+            | Screen::Transition
     ) {
         return;
     }
@@ -1322,6 +1685,7 @@ fn drive_flow_screen(
         Stage::StationCheck | Stage::Countdown => Screen::StationCheck,
         Stage::Training => Screen::WorkoutPreview,
         Stage::Rest => Screen::Rest,
+        Stage::InterExerciseRest => Screen::Transition,
         Stage::AwaitingSave => return,
         Stage::Summary => Screen::Summary,
         Stage::Ended => Screen::Home,
@@ -1396,6 +1760,7 @@ mod tests {
     use crate::session::SessionStoreResource;
     use raiden_exercise::SetEndReason;
     use raiden_history::TrainingHistory;
+    use raiden_plan::{Plan, PlanLibrary};
     use raiden_pose::{Keypoint, KeypointKind};
     use raiden_store::SessionStore;
     use tempfile::tempdir;
@@ -2302,7 +2667,7 @@ mod tests {
             state.is_complete(),
             "a failed write still reaches the summary page"
         );
-        assert_eq!(state.save_status(), Some(SaveStatus::Failed));
+        assert_eq!(state.save_status(), Some(raiden_flow::SaveStatus::Failed));
         assert!(
             state.training_record(1, 10, 20).is_some(),
             "the in-memory record stays available for this run"
@@ -2523,5 +2888,318 @@ mod tests {
         assert_eq!(rep_count_text(3), "三次");
         assert_eq!(rep_count_text(10), "十次");
         assert_eq!(rep_count_text(12), "十二次");
+        for text in [SKIP_EXERCISE_LABEL, "+15 秒"] {
+            for word in banned {
+                assert!(!text.contains(word), "{text:?} contains banned word {word}");
+            }
+        }
+    }
+
+    // ---- #45: multi-exercise training day end to end -------------------
+
+    fn circuit_day() -> raiden_plan::PlanDay {
+        raiden_plan::PlanDay::with_inter_exercise_rest(
+            vec![
+                raiden_plan::PlanExercise::new(ExerciseId::GobletSquat, 2, 10, 60),
+                raiden_plan::PlanExercise::new(ExerciseId::StandingPress, 2, 10, 60),
+                raiden_plan::PlanExercise::new(ExerciseId::BicepsCurl, 2, 10, 60),
+            ],
+            90,
+        )
+    }
+
+    fn circuit_library() -> (PlanLibraryResource, PlanLaunch) {
+        let launch = PlanLaunch::new("circuit", "基础全身哑铃循环计划", 0, circuit_day());
+        let mut library = PlanLibrary::new();
+        library
+            .add_plan(
+                Plan::new("circuit", "基础全身哑铃循环计划", vec![launch.day.clone()]).unwrap(),
+            )
+            .unwrap();
+        library.activate_plan("circuit").unwrap();
+        (PlanLibraryResource(library), launch)
+    }
+
+    /// Plays one exercise of the day through the app state: demonstration,
+    /// every set, then the save gate and the inter-exercise transition.
+    fn play_exercise(state: &mut WorkoutState, history: &mut TrainingHistory, sets: u8) {
+        state.finish_demonstration();
+        for _ in 0..sets {
+            state.mark_station_ready();
+            state.start_set();
+            state.end_set().expect("a finished set");
+            if state.is_resting() {
+                state.skip_rest();
+            }
+        }
+        assert!(
+            state.is_awaiting_save(),
+            "the exercise reaches its save gate"
+        );
+        let group = state.take_session_group(|| history.next_session_group());
+        let record = state
+            .training_record(group, 1_000, 1_100)
+            .expect("record of the finished exercise");
+        history.push(record);
+        state.report_save(HistoryWrite::Saved);
+    }
+
+    fn apply_plan(
+        state: &mut WorkoutState,
+        plans: &mut PlanLibraryResource,
+        launch: &PlanLaunch,
+    ) -> raiden_plan::DayAttemptResult {
+        if state.plan_baseline().is_none() {
+            state.set_plan_baseline(day_baseline(&plans.0, launch));
+        }
+        let baseline = state.plan_baseline().unwrap_or_default().to_vec();
+        let result =
+            record_day_outcomes(&mut plans.0, launch, &baseline, &state.day_outcomes()).unwrap();
+        state.set_plan_result(result.clone());
+        result
+    }
+
+    #[test]
+    fn a_three_exercise_day_writes_each_record_with_the_same_session_group() {
+        let (mut plans, launch) = circuit_library();
+        let mut state = WorkoutState::default();
+        let mut history = TrainingHistory::new();
+        let mut summary = SummaryState::default();
+        state.begin_plan_day(&launch, false);
+        assert_eq!(state.exercise_count(), 3);
+        assert_eq!(
+            state.inter_rest_total_seconds(),
+            0,
+            "no rest before the first exercise"
+        );
+
+        // Squat: two sets, then the 90-second inter-exercise rest.
+        play_exercise(&mut state, &mut history, 2);
+        let first = apply_plan(&mut state, &mut plans, &launch);
+        assert!(!first.day_completed, "two exercises are still missing");
+        assert_eq!(state.stage(), Some(Stage::InterExerciseRest));
+        assert_eq!(state.inter_rest_total_seconds(), 90);
+        assert_eq!(state.next_exercise(), Some(ExerciseId::StandingPress));
+        assert_eq!(state.day_outcomes()[0].target_sets, 2);
+        assert!(
+            state.day_outcomes()[0].target_reached,
+            "two finished sets reach the plan target"
+        );
+
+        state.skip_rest();
+        assert_eq!(state.stage(), Some(Stage::Demonstration));
+        assert_eq!(state.exercise_id(), ExerciseId::StandingPress);
+
+        play_exercise(&mut state, &mut history, 2);
+        apply_plan(&mut state, &mut plans, &launch);
+        state.skip_rest();
+        assert_eq!(state.exercise_id(), ExerciseId::BicepsCurl);
+
+        play_exercise(&mut state, &mut history, 2);
+        let result = apply_plan(&mut state, &mut plans, &launch);
+        assert!(result.day_completed);
+        assert!(result.newly_completed);
+        assert_eq!(result.next_day_index, 1);
+        assert_eq!(state.stage(), Some(Stage::Summary));
+        assert!(state.is_complete());
+
+        // Every record shares one group and carries the plan snapshot.
+        assert_eq!(history.len(), 3);
+        let groups: Vec<u64> = history
+            .records()
+            .map(raiden_history::TrainingRecord::session_group)
+            .collect();
+        assert!(groups.iter().all(|group| *group == groups[0]));
+        assert_eq!(groups[0], 1, "the first group of a fresh history");
+        for record in history.records() {
+            assert!(record.plan().is_some());
+            assert_eq!(record.completed_sets(), 2);
+        }
+        let exercises: Vec<ExerciseId> = history
+            .records()
+            .map(raiden_history::TrainingRecord::exercise_id)
+            .collect();
+        assert_eq!(
+            exercises,
+            vec![
+                ExerciseId::GobletSquat,
+                ExerciseId::StandingPress,
+                ExerciseId::BicepsCurl
+            ]
+        );
+
+        // The summary lists every action and reports 「今日计划已完成」.
+        summary.records = history.records().cloned().collect();
+        finish_summary(&state, &mut summary, &plans);
+        assert_eq!(summary.rows.len(), 3);
+        assert!(summary.rows.iter().all(|row| row.target_reached()));
+        assert_eq!(summary.completed_sets(), 6);
+        let plan = summary.plan.as_ref().expect("plan progress on the summary");
+        assert!(plan.day_completed);
+        assert!(plan.newly_completed);
+        assert_eq!(plan.remaining_days(), 0);
+    }
+
+    #[test]
+    fn skipping_the_press_and_training_squat_and_curl_still_completes_the_day() {
+        let (mut plans, launch) = circuit_library();
+        let mut state = WorkoutState::default();
+        let mut history = TrainingHistory::new();
+        state.begin_plan_day(&launch, false);
+
+        play_exercise(&mut state, &mut history, 2);
+        assert_eq!(state.stage(), Some(Stage::InterExerciseRest));
+
+        // Skip the press straight from the transition page: 0 sets, no record.
+        state.skip_exercise();
+        assert_eq!(state.stage(), Some(Stage::Demonstration));
+        assert_eq!(state.exercise_id(), ExerciseId::BicepsCurl);
+        assert!(state.day_outcomes()[1].skipped);
+        assert!(!state.day_outcomes()[1].recorded);
+
+        play_exercise(&mut state, &mut history, 2);
+        let result = apply_plan(&mut state, &mut plans, &launch);
+        assert!(
+            result.day_completed,
+            "a skipped exercise does not block the day"
+        );
+        assert_eq!(result.recordable.len(), 2, "0 组跳过不写历史");
+        assert_eq!(history.len(), 2);
+        assert_eq!(state.stage(), Some(Stage::Summary));
+
+        let mut summary = SummaryState {
+            records: history.records().cloned().collect(),
+            ..SummaryState::default()
+        };
+        finish_summary(&state, &mut summary, &plans);
+        assert_eq!(summary.rows.len(), 3);
+        assert!(summary.rows[1].skipped);
+        assert!(summary.plan.as_ref().expect("plan").day_completed);
+        assert_eq!(
+            plans
+                .0
+                .exercise_status("circuit", 0, ExerciseId::StandingPress),
+            Some(raiden_plan::ExerciseStatus::Skipped)
+        );
+    }
+
+    #[test]
+    fn stopping_after_the_first_exercise_keeps_the_day_incomplete() {
+        let (mut plans, launch) = circuit_library();
+        let mut state = WorkoutState::default();
+        let mut history = TrainingHistory::new();
+        state.begin_plan_day(&launch, false);
+
+        // Only one of the squat's two target sets, then stop the whole day.
+        state.finish_demonstration();
+        state.mark_station_ready();
+        state.start_set();
+        state.end_set().expect("one finished set");
+        assert!(state.is_resting());
+        state.stop();
+        assert!(state.is_awaiting_save());
+        let record = state
+            .training_record(1, 1_000, 1_100)
+            .expect("partial record");
+        history.push(record);
+        state.report_save(HistoryWrite::Saved);
+        assert_eq!(state.stage(), Some(Stage::Summary));
+
+        let result = apply_plan(&mut state, &mut plans, &launch);
+        assert!(!result.day_completed, "the day is only partially done");
+        assert!(!result.newly_completed);
+        assert_eq!(plans.0.progress_for("circuit").unwrap().next_day_index(), 0);
+        assert_eq!(history.len(), 1);
+        assert_eq!(
+            plans
+                .0
+                .exercise_status("circuit", 0, ExerciseId::GobletSquat),
+            Some(raiden_plan::ExerciseStatus::Partial {
+                completed_sets: 1,
+                target_sets: 2
+            })
+        );
+
+        let mut summary = SummaryState {
+            records: history.records().cloned().collect(),
+            ..SummaryState::default()
+        };
+        finish_summary(&state, &mut summary, &plans);
+        let plan = summary.plan.as_ref().expect("plan progress");
+        assert!(!plan.day_completed);
+        assert_eq!(plan.next_day_index, 0);
+        assert!(summary.rows[1].completed_sets == 0 && !summary.rows[1].skipped);
+    }
+
+    #[test]
+    fn a_replayed_completed_day_writes_records_without_counting_it_twice() {
+        let (mut plans, launch) = circuit_library();
+        let first_group = {
+            let mut state = WorkoutState::default();
+            let mut history = TrainingHistory::new();
+            state.begin_plan_day(&launch, false);
+            play_exercise(&mut state, &mut history, 2);
+            state.skip_exercise(); // skip press at the transition
+            play_exercise(&mut state, &mut history, 2);
+            let result = apply_plan(&mut state, &mut plans, &launch);
+            assert!(result.day_completed && result.newly_completed);
+            history.records().next().unwrap().session_group()
+        };
+
+        // Replay the same (now completed) day: history still gets records,
+        // the pointer and the completed count do not move.
+        let before = plans.0.progress_for("circuit").unwrap().completed_count();
+        let mut state = WorkoutState::default();
+        let mut history = TrainingHistory::new();
+        // A fresh history allocates group 1 again; assert the plan rule only.
+        state.begin_plan_day(&launch, false);
+        play_exercise(&mut state, &mut history, 2);
+        state.skip_exercise();
+        play_exercise(&mut state, &mut history, 2);
+        let replay = apply_plan(&mut state, &mut plans, &launch);
+        assert!(replay.day_completed, "the day stays completed");
+        assert!(!replay.newly_completed, "补练不重复计数");
+        assert_eq!(
+            plans.0.progress_for("circuit").unwrap().completed_count(),
+            before
+        );
+        assert_eq!(history.len(), 2);
+        assert_eq!(first_group, 1);
+    }
+
+    #[test]
+    fn a_skipped_single_exercise_day_ends_without_a_record() {
+        let (mut plans, launch) = circuit_library();
+        let mut state = WorkoutState::default();
+        state.begin_plan_day(&launch, false);
+        state.finish_demonstration();
+        state.skip_exercise();
+        // The press starts right away (nothing was performed), then skip it.
+        state.skip_exercise();
+        state.skip_exercise();
+        assert_eq!(state.stage(), Some(Stage::Ended));
+        assert!(state.is_ended());
+        assert!(state.training_record(1, 1, 2).is_none());
+        let result = apply_plan(&mut state, &mut plans, &launch);
+        assert!(!result.day_completed);
+        assert!(result.recordable.is_empty());
+    }
+
+    #[test]
+    fn the_transition_timer_extends_and_skips_with_the_shared_controls() {
+        let (mut plans, launch) = circuit_library();
+        let mut state = WorkoutState::default();
+        let mut history = TrainingHistory::new();
+        state.begin_plan_day(&launch, false);
+        play_exercise(&mut state, &mut history, 2);
+        let _ = apply_plan(&mut state, &mut plans, &launch);
+        assert_eq!(state.inter_rest_remaining_seconds(), 90);
+        state.extend_rest();
+        assert_eq!(state.inter_rest_remaining_seconds(), 105);
+        assert!(!state.tick_rest(Duration::from_secs(15)));
+        assert_eq!(state.inter_rest_remaining_seconds(), 90);
+        assert!(state.tick_rest(Duration::from_secs(90)));
+        assert_eq!(state.stage(), Some(Stage::Demonstration));
+        assert_eq!(state.exercise_id(), ExerciseId::StandingPress);
     }
 }

@@ -353,6 +353,41 @@ flow 阶段语义、实时提示优先级顺序，也没有改高脚杯深蹲、
   「本动作不评估：躯干代偿（摆动 / 借力）、手臂旋转角度、手腕角度」。动作列表
   卡片点亮（三角肌中束 · 一对哑铃 · 正面 · 约 5 分钟 · 累计完成次数）。
 
+## #45 实施备注（多动作训练日串联，2026-12-14）
+
+#45 在 ADR-0009 的多动作训练日边界上点亮**顺序串联**，没有改动五个分析器的阈值、
+站位判定、实时提示仲裁优先级或健康/安全文案。
+
+- **纯层落点**：`raiden_flow::DayFlow`（`crates/raiden-flow/src/day.rs`）拥有一个训练日：
+  按计划顺序驱动每个动作自己的 `FlowMachine`，在动作之间插入
+  `InterExerciseRest` 阶段。`DayConfig { exercises, inter_exercise_rest_seconds, countdown }`
+  承接计划训练日；`inter_exercise_rest_seconds` 在 30–600 秒间钳制，默认
+  `DEFAULT_INTER_EXERCISE_REST_SECONDS = 90`。`DayExercise` 只带动作 id、组数、目标次数、
+  组间休息与模式（assessed / demo_only）。
+- **阶段序列**：动作 A 示范 → 站位 → 跟练 → 组间休息 → … → 每组保存门；写完后若还有
+  动作 → 动作间休息 90 秒（`Stage::InterExerciseRest`）→ 动作 B 的示范 → 站位。
+  单动作日没有动作间休息，行为与 #24/#26 完全一致。`Stage` 只新增
+  `InterExerciseRest` 一个值，`is_workout()` 覆盖它。
+- **动作间休息页**：默认 90 秒，支持「+15 秒」「提前开始下一动作」「跳过下一个动作」；
+  倒计时剩 10 秒 / 5 秒各一条语音提醒，走既有单句仲裁。页面展示下一动作的中文名、
+  推荐机位（`ExerciseSpec::camera_position.label_zh()`，V1 只有正面 / 前斜 30°–45°）、
+  组数 × 目标次数与组间休息。跳过动作或结束训练由同一页的按钮与 `Esc` 触发。
+- **跳过与部分完成**：`FlowEvent::SkipExercise` 把当前动作余下的组丢弃并走保存门；
+  ≥ 1 组按已完成组数写一条记录（不是「已跳过」），0 组只记一次跳过、不写历史。
+  在动作间休息页跳过的是「下一个动作」。`DayExerciseOutcome` 把每个动作的
+  `completed_sets / target_sets / skipped / recorded / target_reached` 交给计划层。
+- **完成判定**：`DayFlow::target_reached()` = 至少一个未跳过动作完成、且所有未跳过动作
+  都达到各自目标组数。计划层仍是进度的唯一权威（见 ADR-0010），因为它还要合并续练
+  会话的累计组数；无识别伴练完成的组与识别组一样计入，模式只影响历史徽标。
+- **无识别伴练的整日切换**：`SwitchToDemoOnly` 现在把**当天剩余所有动作**都切成
+  `demo_only`，避免摄像头缺失时每个动作都要再点一次；已完成的组不丢。
+- **记录粒度**：每个动作写一条 `TrainingRecord`，同一天的所有记录共享调用方分配的
+  `session_group`（app 在当天第一条记录写盘时取 `history.next_session_group()`，之后
+  复用）。0 组跳过的动作不产生记录；部分完成的动作如实写入已完成组数。
+- **验收**：`raiden-flow/tests/day.rs` 14 项覆盖串联、+15 秒 / 提前开始 / 跳过、
+  乱序事件拒绝、0 组跳过不写、部分完成保留组数、提前结束进总结、demo-only 计组、
+  动作间休息提示与空训练日；`raiden-app` 的三动作循环测试覆盖真实记录分组与计划推进。
+
 ## Consequences
 
 - `raiden-history::SetMetrics` 与 `history.json` 的 v2 结构由本 ADR 决定：记录携带 `exercise_id`，指标值按动作解释。v1 记录迁移到 `goblet_squat` 分支。
