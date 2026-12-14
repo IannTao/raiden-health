@@ -16,6 +16,7 @@ mod settings_voice;
 mod shell;
 mod station_check;
 mod summary;
+mod transition;
 mod workout_companion;
 mod workout_preview;
 
@@ -49,6 +50,9 @@ pub enum Screen {
     StationCheck,
     WorkoutPreview,
     Rest,
+    /// Rest between two exercises of one training day (#45). Shows the next
+    /// exercise preview and its camera position.
+    Transition,
     Summary,
 }
 
@@ -87,6 +91,7 @@ impl Screen {
             | Self::StationCheck
             | Self::WorkoutPreview
             | Self::Rest
+            | Self::Transition
             | Self::Summary => None,
         }
     }
@@ -113,6 +118,7 @@ impl Screen {
                 | Self::StationCheck
                 | Self::WorkoutPreview
                 | Self::Rest
+                | Self::Transition
                 | Self::Summary
         )
     }
@@ -218,6 +224,7 @@ pub fn plugin(app: &mut App) {
     workout_companion::plugin(app);
     workout_preview::plugin(app);
     rest::plugin(app);
+    transition::plugin(app);
     summary::plugin(app);
 }
 
@@ -259,6 +266,7 @@ mod tests {
             Screen::StationCheck,
             Screen::WorkoutPreview,
             Screen::Rest,
+            Screen::Transition,
             Screen::Summary,
         ] {
             assert!(!screen.shows_shell(), "{screen:?}");
@@ -279,6 +287,7 @@ mod tests {
             Screen::StationCheck,
             Screen::WorkoutPreview,
             Screen::Rest,
+            Screen::Transition,
             Screen::Summary,
         ] {
             assert!(!screen.shows_3d_stage(), "{screen:?}");
@@ -292,6 +301,7 @@ mod tests {
             Screen::StationCheck,
             Screen::WorkoutPreview,
             Screen::Rest,
+            Screen::Transition,
             Screen::Summary,
         ] {
             assert!(screen.is_workout_flow(), "{screen:?}");

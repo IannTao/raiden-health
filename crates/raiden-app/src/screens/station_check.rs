@@ -481,6 +481,17 @@ fn spawn_panel(parent: &mut ChildSpawnerCommands<'_>) {
             ));
             panel.spawn((
                 ui::button(
+                    crate::workout::SKIP_EXERCISE_LABEL,
+                    16.0,
+                    ui::ButtonPalette::secondary(),
+                    percent(100),
+                ),
+                observe(|_: On<PointerClick>, mut state: ResMut<WorkoutState>| {
+                    state.skip_exercise();
+                }),
+            ));
+            panel.spawn((
+                ui::button(
                     demo_only::SWITCH_TO_DEMO_LABEL,
                     16.0,
                     ui::ButtonPalette::primary(),

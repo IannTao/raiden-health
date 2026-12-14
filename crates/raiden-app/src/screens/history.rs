@@ -8,7 +8,7 @@
 //! at most [`PAGE_SESSION_GROUPS`](crate::history_view::PAGE_SESSION_GROUPS)
 //! training-day cards, no matter how long the local history is.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use bevy::ecs::hierarchy::ChildSpawnerCommands;
 use bevy::picking::events::PointerClick;
@@ -105,6 +105,9 @@ struct HistoryPageState {
     pending_delete: Option<PendingDelete>,
     /// Latest delete/export result, shown above the filter bar.
     notice: Option<PageNotice>,
+    /// `session_group`s the user expanded. Empty = every group folded, which
+    /// is the default so one training day reads as one session.
+    expanded: BTreeSet<u64>,
 }
 
 impl Default for HistoryPageState {
@@ -120,6 +123,7 @@ impl Default for HistoryPageState {
             selected: None,
             pending_delete: None,
             notice: None,
+            expanded: BTreeSet::new(),
         }
     }
 }
@@ -189,6 +193,7 @@ fn setup(
         selected: None,
         pending_delete: None,
         notice: None,
+        expanded: BTreeSet::new(),
     };
     *note_status = HistoryNoteStatus::default();
     dirty.0 = false;
@@ -270,7 +275,14 @@ fn spawn_history_page(
                     spawn_trend_card(main, history, &state.filter, state.offset);
                     spawn_plan_progress_card(main, &progress);
                     spawn_calendar_card(main, &calendar, &state.filter);
-                    spawn_timeline_card(main, &page, state.offset, history_empty, state.selected);
+                    spawn_timeline_card(
+                        main,
+                        &page,
+                        state.offset,
+                        history_empty,
+                        state.selected,
+                        &state.expanded,
+                    );
                 });
                 row.spawn(Node {
                     width: px(342),
@@ -1574,6 +1586,7 @@ fn spawn_timeline_card(
     offset: FixedOffset,
     history_empty: bool,
     selected: Option<RecordKey>,
+    expanded: &BTreeSet<u64>,
 ) {
     parent.spawn(card()).with_children(|card| {
         card.spawn((
@@ -1615,7 +1628,13 @@ fn spawn_timeline_card(
         }
 
         for group in page.groups() {
-            spawn_group_card(card, group, offset, selected);
+            spawn_group_card(
+                card,
+                group,
+                offset,
+                selected,
+                expanded.contains(&group.session_group),
+            );
         }
 
         card.spawn(ui::divider());
@@ -1686,7 +1705,13 @@ fn spawn_group_card(
     group: &SessionGroupView<'_>,
     offset: FixedOffset,
     selected: Option<RecordKey>,
+    expanded: bool,
 ) {
+    let session_group = group.session_group;
+    // Only a multi-exercise day folds: a single record is shown at once and
+    // has no toggle.
+    let foldable = group.records.len() > 1;
+    let expanded = !foldable || expanded;
     parent
         .spawn((
             Node {
@@ -1728,7 +1753,41 @@ fn spawn_group_card(
                     },
                 ],
             ));
+            // Folded by default: one training day reads as one session, and
+            // the count above ("共 N 次训练") already counts it once.
+            if foldable {
+                card.spawn(Node {
+                    width: percent(100),
+                    justify_content: JustifyContent::SpaceBetween,
+                    align_items: AlignItems::Center,
+                    column_gap: px(10),
+                    flex_wrap: FlexWrap::Wrap,
+                    row_gap: px(6),
+                    ..default()
+                })
+                .with_children(|row| {
+                    row.spawn(ui::text(group.folded_label(), 13.5, theme::TEXT_MUTED));
+                    let toggle = if expanded {
+                        ui::button("收起", 12.0, ui::ButtonPalette::secondary(), px(80))
+                    } else {
+                        ui::button("展开", 12.0, ui::ButtonPalette::secondary(), px(80))
+                    };
+                    row.spawn(toggle).observe(
+                        move |_: On<PointerClick>,
+                              mut state: ResMut<HistoryPageState>,
+                              mut dirty: ResMut<HistoryRebuild>| {
+                            if !state.expanded.remove(&session_group) {
+                                state.expanded.insert(session_group);
+                            }
+                            dirty.0 = true;
+                        },
+                    );
+                });
+            }
 
+            if !expanded {
+                return;
+            }
             for record in &group.records {
                 card.spawn(ui::divider());
                 card.spawn(Node {

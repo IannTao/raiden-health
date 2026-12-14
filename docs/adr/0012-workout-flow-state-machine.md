@@ -208,10 +208,29 @@ Demonstration ──► StationCheck ──► Countdown ──► Training ─�
 
 无窗口、无设备：连续 3 秒低渲染 / 低推理触发、恢复窗口重置、未知推理不按 0 计、一次性提示、恢复后不自动重开、手动关闭不提示、默认值来自配置、新一组保持守卫状态、新会话重置、关闭小窗后三组 flow 与记录不变；HUD 模型跟 flow 走；文案措辞测试。`cargo test` 同时覆盖既有 flow / 历史 / 存储回归。GUI 只做 15 秒短冒烟（基准视频回放、无真实摄像头），截图见 `docs/validation/v1-27/`。
 
+## V1 #45 训练日串联与动作间休息
+
+多动作训练日没有把阶段规则写进 app，而是在 `raiden-flow` 里新增 `DayFlow` 包住
+每个动作自己的 `FlowMachine`：
+
+- `Stage` 新增 `InterExerciseRest`（动作间休息页），其余阶段语义不变；单动作日
+  完全不经过该阶段。
+- 事件仍复用既有 `FlowEvent`：`RestTick / RestExtended / RestSkipped` 在休息页
+  同时驱动组间与动作间倒计时，`EndSession` 在训练日里表示「结束整个训练日」，
+  新增 `SkipExercise` 表示「跳过当前动作」。`FlowEvent::SkipExercise` 在单个
+  `FlowMachine` 上是无操作。
+- 每个动作到达保存门时，`DayFlow` 暴露该动作的 `PendingRecord`；调用方写盘并回
+  `RecordSaved` / `RecordSaveFailed` 后，机器才进入动作间休息或训练日总结。
+- 动作间休息结束进入下一动作的 `Demonstration`；自动跳过示范策略按动作各生效一次，
+  「完整重看」不会被再次跳过。
+- 训练日总结（`Stage::Summary`）只在至少完成过一组时出现；整日 0 组仍走
+  `Stage::Ended` 直接回首页，不写记录。乱序事件（例如演示阶段收到 `RestTick`、
+  总结页收到 `SkipExercise`）被忽略而不是推进阶段。
+
 ## Consequences
 
 - `raiden-app` 不再持有阶段规则；屏幕路由由 `Stage` 映射，写盘由 `AwaitingSave` 驱动，`Space`/`Esc` 仍走唯一入口 `interrupt_training`。
 - 阶段推进、暂停、重做、保存顺序都可以用一条事件序列回归；新增动作只接分析器，不复制训练流。
 - 自动倒数在 #26 接线为默认 3 秒；手动开始只是把配置切回 `countdown = 0`，阶段规则没有分叉。
 - 保存失败从「静默」变成「明确可见」，这是本期有意收紧的唯一用户可见行为。
-- 多动作训练日的动作间 90 秒过渡、跳过动作仍属于 #45；无识别伴练与摄像头降级已在 ADR-0015 / #30 接线。
+- 多动作训练日的动作间 90 秒过渡与跳过动作已由 #45 接线（见上节）；无识别伴练与摄像头降级已在 ADR-0015 / #30 接线。

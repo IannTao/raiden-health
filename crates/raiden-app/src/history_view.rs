@@ -560,6 +560,17 @@ impl SessionGroupView<'_> {
     pub fn plan_label(&self) -> Option<String> {
         self.plan.map(plan_label)
     }
+
+    /// Folded one-line summary: `3 个动作 · 共 7 组`. A single-exercise day
+    /// still shows one action, so the card reads the same in both shapes.
+    pub fn folded_label(&self) -> String {
+        let sets: u32 = self
+            .records
+            .iter()
+            .map(|record| u32::from(record.completed_sets()))
+            .sum();
+        format!("{} 个动作 · 共 {sets} 组", self.records.len())
+    }
 }
 
 /// `计划名 · 第 2 天` tag for a plan snapshot (day index is stored zero-based).
@@ -1639,6 +1650,12 @@ mod tests {
             SessionGroupView::record_sets_label(group.records[0]),
             "2/3 组 · 有效 20 次"
         );
+        // #45 folding: the group reads as one training day and counts once.
+        assert_eq!(group.folded_label(), "2 个动作 · 共 4 组");
+        assert_eq!(page.total_groups, 1);
+        assert_eq!(page.total_records, 2);
+        let stats = summarize(&filtered);
+        assert_eq!(stats.sessions, 1, "会话数按组计一次");
     }
 
     #[test]

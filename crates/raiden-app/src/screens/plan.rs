@@ -23,7 +23,6 @@ use crate::history::TrainingHistoryResource;
 use crate::home_data;
 use crate::plan_state::{PlanLaunch, PlanLibraryResource, persist_plans};
 use crate::plan_view::{self};
-use crate::quick_start::QuickStart;
 use crate::screens::exercise_detail::ExerciseDetailState;
 use crate::screens::{NavSection, Screen, shell};
 use crate::session::{AppSession, SessionStoreResource};
@@ -1856,9 +1855,9 @@ fn on_plan_action(
             }
         }
         PlanAction::StartDay(day_index) => match plan_day_launch(&plans.0, day_index) {
-            Ok((quick, plan_launch)) => {
+            Ok(plan_launch) => {
                 if session.can_start_workout() {
-                    launch.request_plan(quick, plan_launch);
+                    launch.request_plan(plan_launch);
                     next_screen.set(session.workout_entry_screen());
                 } else {
                     state.notice = Some(PlanNotice::failed("需要先完成安全确认才能开始训练。"));
@@ -1877,10 +1876,7 @@ fn on_plan_action(
 
 /// Builds the queued launch for one active-plan training day, or the gentle
 /// reason it cannot start. Pure so the disabled entries are testable.
-fn plan_day_launch(
-    library: &PlanLibrary,
-    day_index: usize,
-) -> Result<(QuickStart, PlanLaunch), PlanNotice> {
+fn plan_day_launch(library: &PlanLibrary, day_index: usize) -> Result<PlanLaunch, PlanNotice> {
     let Some(plan) = library.active_plan() else {
         return Err(PlanNotice::failed(plan_view::NO_ACTIVE_PLAN_COPY));
     };
@@ -1896,20 +1892,11 @@ fn plan_day_launch(
     if let Some(block) = plan_view::day_start_block(day) {
         return Err(PlanNotice::failed(plan_view::day_start_hint(block)));
     }
-    let slot = &day.exercises[0];
-    Ok((
-        QuickStart::new(
-            slot.exercise_id,
-            slot.sets,
-            slot.target_reps,
-            slot.rest_seconds,
-        ),
-        PlanLaunch {
-            plan_id: plan.id.clone(),
-            plan_name: plan.name.clone(),
-            day_index,
-            exercise_id: slot.exercise_id,
-        },
+    Ok(PlanLaunch::new(
+        plan.id.clone(),
+        plan.name.clone(),
+        day_index,
+        day.clone(),
     ))
 }
 
@@ -2080,19 +2067,21 @@ mod tests {
             )
             .unwrap(),
         );
-        let (quick, launch) = plan_day_launch(&library, 0).unwrap();
-        assert_eq!(quick.exercise(), ExerciseId::GobletSquat);
-        assert_eq!(quick.sets(), 3);
-        assert_eq!(quick.target_reps(), 10);
-        assert_eq!(quick.rest_seconds(), 75);
+        let launch = plan_day_launch(&library, 0).unwrap();
         assert_eq!(launch.plan_id, "plan_1");
         assert_eq!(launch.plan_name, "我的深蹲");
         assert_eq!(launch.day_index, 0);
-        assert_eq!(launch.exercise_id, ExerciseId::GobletSquat);
+        assert_eq!(launch.first_exercise(), Some(ExerciseId::GobletSquat));
+        assert_eq!(launch.day.exercises.len(), 1);
+        let slot = &launch.day.exercises[0];
+        assert_eq!(
+            (slot.sets, slot.target_reps, slot.rest_seconds),
+            (3, 10, 75)
+        );
     }
 
     #[test]
-    fn multi_exercise_and_unavailable_days_are_blocked_with_clear_copy() {
+    fn a_multi_exercise_day_queues_the_whole_day_and_unavailable_copy_stays() {
         let multi = library_with(
             Plan::new(
                 "multi",
@@ -2104,9 +2093,10 @@ mod tests {
             )
             .unwrap(),
         );
-        let notice = plan_day_launch(&multi, 0).unwrap_err();
-        assert!(notice.failed);
-        assert_eq!(notice.text, plan_view::MULTI_EXERCISE_UNSUPPORTED);
+        // #45: the whole day rides along, so the flow can chain both actions.
+        let launch = plan_day_launch(&multi, 0).unwrap();
+        assert_eq!(launch.day.exercises.len(), 2);
+        assert_eq!(launch.first_exercise(), Some(ExerciseId::GobletSquat));
 
         let unavailable = library_with(
             Plan::new(
