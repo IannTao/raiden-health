@@ -304,7 +304,7 @@ cargo machete
 
 - `cargo fmt --all -- --check`：通过。
 - `cargo clippy --workspace --all-targets -- -D warnings`：通过，0 warning。
-- `cargo test --workspace --no-fail-fast`：**759 passed / 0 failed / 3 ignored**（40 个测试目标）。3 个 ignored 分别是 2 个需要真实声卡的语音测试和 1 个逐帧跑 ONNX 的基准测试；轻提示延迟的 ignored 测试已单独跑过并通过。
+- `cargo test --workspace --no-fail-fast`：**759 passed / 0 failed / 3 ignored**（40 个测试目标）。3 个 ignored 分别是 2 个语音相关测试（一个真实声卡播放，一个加载神经网络模型测延迟）和 1 个逐帧跑 ONNX 的基准测试；轻提示延迟的 ignored 测试已单独跑过并通过。
 - `cargo deny --all-features check`：`advisories ok, bans ok, licenses ok, sources ok`。
 - `cargo machete`：无未使用依赖。
 
