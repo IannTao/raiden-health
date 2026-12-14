@@ -10,6 +10,7 @@
 //! `Value::try_extract_tensor::<f32>() -> (&Shape, &[f32])`.
 
 use std::path::{Path, PathBuf};
+use std::sync::{Mutex, OnceLock};
 
 use ort::session::Session;
 use ort::value::Tensor;
@@ -95,6 +96,50 @@ pub struct Letterbox {
     pub offset_y: f32,
 }
 
+/// Process-wide ONNX Runtime environment.
+///
+/// `ort` allows exactly one environment per process, and its global slot is
+/// never cleared even after every [`Environment`] handle is dropped. The pose
+/// worker is stopped and restarted whenever the camera is retried or a second
+/// workout starts, so creating a new environment per thread would make the
+/// second load fail with「only one environment is allowed per process」.
+/// Keeping the one environment alive for the whole process lets the worker
+/// rebuild its session without touching the runtime setup.
+static ENVIRONMENT: OnceLock<ort::environment::Environment> = OnceLock::new();
+static ENVIRONMENT_INIT: Mutex<()> = Mutex::new(());
+
+fn shared_environment() -> Result<ort::environment::Environment, String> {
+    if let Some(environment) = ENVIRONMENT.get() {
+        return Ok(environment.clone());
+    }
+    let _guard = ENVIRONMENT_INIT
+        .lock()
+        .unwrap_or_else(|poison| poison.into_inner());
+    if let Some(environment) = ENVIRONMENT.get() {
+        return Ok(environment.clone());
+    }
+    let dynamic_library = runtime_library_path().ok_or_else(|| {
+        "未找到 onnxruntime.dll；请将 ONNX Runtime 运行时放在程序目录".to_string()
+    })?;
+    let environment = ort::init_from(&dynamic_library)
+        .map_err(|error| {
+            format!(
+                "加载 ONNX Runtime {} 失败：{error}",
+                dynamic_library.display()
+            )
+        })?
+        .with_name("raiden-pose")
+        .build()
+        .map_err(|error| format!("ONNX Runtime 初始化失败：{error}"))?;
+    if ENVIRONMENT.set(environment).is_err() {
+        return Err("ONNX Runtime 环境初始化失败：进程环境已被占用".to_string());
+    }
+    ENVIRONMENT
+        .get()
+        .cloned()
+        .ok_or_else(|| "ONNX Runtime 环境初始化失败：环境不可用".to_string())
+}
+
 /// RTMPose SimCC session.
 pub struct PoseEngine {
     session: Session,
@@ -105,19 +150,7 @@ pub struct PoseEngine {
 
 impl PoseEngine {
     pub fn load(path: &Path) -> Result<Self, String> {
-        let dynamic_library = runtime_library_path().ok_or_else(|| {
-            "未找到 onnxruntime.dll；请将 ONNX Runtime 运行时放在程序目录".to_string()
-        })?;
-        let environment = ort::init_from(&dynamic_library)
-            .map_err(|error| {
-                format!(
-                    "加载 ONNX Runtime {} 失败：{error}",
-                    dynamic_library.display()
-                )
-            })?
-            .with_name("raiden-pose")
-            .build()
-            .map_err(|error| format!("ONNX Runtime 初始化失败：{error}"))?;
+        let environment = shared_environment()?;
         let session = Session::builder(&environment)
             .map_err(|error| format!("创建 ONNX Runtime 会话失败：{error}"))?
             .with_intra_threads(2)
@@ -322,5 +355,17 @@ mod tests {
     #[test]
     fn bundled_bins_match_the_shipped_model() {
         assert_eq!(bundled_output_bins(), (384, 512));
+    }
+
+    /// Regression for the V1.0 acceptance bug where stopping and restarting the
+    /// pose worker (camera retry, second workout, or the developer workout
+    /// entry) failed with「only one environment is allowed per process」.
+    #[test]
+    fn a_restarted_worker_reuses_the_process_environment() {
+        let path = default_model_path().expect("bundled pose model");
+        let first = PoseEngine::load(&path).expect("first engine load");
+        drop(first);
+        let second = PoseEngine::load(&path).expect("engine load after a worker restart");
+        drop(second);
     }
 }

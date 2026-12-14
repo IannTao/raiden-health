@@ -130,7 +130,7 @@ fn setup(
         scan.0
             .error
             .as_ref()
-            .map_or("无错误", raiden_pose::camera::CameraError::message_zh)
+            .map_or("枚举正常", raiden_pose::camera::CameraError::message_zh)
     );
 
     commands
