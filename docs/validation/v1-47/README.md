@@ -2,6 +2,7 @@
 
 日期：2026-12-14
 分支：`IannTao/issue-47`
+PR：<https://github.com/IannTao/raiden-health/pull/74>
 基线：`main@21d8cf3`（#22–#46 全部合并）
 构建：debug（`cargo build -p raiden-app`）
 
