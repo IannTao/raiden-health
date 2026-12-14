@@ -1,15 +1,20 @@
 //! Automated acceptance for the v1 lateral-raise analyzer (#41).
 //!
-//! Each benchmark is a real `VideoFileCameraSource` frame sequence plus a
-//! committed keypoint annotation and a human annotation of the expected rep
-//! count, pause count and three summary directions. The `standard` benchmark is
-//! the real public-domain source; the other four are boundary supplements
-//! derived from the same frames (a shorter range of motion, a shoulder shrug at
-//! the top, compressed tempo, and a >2 s occlusion).
+//! Each benchmark is a replay manifest plus a committed keypoint annotation and a
+//! human annotation of the expected rep count, pause count and three summary
+//! directions. The `standard` benchmark is the real public-domain source; the
+//! other four are boundary supplements derived from the same keypoints (a shorter
+//! range of motion, a shoulder shrug at the top, compressed tempo, and a >2 s
+//! occlusion).
 //!
-//! The test replays every frame (so video/manifest integrity, ordering and
-//! timestamps are checked), feeds the annotated keypoints to the deterministic
-//! analyzer, and asserts:
+//! The `frames/` PNGs are self-drawn placeholders, not source imagery: the DVIDS
+//! page for the source clip carries a not-licensed-for-distribution notice, so the
+//! repository keeps only derived keypoints. Replaying the manifest therefore
+//! checks that every path resolves, decodes, and carries the annotated timestamp;
+//! every analyzer assertion reads `*.keypoints.json` alone.
+//!
+//! The replay then feeds the annotated keypoints to the deterministic analyzer and
+//! asserts:
 //!
 //! - effective rep error is at most ±1 per set;
 //! - the occlusion benchmark pauses exactly once and resumes;

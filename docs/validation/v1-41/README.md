@@ -17,10 +17,10 @@
   耸肩倾向上姿态同构，因此只用于验证这两项姿态指标，产品器械仍是哑铃。没有采用
   任何 CC BY-SA 素材。
 - 版权提示：DVIDS 同一页面还有一段「Asset contains copyrighted material /
-  portions … not licensed for distribution」的通用提示。仓库只提交由美国联邦政府
-  作品画面派生的、无声、320×240 的关键帧与关键点，不提交原始视频或音轨；该提示
-  已原样写入 `benchmarks/lateral_raise/README.md` 与 `assets/LICENSE.md`，供合并前
-  复核。
+  portions … not licensed for distribution」的通用提示。逐帧 JPEG 是原视频画面的
+  直接复制，已在本票收尾时**从仓库删除**；仓库只保留派生关键点与自绘合成占位帧
+  （`benchmarks/lateral_raise/make_placeholder_frames.cjs` 生成），不提交原始视频
+  或音轨。该提示已写入 `benchmarks/lateral_raise/README.md` 与 `assets/LICENSE.md`。
 - 关键点抽检：上臂外展峰值 119.7°–126.2°、谷值 4.6°–8.5°，6 次行程清晰；
   肩峰到耳垂的距离从双臂垂放位的约 0.82 个肩宽缩短到顶部的约 0.60，符合正面视角
   下肩胛随外展自然上回旋的预期。
@@ -85,3 +85,7 @@ RAIDEN_CAMERA_SOURCE=video:<repo>\benchmarks\lateral_raise\standard.frames.json
 创建成功、RTX 4090 / Vulkan 适配器识别正常、离线 VITS 模型加载完成、进入
 SafetyGate（临时 APPDATA 为首次启动），无 panic、无错误退出。按任务边界，本票
 不再做更多 GUI 交互验收。
+
+> 这是一次在删除原始画面帧**之前**的运行记录。`standard.frames.json` 现在指向
+> 自绘合成占位帧，清单路径与时间戳不变，回放路径照常可用；该次日志里的画面内容
+> 不属于本仓库的分发内容。

@@ -4,14 +4,18 @@
 [`benchmarks/squat`](../squat/README.md)、[`benchmarks/biceps_curl`](../biceps_curl/README.md)、
 [`benchmarks/shoulder_press`](../shoulder_press/README.md)、
 [`benchmarks/reverse_lunge`](../reverse_lunge/README.md) 相同：先取一段**真实来源**的
-侧平举，再只补少量合成边界。
+侧平举（画面本身不排队进仓库，只保留派生关键点），再只补少量合成边界。
 
 | 文件 | 作用 |
 | --- | --- |
-| `<name>.frames.json` | `VideoFileCameraSource` 的 JPEG 帧清单与时间戳 |
-| `frames/` | 15 FPS、320×240 的 JPEG 帧（226 张） |
-| `<name>.keypoints.json` | 每帧 COCO-17 关键点（bundled RTMPose-s 生成） |
+| `<name>.frames.json` | `VideoFileCameraSource` 的帧清单与时间戳（与关键点逐帧对齐） |
+| `frames/` | 226 张 **自绘合成占位 PNG**（320×240 纯色背景 + 进度条，每张 <1 KB）；**不含任何原始画面** |
+| `<name>.keypoints.json` | 每帧 COCO-17 关键点（bundled RTMPose-s 生成，基准断言只依赖它） |
 | `<name>.annotation.json` | 人工标注的有效次数、暂停次数与三项建议方向 |
+
+原始视频的画面帧是原片的直接复制，已在素材合规收尾中**从仓库移除**；`frames/`
+现在只承担「让清单回放路径有文件可解码」的角色，由
+[`make_placeholder_frames.cjs`](make_placeholder_frames.cjs) 生成。
 
 ## 基准
 
@@ -36,7 +40,11 @@
   VIRIN `201115-N-FQ994-002`）。DVIDS 页面标注 **PUBLIC DOMAIN**。原始视频本身不提交。
 - 原始规格：1024×576，29.97 FPS，60.0 秒，H.264 + AAC，14,569,197 字节。
 - 提取时间段：**00:33.000 – 00:48.000**（15.0 秒，含 6 次完整侧平举）。
-- 提交：15 FPS，226 帧 JPEG，320×240；**原始视频不提交**，只在本地临时目录使用后删除。
+- 关键点生成：在上述时间段按 15 FPS 抽帧（320×240）后用 bundled RTMPose-s 推理，
+  得到 `standard.keypoints.json`；抽帧只在本地临时目录进行。
+- **本仓库提交的内容**：只提交派生关键点（`*.keypoints.json`）、人工标注、
+  帧清单与自绘合成占位帧。**不分发任何原始画面帧**，原始视频与音轨始终只在本地
+  临时目录使用后删除。
 - **素材器械说明**：素材是**弹力带**侧平举，不是哑铃。产品动作仍是「哑铃侧平举」，
   但两者姿态同构（肩外展、抬臂高度、耸肩倾向），因此**仅用于验证抬臂高度与耸肩倾向
   指标**；产品器械仍为哑铃。分析器只读取肩、肘、腕与耳的关键点几何，器械材质不影响
@@ -47,27 +55,31 @@
 DVIDS 页面同时显示 `PUBLIC DOMAIN` 标记和一段通用提示：
 「Asset contains copyrighted material — Portions of the asset are subject to
 restrictions under U.S. copyright law and are not licensed for distribution.」。
-本仓库**不提交原始视频与音轨**，只提交由美联邦政府作品（U.S. Navy）画面派生、
-无声、降采样到 320×240 的关键帧与关键点标注；这些帧用于确定性回归测试，不作为
-媒体素材分发。若后续确认该提示也覆盖画面本身，应替换素材而不是放宽本仓库的
-`assets/LICENSE.md` 政策。
 
-SHA-256：
+**本仓库只保留派生关键点数据，不分发任何原始画面帧。** 逐帧 JPEG 是原视频画面的
+直接复制，已从仓库删除；`frames/` 下现在的 226 张 PNG 由
+[`make_placeholder_frames.cjs`](make_placeholder_frames.cjs) 用纯色背景、边框与
+进度条自绘，只用于让 `VideoFileCameraSource` 的清单回放路径有文件可解码，与原始
+画面没有任何像素对应关系。仓库仍不提交原始视频与音轨。若后续复核认为关键点数据
+本身也受该提示约束，应替换整段素材而不是放宽本仓库的 `assets/LICENSE.md` 政策。
+
+SHA-256（关键点文件保留，作为基准断言的输入指纹；视频保留，仅作溯源，视频本身
+不分发）：
 
 | 文件 | SHA-256 |
 | --- | --- |
-| 原始视频 `DOD_108077075-1024x576-1769k.mp4` | `f22d0b8db58a6633cc779d1f79bec20a427de5d81bdb695711cf3313e4c0d541` |
-| `standard.frames.json`（四段合成边界共用同一清单） | `9e0ea83fd44048717f7cf5ea3b5ce262c7dc4ec6a65a578b50ed9d478cebf9e1` |
+| 原始视频 `DOD_108077075-1024x576-1769k.mp4`（不提交，仅溯源） | `f22d0b8db58a6633cc779d1f79bec20a427de5d81bdb695711cf3313e4c0d541` |
+| `standard.frames.json`（四段合成边界共用同一清单） | `665e5b8e8cba21dcb2ead6870cce916ad76da80ec1f4cc61078c05551e34f32f` |
 | `standard.keypoints.json` | `41d0fcd44058cce9363ca40924381d2b64b4e84eb575740182193ed4f6093a15` |
 | `shallow.keypoints.json` | `6cf56b17b525f494c879224915c3b5049dbe3f5e26d3d46e7508ad5adb6a09fd` |
 | `shrug.keypoints.json` | `ed9a017d2b3d12a6d1163e5fa7d799cc40a895ee4d60f81a15e2e64d34a28d8f` |
 | `fast.keypoints.json` | `83c0bb0a75e5e5f6e49f83e4870f0fed6dfa5436a0af161131f15bbfaf1fad8c` |
 | `occlusion.keypoints.json` | `6962554fa971ecb7cb4a10cb6a2637322d3ec807d0cdc75e5ce63f07ac680391` |
-| `fast.frames.json` | `272aa39a40024d43af26e81430ab5ca442eaf7e4bc08aadeeefa8a566fd3992` |
+| `fast.frames.json` | `6cf7e706820c44d209e478c222210cb428f7ed889250b65923c2acc9ae9ec2cf` |
 
 ## 合成变体
 
-四段都复用 `standard.keypoints.json` 与同一批 JPEG；脚本见
+四段都复用 `standard.keypoints.json` 与同一批合成占位帧；脚本见
 [`make_variants.cjs`](make_variants.cjs)。
 
 - `shallow`：把双侧上臂相对肩关节的抬臂角度压缩到真实的 50%（峰值约 60°），
@@ -116,8 +128,9 @@ SHA-256：
 cargo test -p raiden-app --test lateral_raise_benchmarks -- --nocapture
 ```
 
-测试会逐帧通过 `VideoFileCameraSource` 回放，再喂给真实
-`raiden_exercise::lateral_raise::create_analyzer`，断言：
+测试会逐帧通过 `VideoFileCameraSource` 回放（`frames/` 是合成占位帧，只校验清单
+路径可读、顺序与时间戳），再喂给真实 `raiden_exercise::lateral_raise::create_analyzer`，
+断言只依赖 `*.keypoints.json`：
 
 - 有效次数误差 ≤ ±1；
 - `occlusion` 恰好 1 次暂停、1 次恢复；
@@ -127,21 +140,33 @@ cargo test -p raiden-app --test lateral_raise_benchmarks -- --nocapture
 
 ## 重新生成
 
+**原始画面帧永远不进仓库。** 关键点是历史产物，只有在复核时才需要重跑；重跑时
+把抽帧结果放在本地临时目录，用完即删。
+
 ```powershell
 # 1. 本地下载原始视频（不提交），记下 SHA-256。
 curl.exe -L -o "$env:TEMP\lateral_raise_source.mp4" `
   "https://d34w7g4gy10iej.cloudfront.net/video/2011/DOD_108077075/DOD_108077075-1024x576-1769k.mp4"
 
-# 2. 取 00:33.000 起的 15.0 秒，抽 15 FPS 并缩放到 320×240。
+# 2. 抽帧到临时目录（只用于关键点推理，不提交）；fps.txt 让时间戳仍是 15 FPS。
 ffmpeg -ss 33.0 -t 15.0 -i "$env:TEMP\lateral_raise_source.mp4" `
-  -vf "fps=15,scale=320:240" -q:v 3 frames/lateral_raise_%04d.jpg
+  -vf "fps=15,scale=320:240" -q:v 3 "$env:TEMP\lateral_raise_frames\lateral_raise_%04d.jpg"
+Set-Content "$env:TEMP\lateral_raise_frames\fps.txt" 15
 
-# 3. 生成 standard.frames.json（路径相对本目录，时间戳 0/66/133…）。
-# 4. 用 bundled RTMPose-s 生成关键点。
+# 3. 用 bundled RTMPose-s 生成关键点，输入是临时目录，输出才进仓库。
 cargo run -p raiden-app --example pose_dump -- `
-  --source benchmarks/lateral_raise/standard.frames.json `
+  --source "$env:TEMP\lateral_raise_frames" `
   --out benchmarks/lateral_raise/standard.keypoints.json
 
-# 5. 生成四段合成边界。
+Remove-Item -Recurse -Force "$env:TEMP\lateral_raise_frames", "$env:TEMP\lateral_raise_source.mp4"
+```
+
+仓库内的回放帧由本仓库自绘，可随时重放（纯色背景 + 进度条，与原始画面无像素对应）：
+
+```powershell
+# 4. 生成 226 张 320×240 合成占位帧与 standard.frames.json（15 FPS 时间戳）。
+node benchmarks/lateral_raise/make_placeholder_frames.cjs benchmarks/lateral_raise
+
+# 5. 生成四段合成边界：关键点由 standard.keypoints.json 派生，清单复用上一步。
 node benchmarks/lateral_raise/make_variants.cjs benchmarks/lateral_raise
 ```

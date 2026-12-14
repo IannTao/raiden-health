@@ -336,8 +336,9 @@ flow 阶段语义、实时提示优先级顺序，也没有改高脚杯深蹲、
   （AFN Sasebo，页面标注 PUBLIC DOMAIN；SHA-256
   `F22D0B8DB58A6633CC779D1F79BEC20A427DE5D81BDB695711CF3313E4C0D541`）。素材的
   器械是**弹力带**而不是哑铃：两者在肩外展、抬臂高度与耸肩倾向上姿态同构，因此
-  仅用于验证这两项姿态指标，产品器械仍是哑铃。仓库只提交 00:33.000–00:48.000
-  的 15 FPS、226 帧 JPEG 与 `standard.keypoints.json`，原始视频与音轨不提交；
+  仅用于验证这两项姿态指标，产品器械仍是哑铃。仓库只提交该时间段的派生关键点
+  `standard.keypoints.json` 与回放用的自绘合成占位帧；**原始画面帧、原始视频与
+  音轨都不提交**（逐帧 JPEG 已在素材合规收尾中从仓库移除）；
   DVIDS 同一页面另有一段「部分内容受版权限制」的通用提示，已在
   `benchmarks/lateral_raise/README.md` 与 `assets/LICENSE.md` 如实记录。
   `shallow` / `shrug` / `fast` / `occlusion` 从真实关键点派生，只补边界。
