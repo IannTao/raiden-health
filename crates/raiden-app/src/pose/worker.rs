@@ -173,7 +173,17 @@ impl PoseRuntime {
             threads: Vec::new(),
             preview: None,
             observation: None,
-            status: PipelineStatus::default(),
+            // Until a screen actually opens the pipeline, the home header must
+            // report「待机」instead of claiming the camera is still starting.
+            status: PipelineStatus {
+                camera: CameraState::Stopped,
+                model: ModelState::Stopped,
+                capture_fps: 0.0,
+                inference_fps: 0.0,
+                capture_width: 0,
+                capture_height: 0,
+                last_error: None,
+            },
             last_camera: None,
             mirror: true,
             device: None,
@@ -672,5 +682,12 @@ mod tests {
     fn fit_never_upscales() {
         assert_eq!(fit(320, 240, 640, 480), (320, 240));
         assert_eq!(fit(1280, 720, 640, 480), (640, 360));
+    }
+
+    #[test]
+    fn a_fresh_runtime_reports_an_idle_camera_in_the_home_header() {
+        let runtime = PoseRuntime::new();
+        assert_eq!(runtime.header_camera_status(), CameraState::Stopped);
+        assert!(!runtime.is_running());
     }
 }

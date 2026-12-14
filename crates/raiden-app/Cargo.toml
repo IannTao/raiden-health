@@ -43,6 +43,7 @@ serde = { workspace = true }
 serde_json = { workspace = true }
 tempfile = { workspace = true }
 image = { version = "0.25", default-features = false, features = ["png", "jpeg"] }
+syn = { version = "2", features = ["full", "visit"] }
 
 [lints]
 workspace = true

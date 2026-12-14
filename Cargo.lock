@@ -5193,6 +5193,7 @@ dependencies = [
  "serde",
  "serde_json",
  "sherpa-onnx",
+ "syn 2.0.119",
  "tempfile",
  "tts",
 ]
