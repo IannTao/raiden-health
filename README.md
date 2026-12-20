@@ -745,6 +745,62 @@ FPS、单帧延迟与最近提示延迟，便于在无截图的情况下留下�
 31. **两个出口**：点「仅观看示范」应停留在详情页并给出温和提示；点「直接开始单次训练」
     应进入示范或站位页，跟练页的组数 / 目标次数 / 组间休息与详情页所选参数一致。
 
+## 发布 / Release
+
+V1 发布包由 `.github/workflows/release.yml` 与 `tools/release/package.ps1` 统一产出，不再手工拼目录。
+
+### 触发方式
+
+- **手动触发**：在 GitHub 仓库页面进入 **Actions → Release → Run workflow**，填写版本标签（默认 `v1.0.0`），`publish` 保持 `true` 会同时创建 GitHub Release；改成 `false` 则只构建并上传 artifact。注意 `workflow_dispatch` 只在默认分支可见，PR 分支无法端到端触发。
+- **推送 tag**：推送 `v*` 标签会自动触发，例如：
+
+  ```powershell
+  git tag v1.0.0
+  git push origin v1.0.0
+  ```
+
+workflow 在 `windows-latest` 上执行：checkout → stable Rust 工具链 → `Swatinem/rust-cache@v2` → `cargo build --release --locked -p raiden-app` → `tools/release/package.ps1` → 上传 artifact → `gh release create`（或对已有 Release 用 `gh release upload --clobber` 更新）附加 zip 与 `.sha256`。`sherpa-onnx-sys` 在构建期下载预编译静态库与 `ci.yml` 相同，属于构建期网络访问；打出的应用运行期完全离线。
+
+### 产出物
+
+- **Artifact**：`raiden-health-<version>-win64`，包含 `raiden-health-<version>-win64.zip` 与 `raiden-health-<version>-win64.zip.sha256`。
+- **GitHub Release 附件**（`publish=true` 或推送 tag 时）：同样两个文件；Release 说明包含构建 commit 与 zip 校验值。
+- **zip 根目录**（ASCII 文件名，直接解压即用）：
+  - `raiden-health.exe`
+  - `assets/`：`models/`、`pose/`、`runtime/onnxruntime.dll`、`tts/` 全套与 `LICENSE.md`
+  - `docs/adr/`、`docs/validation/`（只带 `mvp-*` 与 `v1-*`；markdown 始终保留，图片受 10 MiB 上限约束，被跳过的文件记录在 `BUILD_INFO.txt`）
+  - `README.md`、`BUILD_INFO.txt`（commit SHA、rustc 版本、UTC 构建时间、逐文件 SHA-256 清单）
+  - `ACCEPTANCE.md`（由仓库 `docs/release/ACCEPTANCE.md` 复制，即 V1 验收清单）
+- **明确排除**：`target/`、`benchmarks/`、`.git/`、`examples/`、任何 `session.json` / `plans.json` / `history.json`、任何用户 `.glb` 与角色缓存。
+
+### 本地仅打包
+
+先构建，再调用同一个打包脚本（零外部依赖，PowerShell 5.1+ / 7+ 均可）：
+
+```powershell
+cargo build --release --locked -p raiden-app
+pwsh ./tools/release/package.ps1 -Version v1.0.0 -OutputDir dist/release
+```
+
+产出：
+
+```text
+dist/release/staging/raiden-health-v1.0.0-win64/   # staging 目录
+dist/release/raiden-health-v1.0.0-win64.zip
+dist/release/raiden-health-v1.0.0-win64.zip.sha256
+```
+
+可选参数：`-IncludeDocs:$false` 不带 docs；`-ExePath target/debug/raiden-health.exe` 用 debug 构建快速验证打包流程；`-MaxValidationDocsBytes 10485760` 调整 docs/validation 体积上限；`-CommitSha <sha>` 覆盖 `BUILD_INFO.txt` 中的 commit（默认取 `GITHUB_SHA` 或 `git rev-parse HEAD`）。
+
+校验 zip：
+
+```powershell
+Get-FileHash .\dist\release\raiden-health-v1.0.0-win64.zip -Algorithm SHA256
+Get-Content .\dist\release\raiden-health-v1.0.0-win64.zip.sha256
+```
+
+本地验证建议：解压 zip 到全新临时目录，确认根目录文件树与 `BUILD_INFO.txt` 哈希清单一致、不含 `benchmarks/` 与用户数据，再按包内 `ACCEPTANCE.md` 从解压根目录启动 `raiden-health.exe`。
+
 ## 仓库与素材约定
 
 - `Cargo.lock` 随仓库提交（这是可执行应用，不是库）；Rust 构建产物、运行日志、

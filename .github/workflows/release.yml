@@ -1,0 +1,112 @@
+name: Release
+
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: 'Release version tag (for example v1.0.0)'
+        required: true
+        default: 'v1.0.0'
+        type: string
+      publish:
+        description: 'Create a GitHub Release with the zip and .sha256 (false = artifact only)'
+        required: true
+        default: true
+        type: boolean
+  push:
+    tags:
+      - 'v*'
+
+permissions:
+  contents: write
+
+jobs:
+  windows:
+    name: build / package / release
+    runs-on: windows-latest
+    timeout-minutes: 60
+    env:
+      CARGO_TERM_COLOR: always
+    steps:
+      - uses: actions/checkout@v5
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: Swatinem/rust-cache@v2
+
+      # sherpa-onnx-sys downloads its prebuilt static library during the build.
+      # That network access is build-time only; the packaged app runs offline.
+      - name: Build release binary
+        run: cargo build --release --locked -p raiden-app
+
+      - name: Resolve release version
+        id: version
+        shell: pwsh
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          REF_NAME: ${{ github.ref_name }}
+          INPUT_VERSION: ${{ inputs.version }}
+        run: |
+          if ($env:EVENT_NAME -eq 'push') {
+            $version = $env:REF_NAME
+          } else {
+            $version = $env:INPUT_VERSION
+          }
+          if ([string]::IsNullOrWhiteSpace($version)) { throw 'Release version is empty.' }
+          if ($version -notmatch '^[A-Za-z0-9][A-Za-z0-9._-]*$') { throw "Invalid release version: $version" }
+          "version=$version" >> $env:GITHUB_OUTPUT
+          Write-Host "Release version: $version"
+
+      - name: Package release
+        shell: pwsh
+        env:
+          RELEASE_VERSION: ${{ steps.version.outputs.version }}
+        run: |
+          pwsh -NoProfile -File ./tools/release/package.ps1 -Version $env:RELEASE_VERSION -OutputDir dist/release
+
+      - name: Upload release artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: raiden-health-${{ steps.version.outputs.version }}-win64
+          path: |
+            dist/release/raiden-health-${{ steps.version.outputs.version }}-win64.zip
+            dist/release/raiden-health-${{ steps.version.outputs.version }}-win64.zip.sha256
+          if-no-files-found: error
+
+      - name: Create or update GitHub Release
+        if: github.event_name == 'push' || inputs.publish == true
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_VERSION: ${{ steps.version.outputs.version }}
+          RELEASE_COMMIT: ${{ github.sha }}
+          REPOSITORY: ${{ github.repository }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $false
+          $tag = $env:RELEASE_VERSION
+          $zip = Join-Path 'dist/release' ("raiden-health-$tag-win64.zip")
+          $sha = "$zip.sha256"
+          if (-not (Test-Path -LiteralPath $zip)) { throw "Missing release zip: $zip" }
+          if (-not (Test-Path -LiteralPath $sha)) { throw "Missing checksum file: $sha" }
+          $shaText = (Get-Content -Raw -LiteralPath $sha).Trim()
+          $notesPath = Join-Path 'dist/release' 'RELEASE_NOTES.md'
+          $notesLines = @(
+            "## raiden-health $tag (Windows x64)",
+            "",
+            ('- 构建 commit: `{0}`' -f $env:RELEASE_COMMIT),
+            ('- 产物: `raiden-health-{0}-win64.zip` 与 `raiden-health-{0}-win64.zip.sha256`' -f $tag),
+            ('- 校验: `{0}`' -f $shaText),
+            '- 解压后从根目录运行 `raiden-health.exe`，保持 `assets/` 同级；包内 `BUILD_INFO.txt` 记录逐文件 SHA-256，`ACCEPTANCE.md` 为验收清单。',
+            '- 运行期完全离线；exe 未签名，首次运行可能触发 SmartScreen 提示。'
+          )
+          $notes = ($notesLines -join "`n") + "`n"
+          [System.IO.File]::WriteAllText($notesPath, $notes, (New-Object System.Text.UTF8Encoding($false)))
+
+          gh release view $tag --repo $env:REPOSITORY *> $null
+          if ($LASTEXITCODE -eq 0) {
+            gh release upload $tag $zip $sha --repo $env:REPOSITORY --clobber
+          } else {
+            gh release create $tag $zip $sha --repo $env:REPOSITORY --title "raiden-health $tag" --notes-file $notesPath --target $env:RELEASE_COMMIT
+          }
+          if ($LASTEXITCODE -ne 0) { throw "gh release command failed with exit code $LASTEXITCODE" }
