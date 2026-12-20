@@ -32,7 +32,41 @@ jobs:
 
       - uses: dtolnay/rust-toolchain@stable
 
+      # Keep the release cache separate from the CI workflow's cache: both jobs
+      # are named "windows", so the default job-id-based key is shared.
       - uses: Swatinem/rust-cache@v2
+        with:
+          key: release
+
+      # Swatinem/rust-cache only persists Cargo dependency artifacts and prunes
+      # everything else under target/, which leaves an empty
+      # target/sherpa-onnx-prebuilt/<archive>/lib directory in the saved cache.
+      # sherpa-onnx-sys's build.rs treats any existing lib directory as valid
+      # and skips its prebuilt download, so the link step then fails with
+      # "could not find native static library `sherpa-onnx-c-api`". Drop any
+      # incomplete prebuilt cache entry so build.rs downloads and extracts it.
+      - name: Purge incomplete sherpa-onnx prebuilt cache
+        shell: pwsh
+        run: |
+          $prebuilt = Join-Path 'target' 'sherpa-onnx-prebuilt'
+          if (-not (Test-Path -LiteralPath $prebuilt -PathType Container)) {
+            Write-Host 'No cached sherpa-onnx prebuilt directory; build.rs will download it.'
+            return
+          }
+          $entries = @(Get-ChildItem -LiteralPath $prebuilt -Force)
+          foreach ($entry in $entries) {
+            $lib = Join-Path $entry.FullName 'lib\sherpa-onnx-c-api.lib'
+            $complete = $entry.PSIsContainer -and (Test-Path -LiteralPath $lib -PathType Leaf) -and ((Get-Item -LiteralPath $lib).Length -gt 0)
+            if ($complete) {
+              Write-Host "Keeping complete sherpa-onnx prebuilt cache: $($entry.Name)"
+            } else {
+              Write-Host "Removing incomplete sherpa-onnx prebuilt cache: $($entry.Name)"
+              Remove-Item -LiteralPath $entry.FullName -Recurse -Force
+            }
+          }
+          if (-not (Get-ChildItem -LiteralPath $prebuilt -Force)) {
+            Remove-Item -LiteralPath $prebuilt -Force
+          }
 
       # sherpa-onnx-sys downloads its prebuilt static library during the build.
       # That network access is build-time only; the packaged app runs offline.
