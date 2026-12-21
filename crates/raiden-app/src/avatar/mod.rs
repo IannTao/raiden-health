@@ -72,7 +72,7 @@ pub enum AvatarChoice {
 }
 
 /// External requests queued by the UI or file picker.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum AvatarRequest {
     /// Restore whatever was selected last time.
     Restore(AvatarChoice),
@@ -80,6 +80,9 @@ pub enum AvatarRequest {
     Select(PathBuf),
     /// Go back to the embedded placeholder.
     UseBuiltin,
+    /// Bevy rejected bytes that our validator accepted; show the message and
+    /// fall back to the built-in character instead of failing silently.
+    BevyFailed(String),
 }
 
 /// Queue consumed by the avatar activation system.
@@ -105,6 +108,9 @@ pub enum RequestOutcome {
     Activate {
         choice: AvatarChoice,
         outcome: AvatarLoadOutcome,
+        /// Optional notice that must survive activation (e.g. Bevy rejected
+        /// an external file and the built-in character took over).
+        notice: Option<Notice>,
     },
     /// Keep the current scene and only report why the file was rejected.
     Rejected {
@@ -133,6 +139,7 @@ pub fn resolve_request(
             RequestOutcome::Activate {
                 choice: next,
                 outcome,
+                notice: None,
             }
         }
         AvatarRequest::Select(path) => {
@@ -141,6 +148,7 @@ pub fn resolve_request(
                 RequestOutcome::Activate {
                     choice: AvatarChoice::External(path),
                     outcome,
+                    notice: None,
                 }
             } else {
                 RequestOutcome::Rejected {
@@ -152,8 +160,58 @@ pub fn resolve_request(
         AvatarRequest::UseBuiltin => RequestOutcome::Activate {
             choice: AvatarChoice::Builtin,
             outcome: loader.load_builtin(),
+            notice: None,
+        },
+        AvatarRequest::BevyFailed(message) => RequestOutcome::Activate {
+            choice: AvatarChoice::Builtin,
+            outcome: loader.load_builtin(),
+            notice: Some(Notice::warning(message)),
         },
     }
+}
+
+/// Resolves the persisted 「当前角色」 with the same rules every 3D screen
+/// uses: a valid local `.glb` wins, otherwise the built-in placeholder.
+///
+/// Returns the choice that is actually playable after the decision and the
+/// load outcome (including any fallback reason).
+pub fn resolve_current_avatar(
+    loader: &GlbAvatarLoader,
+    session: &AppSession,
+) -> (AvatarChoice, AvatarLoadOutcome) {
+    let choice = avatar_choice_for(session.selected_avatar());
+    match resolve_request(
+        loader,
+        AvatarRequest::Restore(choice),
+        AvatarChoice::Builtin,
+    ) {
+        RequestOutcome::Activate {
+            choice, outcome, ..
+        } => (choice, outcome),
+        RequestOutcome::Rejected { choice, notice } => {
+            let _ = notice;
+            (choice, loader.load_builtin())
+        }
+    }
+}
+
+/// Chinese warning for an outcome that fell back to the built-in character.
+pub fn fallback_notice(outcome: &AvatarLoadOutcome) -> Option<Notice> {
+    let AvatarLoadStatus::Fallback { reason, requested } = &outcome.status else {
+        return None;
+    };
+    let reason = reason.user_message();
+    let file_name = requested
+        .as_ref()
+        .and_then(|path| path.file_name())
+        .map(|name| name.to_string_lossy().into_owned());
+    let message = match file_name {
+        Some(name) => {
+            format!("无法加载「{name}」：{reason} 已自动回退到内置示范角色。")
+        }
+        None => format!("{reason} 已自动回退到内置示范角色。"),
+    };
+    Some(Notice::warning(message))
 }
 
 /// Gentle message shown when a freshly picked file is rejected.
@@ -343,6 +401,7 @@ impl Plugin for AvatarPlugin {
                 Update,
                 (
                     poll_file_picker,
+                    sync_avatar_with_session,
                     handle_avatar_requests,
                     watch_scene_load,
                     bind_rig,
@@ -572,6 +631,32 @@ fn poll_file_picker(
     }
 }
 
+/// Applies a change to the persisted 「当前角色」 while a 3D page is already
+/// open. Normal navigation goes through [`begin_avatar_stage`], which pushes
+/// `Restore` on entry; this keeps an open setup/demonstration page in sync if
+/// the session changes without leaving the page (e.g. a data import or a test
+/// mutating the resource).
+fn sync_avatar_with_session(
+    session: Res<AppSession>,
+    choice: Res<AvatarChoice>,
+    mut requests: ResMut<AvatarRequests>,
+) {
+    if !session.is_changed() {
+        return;
+    }
+    if requests
+        .0
+        .iter()
+        .any(|request| matches!(request, AvatarRequest::Restore(_)))
+    {
+        return;
+    }
+    let selected = avatar_choice_for(session.selected_avatar());
+    if selected != *choice {
+        requests.push(AvatarRequest::Restore(selected));
+    }
+}
+
 fn handle_avatar_requests(
     mut commands: Commands,
     asset_server: Res<AssetServer>,
@@ -593,6 +678,7 @@ fn handle_avatar_requests(
             RequestOutcome::Activate {
                 choice: next_choice,
                 outcome,
+                notice,
             } => {
                 *choice = next_choice;
                 activate(
@@ -603,6 +689,10 @@ fn handle_avatar_requests(
                     outcome,
                     screen,
                 );
+                if let Some(notice) = notice {
+                    warn!("{}", notice.message);
+                    state.notice = Some(notice);
+                }
             }
             RequestOutcome::Rejected {
                 choice: next_choice,
@@ -625,16 +715,7 @@ fn activate(
     outcome: AvatarLoadOutcome,
     screen: Screen,
 ) {
-    let fallback = match &outcome.status {
-        AvatarLoadStatus::Fallback { reason, requested } => {
-            let file_name = requested
-                .as_ref()
-                .and_then(|path| path.file_name())
-                .map(|name| name.to_string_lossy().into_owned());
-            Some((reason.user_message(), file_name))
-        }
-        _ => None,
-    };
+    let fallback = fallback_notice(&outcome);
 
     let Some(cache) = state.cache.as_mut() else {
         state.loading = false;
@@ -697,15 +778,7 @@ fn activate(
         cache_file: file_name,
     });
     state.loading = true;
-    state.notice = fallback.map(|(reason, file_name)| {
-        let message = match file_name {
-            Some(name) => {
-                format!("无法加载「{name}」：{reason} 已自动回退到内置示范角色。")
-            }
-            None => format!("{reason} 已自动回退到内置示范角色。"),
-        };
-        Notice::warning(message)
-    });
+    state.notice = fallback;
 
     if let Some(notice) = &state.notice {
         warn!("{}", notice.message);
@@ -732,13 +805,13 @@ fn watch_scene_load(
         }
         Some(LoadState::Failed(error)) => {
             if was_external {
-                warn!("Bevy 无法加载外部角色：{error}");
-                state.notice = Some(Notice::warning(format!(
+                let message = format!(
                     "Bevy 无法解析「{}」（{error}），已自动回退到内置示范角色。",
                     name
-                )));
+                );
+                warn!("{message}");
                 *choice = AvatarChoice::Builtin;
-                requests.push(AvatarRequest::UseBuiltin);
+                requests.push(AvatarRequest::BevyFailed(message));
             } else {
                 error!("内置示范角色加载失败：{error}");
                 state.notice = Some(Notice::warning(
@@ -966,6 +1039,97 @@ mod tests {
     }
 
     #[test]
+    fn an_external_zero_accessor_avatar_is_normalized_before_activation() {
+        use raiden_avatar::synthetic::glb_with_zero_initialized_accessor;
+
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("external.glb");
+        let source = glb_with_zero_initialized_accessor();
+        std::fs::write(&path, &source).unwrap();
+        let loader = GlbAvatarLoader::new();
+        let mut session = crate::session::AppSession::from_snapshot(
+            raiden_store::SessionSnapshot::new(true, raiden_domain::WorkoutPreferences::default()),
+        );
+        session.remember_avatar(Some(path.clone()));
+
+        // Every 3D screen resolves the persisted current role through this
+        // entry point; it must pick the external file and hand Bevy normalized
+        // bytes instead of silently using the built-in placeholder.
+        let (choice, outcome) = resolve_current_avatar(&loader, &session);
+
+        assert_eq!(choice, AvatarChoice::External(path.clone()));
+        assert_eq!(
+            outcome.status,
+            AvatarLoadStatus::External {
+                name: "external.glb".to_string()
+            }
+        );
+        assert!(!outcome.status.is_fallback());
+        assert_ne!(outcome.avatar.bytes(), raiden_avatar::DEFAULT_AVATAR_GLB);
+        assert_ne!(outcome.avatar.bytes(), source.as_slice());
+        assert!(
+            outcome.avatar.bytes().len() > source.len(),
+            "the handoff bytes must carry the materialized zero accessor"
+        );
+    }
+
+    #[test]
+    fn an_open_stage_reloads_when_the_session_avatar_changes() {
+        use raiden_store::SessionSnapshot;
+
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("next.glb");
+        std::fs::write(&path, raiden_avatar::synthetic::minimal_glb(true)).unwrap();
+        let mut app = App::new();
+        app.insert_resource(AppSession::from_snapshot(SessionSnapshot::new(
+            true,
+            raiden_domain::WorkoutPreferences::default(),
+        )))
+        .init_resource::<AvatarChoice>()
+        .init_resource::<AvatarRequests>()
+        .add_systems(Update, sync_avatar_with_session);
+        app.update();
+        assert!(app.world().resource::<AvatarRequests>().0.is_empty());
+
+        app.world_mut()
+            .resource_mut::<AppSession>()
+            .remember_avatar(Some(path.clone()));
+        app.update();
+
+        let requests = &app.world().resource::<AvatarRequests>().0;
+        assert_eq!(
+            requests,
+            &[AvatarRequest::Restore(AvatarChoice::External(path))]
+        );
+    }
+
+    #[test]
+    fn a_bevy_load_failure_falls_back_with_a_chinese_notice() {
+        let loader = GlbAvatarLoader::new();
+        let RequestOutcome::Activate {
+            choice,
+            outcome,
+            notice,
+        } = resolve_request(
+            &loader,
+            AvatarRequest::BevyFailed(
+                "Bevy 无法解析「coach.glb」（bad），已自动回退到内置示范角色。".to_string(),
+            ),
+            AvatarChoice::External(PathBuf::from("coach.glb")),
+        )
+        else {
+            panic!("a Bevy failure must activate the built-in character");
+        };
+
+        assert_eq!(choice, AvatarChoice::Builtin);
+        assert_eq!(outcome.status, AvatarLoadStatus::Builtin);
+        assert_eq!(outcome.avatar.bytes(), loader.builtin().bytes());
+        let notice = notice.expect("the reason must survive activation");
+        assert_eq!(notice.kind, NoticeKind::Warning);
+        assert!(notice.message.contains("已自动回退到内置示范角色"));
+    }
+
+    #[test]
     fn a_missing_persisted_role_falls_back_and_the_workout_stays_usable() {
         let directory = tempfile::tempdir().unwrap();
         let missing = directory.path().join("gone.glb");
@@ -974,11 +1138,14 @@ mod tests {
         let loader = GlbAvatarLoader::new();
 
         for path in [&missing, &corrupt] {
-            let RequestOutcome::Activate { choice, outcome } = resolve_request(
+            let RequestOutcome::Activate {
+                choice, outcome, ..
+            } = resolve_request(
                 &loader,
                 AvatarRequest::Restore(AvatarChoice::External(path.clone())),
                 AvatarChoice::Builtin,
-            ) else {
+            )
+            else {
                 panic!("a restore always activates something");
             };
 

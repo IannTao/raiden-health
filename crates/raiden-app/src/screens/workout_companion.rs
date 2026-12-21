@@ -10,19 +10,22 @@
 //! `CompanionRuntime`, `WorkoutState` and Bevy frame time; it never counts,
 //! advances sets or writes history.
 
+use std::path::PathBuf;
+
+use bevy::asset::LoadState;
 use bevy::camera::Viewport;
 use bevy::core_pipeline::tonemapping::Tonemapping;
 use bevy::gltf::GltfAssetLabel;
 use bevy::prelude::*;
 use bevy::world_serialization::{WorldAsset, WorldAssetRoot};
-use raiden_avatar::{AvatarLoadStatus, AvatarLoader};
+use raiden_avatar::{AvatarLoadOutcome, AvatarLoadStatus, AvatarLoader};
 
 use crate::avatar::rig::AvatarRig;
-use crate::avatar::{AvatarState, FpsMeter};
+use crate::avatar::{AvatarChoice, AvatarState, FpsMeter, fallback_notice, resolve_current_avatar};
 use crate::companion::{CompanionClose, CompanionRuntime};
 use crate::pose::PoseRuntime;
 use crate::screens::Screen;
-use crate::session::AppSession;
+use crate::session::{AppSession, SaveStatus, SessionStoreResource, persist};
 use crate::workout::WorkoutState;
 use crate::{theme, ui};
 
@@ -64,7 +67,16 @@ struct CompanionAvatar {
     skeleton: Option<raiden_avatar::SkeletonProfile>,
     pose_arms: bool,
     loaded: bool,
+    /// Persisted path that produced the current scene (`None` = built-in).
+    selected: Option<PathBuf>,
+    external: bool,
+    name: String,
+    handle: Option<Handle<WorldAsset>>,
 }
+
+/// Latest avatar fallback explanation shown in the companion card.
+#[derive(Resource, Debug, Default)]
+struct CompanionAvatarNotice(Option<String>);
 
 /// The companion's own rig bindings, kept apart from the demonstration rig.
 #[derive(Resource, Debug, Default)]
@@ -80,11 +92,14 @@ pub fn plugin(app: &mut App) {
     app.init_resource::<CompanionRuntime>()
         .init_resource::<CompanionRig>()
         .init_resource::<CompanionAvatar>()
+        .init_resource::<CompanionAvatarNotice>()
         .add_systems(OnEnter(Screen::WorkoutPreview), spawn_companion_stage)
         .add_systems(OnExit(Screen::WorkoutPreview), teardown_companion)
         .add_systems(
             Update,
             (
+                watch_companion_avatar,
+                reload_companion_avatar,
                 bind_companion_rig,
                 prepare_companion,
                 tick_companion,
@@ -113,14 +128,21 @@ fn prepare_companion(
     );
 }
 
+#[allow(
+    clippy::too_many_arguments,
+    reason = "companion stage setup needs Bevy mesh, asset, session and avatar resources"
+)]
 fn spawn_companion_stage(
     mut commands: Commands,
     mut meshes: ResMut<Assets<Mesh>>,
     mut materials: ResMut<Assets<StandardMaterial>>,
     asset_server: Res<AssetServer>,
-    session: Res<AppSession>,
+    mut session: ResMut<AppSession>,
+    store: Res<SessionStoreResource>,
+    mut save_status: ResMut<SaveStatus>,
     mut avatar_state: ResMut<AvatarState>,
     mut avatar: ResMut<CompanionAvatar>,
+    mut notice: ResMut<CompanionAvatarNotice>,
 ) {
     // A compact stage: two shadowless lights, a floor pad and a ring. Same
     // visual language as the demonstration, a fraction of the geometry.
@@ -195,46 +217,80 @@ fn spawn_companion_stage(
     ));
 
     *avatar = CompanionAvatar::default();
+    *notice = CompanionAvatarNotice::default();
     spawn_companion_avatar(
         &mut commands,
         &asset_server,
-        &session,
+        &mut session,
+        &store,
+        &mut save_status,
         &mut avatar_state,
         &mut avatar,
+        &mut notice,
     );
 }
 
-/// Loads and validates the avatar exactly like the demonstration does, but
-/// keeps it in its own scene root so the two screens never share entities.
+/// Loads the persisted 「当前角色」 through the same resolver as the
+/// demonstration, keeping its own scene root. A missing or corrupt local file
+/// falls back to the built-in character, clears the persisted selection and
+/// shows the Chinese reason in the card.
+#[allow(
+    clippy::too_many_arguments,
+    reason = "companion spawn needs the Bevy resources for session, cache and scene root"
+)]
 fn spawn_companion_avatar(
     commands: &mut Commands,
     asset_server: &AssetServer,
-    session: &AppSession,
+    session: &mut AppSession,
+    store: &SessionStoreResource,
+    save_status: &mut SaveStatus,
     state: &mut AvatarState,
     avatar: &mut CompanionAvatar,
+    notice: &mut CompanionAvatarNotice,
 ) {
-    let outcome = match session.selected_avatar() {
-        Some(path) => state.loader.load(&path),
-        None => state.loader.load_builtin(),
-    };
-    if matches!(outcome.status, AvatarLoadStatus::Fallback { .. }) {
-        warn!("本地角色不可用，伴练小窗使用内置示范角色");
+    let (choice, outcome) = resolve_current_avatar(&state.loader, session);
+    if let Some(fallback) = fallback_notice(&outcome) {
+        warn!("{}", fallback.message);
+        notice.0 = Some(fallback.message);
+        if session.selected_avatar().is_some() {
+            session.remember_avatar(None);
+            persist(session, store, save_status);
+        }
+    } else {
+        notice.0 = None;
     }
+    avatar.selected = match choice {
+        AvatarChoice::External(path) => Some(path),
+        AvatarChoice::Builtin => None,
+    };
+    mount_companion_outcome(commands, asset_server, state, avatar, outcome);
+}
+
+/// Spawns one validated avatar outcome as the companion scene root.
+fn mount_companion_outcome(
+    commands: &mut Commands,
+    asset_server: &AssetServer,
+    state: &mut AvatarState,
+    avatar: &mut CompanionAvatar,
+    outcome: AvatarLoadOutcome,
+) {
     let Some(cache) = state.cache.as_mut() else {
         warn!("无法创建本地角色缓存，伴练小窗暂不显示示范角色");
+        avatar.loaded = false;
         return;
     };
     let file_name = match cache.write(outcome.avatar.bytes()) {
         Ok(name) => name,
         Err(error) => {
             warn!("无法写入伴练小窗角色缓存：{error}");
+            avatar.loaded = false;
             return;
         }
     };
     let handle: Handle<WorldAsset> =
         asset_server.load(GltfAssetLabel::Scene(0).from_asset(file_name));
     commands.spawn((
-        WorldAssetRoot(handle),
+        WorldAssetRoot(handle.clone()),
         Transform::from_xyz(0.0, -0.11, 0.0),
         Visibility::default(),
         CompanionAvatarRoot,
@@ -245,16 +301,117 @@ fn spawn_companion_avatar(
         outcome.status,
         AvatarLoadStatus::Builtin | AvatarLoadStatus::Fallback { .. }
     );
+    avatar.external = matches!(outcome.status, AvatarLoadStatus::External { .. });
+    avatar.name = match &outcome.status {
+        AvatarLoadStatus::External { name } => name.clone(),
+        AvatarLoadStatus::Fallback { requested, .. } => requested
+            .as_ref()
+            .and_then(|path| path.file_name())
+            .map(|name| name.to_string_lossy().into_owned())
+            .unwrap_or_else(|| "本地角色".to_string()),
+        AvatarLoadStatus::Builtin => "内置占位角色".to_string(),
+    };
+    avatar.handle = Some(handle);
     avatar.loaded = true;
+}
+
+/// Reloads the companion scene if the persisted 「当前角色」 changes while the
+/// workout screen stays open, so a switch takes effect immediately.
+#[allow(
+    clippy::too_many_arguments,
+    reason = "reload needs the same session, cache, notice and scene-root resources as spawn"
+)]
+fn reload_companion_avatar(
+    mut commands: Commands,
+    asset_server: Res<AssetServer>,
+    mut session: ResMut<AppSession>,
+    store: Res<SessionStoreResource>,
+    mut save_status: ResMut<SaveStatus>,
+    mut state: ResMut<AvatarState>,
+    mut avatar: ResMut<CompanionAvatar>,
+    mut notice: ResMut<CompanionAvatarNotice>,
+    roots: Query<Entity, With<CompanionAvatarRoot>>,
+) {
+    if !session.is_changed() || avatar.selected == session.selected_avatar() {
+        return;
+    }
+    for entity in &roots {
+        commands.entity(entity).despawn();
+    }
+    *avatar = CompanionAvatar::default();
+    spawn_companion_avatar(
+        &mut commands,
+        &asset_server,
+        &mut session,
+        &store,
+        &mut save_status,
+        &mut state,
+        &mut avatar,
+        &mut notice,
+    );
+}
+
+/// Watches the companion's own glTF load. If Bevy still rejects an external
+/// file after our validation, fall back to the built-in character with a
+/// Chinese notice instead of leaving the card empty.
+#[allow(
+    clippy::too_many_arguments,
+    reason = "load failure handling needs session persistence and the companion scene resources"
+)]
+fn watch_companion_avatar(
+    mut commands: Commands,
+    asset_server: Res<AssetServer>,
+    mut session: ResMut<AppSession>,
+    store: Res<SessionStoreResource>,
+    mut save_status: ResMut<SaveStatus>,
+    mut state: ResMut<AvatarState>,
+    mut avatar: ResMut<CompanionAvatar>,
+    mut notice: ResMut<CompanionAvatarNotice>,
+    roots: Query<Entity, With<CompanionAvatarRoot>>,
+) {
+    let Some(handle) = avatar.handle.clone() else {
+        return;
+    };
+    let Some(LoadState::Failed(error)) = asset_server.get_load_state(handle.id()) else {
+        return;
+    };
+    if !avatar.external {
+        error!("内置示范角色加载失败：{error}");
+        return;
+    }
+    let message = format!(
+        "Bevy 无法解析「{}」（{error}），已自动回退到内置示范角色。",
+        avatar.name
+    );
+    warn!("{message}");
+    if session.selected_avatar().is_some() {
+        session.remember_avatar(None);
+        persist(&session, &store, &mut save_status);
+    }
+    for entity in &roots {
+        commands.entity(entity).despawn();
+    }
+    *avatar = CompanionAvatar::default();
+    notice.0 = Some(message);
+    let outcome = state.loader.load_builtin();
+    mount_companion_outcome(
+        &mut commands,
+        &asset_server,
+        &mut state,
+        &mut avatar,
+        outcome,
+    );
 }
 
 fn teardown_companion(
     mut rig: ResMut<CompanionRig>,
     mut avatar: ResMut<CompanionAvatar>,
+    mut notice: ResMut<CompanionAvatarNotice>,
     mut runtime: ResMut<CompanionRuntime>,
 ) {
     rig.reset();
     *avatar = CompanionAvatar::default();
+    *notice = CompanionAvatarNotice::default();
     runtime.reset_guard_accumulator();
 }
 
@@ -369,6 +526,7 @@ fn sync_camera_viewport(
 fn sync_companion_text(
     runtime: Res<CompanionRuntime>,
     state: Res<WorkoutState>,
+    avatar_notice: Res<CompanionAvatarNotice>,
     mut texts: ParamSet<(
         Query<(&mut Text, &mut Node), With<CompanionPlaceholder>>,
         Query<&mut Text, With<CompanionStatusText>>,
@@ -422,7 +580,11 @@ fn sync_companion_text(
         }
     }
 
-    let notice = window.notice().unwrap_or("");
+    let notice = avatar_notice
+        .0
+        .as_deref()
+        .or_else(|| window.notice())
+        .unwrap_or("");
     for (mut text, mut color) in &mut texts.p3() {
         if text.as_str() != notice {
             **text = notice.to_string();

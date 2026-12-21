@@ -183,6 +183,79 @@ fn a_valid_mixamo_style_character_loads_without_fallback() {
 }
 
 #[test]
+fn a_zero_initialized_accessor_is_materialized_for_bevy() {
+    // Blender 5.2 exports zeroed morph targets as accessors without a
+    // bufferView or sparse block. The source is valid glTF 2.0 and our
+    // loader must accept it, but the cache copy handed to Bevy needs an
+    // explicit zero-filled view.
+    let source = raiden_avatar::synthetic::glb_with_zero_initialized_accessor();
+    let source_json = glb_json(&source);
+    assert!(source_json["accessors"][1].get("bufferView").is_none());
+
+    let avatar = validate_glb(&source).expect("valid glTF 2.0 zero accessor");
+
+    let normalized_json = glb_json(avatar.bytes());
+    let view_index = normalized_json["accessors"][1]["bufferView"]
+        .as_u64()
+        .expect("zero accessor gets a buffer view");
+    let view = &normalized_json["bufferViews"][view_index as usize];
+    assert_eq!(view["buffer"], 0);
+    assert_eq!(view["byteLength"], 12);
+    assert_eq!(normalized_json["buffers"][0]["byteLength"], 24);
+    assert_eq!(glb_bin(avatar.bytes()).len(), 24);
+    assert!(glb_bin(avatar.bytes()).iter().all(|byte| *byte == 0));
+    assert!(
+        avatar.bytes().len() > source.len(),
+        "materialized zero bytes are appended to the cache copy"
+    );
+
+    // Normalizing an already normalized file is a no-op.
+    let again = validate_glb(avatar.bytes()).expect("normalized copy stays valid");
+    assert_eq!(again.bytes(), avatar.bytes());
+}
+
+#[test]
+fn an_external_zero_accessor_fixture_loads_without_fallback() {
+    let directory = tempdir().unwrap();
+    let path = directory.path().join("zero-accessor.glb");
+    let source = raiden_avatar::synthetic::glb_with_zero_initialized_accessor();
+    write(&path, &source);
+    let loader = GlbAvatarLoader::new();
+
+    let outcome = loader.load(&path);
+
+    assert_eq!(
+        outcome.status,
+        AvatarLoadStatus::External {
+            name: "zero-accessor.glb".to_string()
+        }
+    );
+    assert!(!outcome.status.is_fallback());
+    assert_ne!(outcome.avatar.bytes(), raiden_avatar::DEFAULT_AVATAR_GLB);
+    assert_ne!(outcome.avatar.bytes(), source.as_slice());
+    let json = glb_json(outcome.avatar.bytes());
+    assert!(json["accessors"][1]["bufferView"].as_u64().is_some());
+    assert!(
+        json["bufferViews"]
+            .as_array()
+            .is_some_and(|views| views.len() == 2)
+    );
+}
+
+fn glb_json(bytes: &[u8]) -> serde_json::Value {
+    let json_len = u32::from_le_bytes(bytes[12..16].try_into().unwrap()) as usize;
+    serde_json::from_slice(&bytes[20..20 + json_len]).expect("fixture JSON")
+}
+
+fn glb_bin(bytes: &[u8]) -> &[u8] {
+    let json_len = u32::from_le_bytes(bytes[12..16].try_into().unwrap()) as usize;
+    let bin_header = 20 + json_len;
+    let bin_len =
+        u32::from_le_bytes(bytes[bin_header..bin_header + 4].try_into().unwrap()) as usize;
+    &bytes[bin_header + 8..bin_header + 8 + bin_len]
+}
+
+#[test]
 fn a_valid_blender_style_character_loads_without_fallback() {
     let directory = tempdir().unwrap();
     let path = directory.path().join("blender.glb");
