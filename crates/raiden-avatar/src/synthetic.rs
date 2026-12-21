@@ -66,6 +66,76 @@ pub fn glb_with_nodes(nodes: &[&str]) -> Vec<u8> {
     }))
 }
 
+/// A minimal Blender-style GLB with one zero-initialized morph target accessor.
+///
+/// The second accessor omits both `bufferView` and `sparse`, which is valid
+/// glTF 2.0 (zeros) and common in Blender 5.2 exports, but rejected by the
+/// `gltf` crate validation used by Bevy until the accessor is materialized.
+pub fn glb_with_zero_initialized_accessor() -> Vec<u8> {
+    let nodes: Vec<Value> = MIXAMO_BONES
+        .iter()
+        .map(|name| json!({ "name": name }))
+        .collect();
+    let document = json!({
+        "asset": { "version": "2.0", "generator": "raiden-avatar zero-accessor fixture" },
+        "scene": 0,
+        "scenes": [{ "name": "Fixture", "nodes": [0] }],
+        "nodes": nodes,
+        "meshes": [{
+            "name": "Body",
+            "primitives": [{
+                "attributes": { "POSITION": 0 },
+                "targets": [{ "POSITION": 1 }]
+            }]
+        }],
+        "buffers": [{ "byteLength": 12 }],
+        "bufferViews": [{ "buffer": 0, "byteOffset": 0, "byteLength": 12 }],
+        "accessors": [
+            {
+                "bufferView": 0,
+                "componentType": 5126,
+                "count": 1,
+                "type": "VEC3",
+                "min": [0, 0, 0],
+                "max": [0, 0, 0]
+            },
+            {
+                "componentType": 5126,
+                "count": 1,
+                "type": "VEC3",
+                "min": [0, 0, 0],
+                "max": [0, 0, 0]
+            }
+        ]
+    });
+    glb_from_json_and_bin(&document, &[0u8; 12])
+}
+
+/// Packs a JSON document and an optional BIN chunk into a GLB container.
+pub fn glb_from_json_and_bin(document: &Value, bin: &[u8]) -> Vec<u8> {
+    let mut json_bytes = serde_json::to_vec(document).expect("fixture JSON");
+    while !json_bytes.len().is_multiple_of(4) {
+        json_bytes.push(b' ');
+    }
+    let mut bin_bytes = bin.to_vec();
+    while !bin_bytes.len().is_multiple_of(4) {
+        bin_bytes.push(0);
+    }
+
+    let total_len = 12 + 8 + json_bytes.len() + 8 + bin_bytes.len();
+    let mut bytes = Vec::with_capacity(total_len);
+    bytes.extend_from_slice(b"glTF");
+    bytes.extend_from_slice(&2u32.to_le_bytes());
+    bytes.extend_from_slice(&(total_len as u32).to_le_bytes());
+    bytes.extend_from_slice(&(json_bytes.len() as u32).to_le_bytes());
+    bytes.extend_from_slice(&0x4E4F_534Au32.to_le_bytes());
+    bytes.extend_from_slice(&json_bytes);
+    bytes.extend_from_slice(&(bin_bytes.len() as u32).to_le_bytes());
+    bytes.extend_from_slice(&0x004E_4942u32.to_le_bytes());
+    bytes.extend_from_slice(&bin_bytes);
+    bytes
+}
+
 /// Packs a JSON document into a spec-shaped GLB container.
 pub fn glb_from_json(document: &Value) -> Vec<u8> {
     let mut json_bytes = serde_json::to_vec(document).expect("fixture JSON");
