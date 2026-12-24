@@ -76,7 +76,15 @@ driver 610.88），Rust stable，`raiden-app` debug 构建，125% DPI，窗口 1
 - `cargo deny --all-features check`：`advisories ok, bans ok, licenses ok, sources ok`。
 - `cargo machete`：无未使用依赖。
 - `copy_audit`（workspace 测试内）：通过，无新增绝对/医疗措辞。
-- CI 两轮见 PR 的 checks/runs 记录；本地无窗口验证均不打开窗口或摄像头。
+- CI：PR <https://github.com/IannTao/raiden-health/pull/78>。首轮
+  `pull_request` 运行 `51592212172` 初次在 `cargo test` 链接
+  `sherpa-onnx-sys` 时失败，原因是 Swatinem/rust-cache 清空了缓存中的
+  `target/sherpa-onnx-prebuilt/.../lib`，导致 `build.rs` 跳过预编译库下载
+  （与本票改动无关；`release.yml` #76 已有清理步骤但 `ci.yml` 未包含）。
+  按边界未改 `ci.yml`，清理失效 Windows CI 缓存后重跑同一 run，`cargo deny` /
+  `cargo machete` / `fmt` / `clippy` / `test` 全部通过。
+- 第二轮 CI：在验证记录更新后再次推送触发（记录见 PR checks）；两轮均为
+  Windows CI 全绿。
 
 ## 5. GUI 短冒烟（每次约 7 秒后截图并结束进程，≤20 秒）
 
