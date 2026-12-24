@@ -420,6 +420,49 @@ crates/
   重启后自动恢复并在进入示范页时重新校验；缓存文件是本机运行期产物，缓存管理由角色库
   专票交付。该字段是示范页与后续设置页角色库共用的唯一「当前角色」。
 
+## 人物 NPR 渲染（bevy_hoyo_npr v0.1.0）
+
+- **依赖与离线**：`bevy_hoyo_npr = { git = "https://github.com/Hoyo-Dev/bevy-hoyo-npr",
+  tag = "v0.1.0" }`（MIT OR Apache-2.0），`Cargo.lock` 钉在 commit
+  `7a166134b2b8dd4f26ae0afc94847a8c46956dba`。只有 `cargo build` / `cargo fetch`
+  在构建期从 GitHub 拉取该仓库；应用运行期仍然完全离线，没有新增运行期下载或脚本。
+  `deny.toml` 的 `[sources]` 仅额外 `allow-git` 这一个仓库；`allow-registry`、
+  licenses / advisories 白名单与 `RUSTSEC-2026-0543` ignore 均未放宽。
+- **画面接入**：开场示范、3D 动作详情、跟练页 3D 节奏伴练小窗统一接入
+  `AnimeCharacterPlugin`。三处相机都挂 `AnimeCameraPreset`
+  （`enable_contact_shadows: false`，特写不启用接触阴影）、
+  `AnimeQualityPreset::PcHigh`、`Msaa::Off`、`Tonemapping::Linear`、
+  `DepthPrepass`、`NormalPrepass`。主光 / 补光从 8500 / 2400 lx 调到
+  **3000 / 800 lx**，用全局 `GlobalAmbientLight`（约 180）补柔和环境光，避免
+  Linear tonemapping 下 PBR 地面／道具爆白而 NPR 角色无损耗。默认档
+  `PcHigh`；若低端机需要进一步降级，可切到 `MobileMedium` / `WebLow`。
+- **材质适配层**（`crates/raiden-app/src/avatar/npr.rs`）：场景中非舞台的 glTF
+  `StandardMaterial` 网格在渲染前换成 `AnimeCharacterMaterial`
+  （Genshin Classic 预设）并加 `AnimeOutline` + `AnimeOutlineSettings{width: 1.25}`：
+  - 源材质有 `base_color_texture` 时直接复用；没有时由 `base_color` 生成 1×1
+    sRGB 贴图，保留内置占位角色六种颜色和外部模型的材质色；
+  - 缺失的 NPR 贴图槽位走程序化中性回退：1×1 Linear `ILM`（R=0 关高光、G=1
+    阴影权重、B=1、A=0.5 表示 Ramp zone 2）与 256×10 Linear RGBA8 昼夜 `Ramp`
+    （ClampToEdge、无 Mipmap）；不写用户文件；
+  - 材质名含 `face` / `顔` / `脸` 的走 Face 类型，`packed_map_b`（`FaceSDF`）
+    留空由库的白色 fallback 贴图求值（不会进入面阴影，不崩、不黑屏）；其余统一
+    Body / Unused。`alphaMode` 映射 Opaque / Mask(cutoff) / Blend，`doubleSided`
+    透传给 `with_double_sided`；
+  - 描边调色板用 `with_outline_palette_srgb_scaled` 的 5 色 Genshin 色板（sRGB
+    解码后整体 0.72 压暗）。
+- **`_SMOOTH_NORMAL` 接入顺序**：适配器在把网格交给描边相位前先调用库的
+  `apply_smooth_normals` 补齐 `_SMOOTH_NORMAL`，再添加 `AnimeOutline`。若等库在
+  首帧渲染后自动补写属性，会改变交错顶点缓冲 stride，已缓存的 outline pipeline
+  可能读到错位顶点（开发机实测为巨大棕色尖刺）；先行补齐后描边正常。内置占位模型
+  无 UV/TANGENT，库按对象空间平滑法线回退并打印 `ANIME_SMOOTH_NORMAL_NO_BASIS`
+  （约 12 条 WARN / 场景，无 ERROR 或 panic）。
+- **兼容与回退**：外部模型缺失/损坏/骨骼不匹配仍沿 #35/#77 入口给出中文原因并
+  回退内置角色；有效但无 Hoyo 贴图的外部 `.glb`（含仓库合成夹具
+  `crates/raiden-avatar/tests/fixtures/synthetic-external.glb`）正常渲染。
+- **测试与验证**：`cargo test -p raiden-app --lib npr`（材质计划、缺失贴图回退、
+  alpha/double-sided、合成外部夹具、场景灯光上限）；无窗口完整验证、GUI 截图与
+  实测数据见 `docs/validation/hoyo-npr/README.md`。
+
 ## 内置素材来源与许可证
 
 - `assets/models/placeholder-avatar.glb`：由本仓库

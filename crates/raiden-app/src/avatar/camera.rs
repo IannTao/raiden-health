@@ -7,11 +7,13 @@
 
 use std::f32::consts::FRAC_PI_2;
 
+use bevy::core_pipeline::prepass::{DepthPrepass, NormalPrepass};
 use bevy::core_pipeline::tonemapping::Tonemapping;
 use bevy::input::mouse::{AccumulatedMouseMotion, AccumulatedMouseScroll};
 use bevy::picking::hover::Hovered;
 use bevy::prelude::*;
 use bevy::ui_widgets::Button;
+use bevy_hoyo_npr::{AnimeCameraPreset, AnimeQualityPreset};
 
 use crate::screens::{Screen, in_3d_stage};
 
@@ -137,12 +139,16 @@ pub fn spawn_camera(commands: &mut Commands, orbit: &OrbitCamera, screen: Screen
     commands.spawn((
         Camera3d::default(),
         Msaa::Off,
-        Tonemapping::Reinhard,
-        AmbientLight {
-            color: Color::srgb(0.75, 0.82, 0.9),
-            brightness: 220.0,
-            ..default()
+        Tonemapping::Linear,
+        DepthPrepass,
+        NormalPrepass,
+        AnimeCameraPreset {
+            // Close-up demonstration: contact shadows show diagonal
+            // self-shadow streaks on faces/boxes; keep them off here.
+            enable_contact_shadows: false,
+            ..Default::default()
         },
+        AnimeQualityPreset::PcHigh,
         orbit.camera_transform(),
         DemoCamera,
         DespawnOnExit(screen),

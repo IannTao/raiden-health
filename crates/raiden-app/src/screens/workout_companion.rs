@@ -14,12 +14,15 @@ use std::path::PathBuf;
 
 use bevy::asset::LoadState;
 use bevy::camera::Viewport;
+use bevy::core_pipeline::prepass::{DepthPrepass, NormalPrepass};
 use bevy::core_pipeline::tonemapping::Tonemapping;
 use bevy::gltf::GltfAssetLabel;
 use bevy::prelude::*;
 use bevy::world_serialization::{WorldAsset, WorldAssetRoot};
+use bevy_hoyo_npr::{AnimeCameraPreset, AnimeQualityPreset};
 use raiden_avatar::{AvatarLoadOutcome, AvatarLoadStatus, AvatarLoader};
 
+use crate::avatar::npr::{STAGE_FILL_LUX, STAGE_KEY_LUX};
 use crate::avatar::rig::AvatarRig;
 use crate::avatar::{AvatarChoice, AvatarState, FpsMeter, fallback_notice, resolve_current_avatar};
 use crate::companion::{CompanionClose, CompanionRuntime};
@@ -35,7 +38,7 @@ pub struct CompanionCamera;
 
 /// Marker for the companion stage roots (lights and floor).
 #[derive(Component)]
-struct CompanionStage;
+pub(crate) struct CompanionStage;
 
 /// The avatar scene root of the companion.
 #[derive(Component)]
@@ -148,7 +151,7 @@ fn spawn_companion_stage(
     // visual language as the demonstration, a fraction of the geometry.
     commands.spawn((
         DirectionalLight {
-            illuminance: 9_000.0,
+            illuminance: STAGE_KEY_LUX,
             shadow_maps_enabled: false,
             ..default()
         },
@@ -158,7 +161,7 @@ fn spawn_companion_stage(
     ));
     commands.spawn((
         DirectionalLight {
-            illuminance: 2_200.0,
+            illuminance: STAGE_FILL_LUX,
             color: Color::srgb(0.66, 0.78, 1.0),
             shadow_maps_enabled: false,
             ..default()
@@ -204,12 +207,14 @@ fn spawn_companion_stage(
             ..default()
         },
         Msaa::Off,
-        Tonemapping::Reinhard,
-        AmbientLight {
-            color: Color::srgb(0.75, 0.82, 0.9),
-            brightness: 240.0,
-            ..default()
+        Tonemapping::Linear,
+        DepthPrepass,
+        NormalPrepass,
+        AnimeCameraPreset {
+            enable_contact_shadows: false,
+            ..Default::default()
         },
+        AnimeQualityPreset::PcHigh,
         // Chest-height framing; the small window shows the whole body.
         Transform::from_xyz(0.0, 1.05, 3.0).looking_at(Vec3::new(0.0, 0.95, 0.0), Vec3::Y),
         CompanionCamera,
