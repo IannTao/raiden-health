@@ -59,7 +59,7 @@ raiden-cue = { path = "crates/raiden-cue" }
 raiden-history = { path = "crates/raiden-history" }
 raiden-plan = { path = "crates/raiden-plan" }
 raiden-flow = { path = "crates/raiden-flow" }
-bevy_hoyo_npr = { git = "https://github.com/Hoyo-Dev/bevy-hoyo-npr", tag = "v0.1.0" }
+bevy_hoyo_npr = { git = "https://github.com/Hoyo-Dev/bevy-hoyo-npr", branch = "main" }
 chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
 sherpa-onnx = "2.0.3"
 ort = { version = "2.0.0-rc.15", default-features = false, features = [

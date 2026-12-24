@@ -420,11 +420,11 @@ crates/
   重启后自动恢复并在进入示范页时重新校验；缓存文件是本机运行期产物，缓存管理由角色库
   专票交付。该字段是示范页与后续设置页角色库共用的唯一「当前角色」。
 
-## 人物 NPR 渲染（bevy_hoyo_npr v0.1.0）
+## 人物 NPR 渲染（bevy_hoyo_npr main 分支）
 
 - **依赖与离线**：`bevy_hoyo_npr = { git = "https://github.com/Hoyo-Dev/bevy-hoyo-npr",
-  tag = "v0.1.0" }`（MIT OR Apache-2.0），`Cargo.lock` 钉在 commit
-  `7a166134b2b8dd4f26ae0afc94847a8c46956dba`。只有 `cargo build` / `cargo fetch`
+  branch = "main" }`（MIT OR Apache-2.0，上游暂未打新 tag），`Cargo.lock` 钉在 commit
+  `ffb80e77095c8fc34564ac565a5a60b976097d82`。只有 `cargo build` / `cargo fetch`
   在构建期从 GitHub 拉取该仓库；应用运行期仍然完全离线，没有新增运行期下载或脚本。
   `deny.toml` 的 `[sources]` 仅额外 `allow-git` 这一个仓库；`allow-registry`、
   licenses / advisories 白名单与 `RUSTSEC-2026-0543` ignore 均未放宽。
@@ -450,12 +450,18 @@ crates/
     透传给 `with_double_sided`；
   - 描边调色板用 `with_outline_palette_srgb_scaled` 的 5 色 Genshin 色板（sRGB
     解码后整体 0.72 压暗）。
-- **`_SMOOTH_NORMAL` 接入顺序**：适配器在把网格交给描边相位前先调用库的
-  `apply_smooth_normals` 补齐 `_SMOOTH_NORMAL`，再添加 `AnimeOutline`。若等库在
-  首帧渲染后自动补写属性，会改变交错顶点缓冲 stride，已缓存的 outline pipeline
-  可能读到错位顶点（开发机实测为巨大棕色尖刺）；先行补齐后描边正常。内置占位模型
-  无 UV/TANGENT，库按对象空间平滑法线回退并打印 `ANIME_SMOOTH_NORMAL_NO_BASIS`
-  （约 12 条 WARN / 场景，无 ERROR 或 panic）。
+- **`_SMOOTH_NORMAL` 运行期补齐**：适配器不再预先调用 `apply_smooth_normals`，直接把
+  网格交给库，由库在运行期插入 `_SMOOTH_NORMAL`；上游 `ffb80e7` 已跟踪 outline
+  pipeline 的顶点布局 / pipeline / slab / binding / batching 状态，运行期 stride
+  从 24 变为 40 后会自动重排并重特化，实测无棕色尖刺或异常描边。内置占位模型无
+  UV/TANGENT，库按对象空间平滑法线回退并打印 `ANIME_SMOOTH_NORMAL_NO_BASIS`
+  （约 13 条 WARN / 3D 场景，无 ERROR 或 panic）。
+- **`GltfLoader` 零重复注册 WARN**：`app.rs` 在 `DefaultPlugins` 上预先
+  `GltfPlugin::default().add_custom_vertex_attribute(SMOOTH_NORMAL_ATTRIBUTE_NAME,
+  smooth_normal_attribute()).add_custom_vertex_attribute("SMOOTH_NORMAL",
+  smooth_normal_attribute())`（同时覆盖 `_SMOOTH_NORMAL` 与 gltf-json 去掉前导下划线的
+  查找键），并以 `AnimeCharacterPlugin::without_gltf_loader_override()` 挂载渲染插件；
+  启动日志实测不再出现 `GltfLoader` 重复注册 WARN，`_SMOOTH_NORMAL` 正常加载。
 - **兼容与回退**：外部模型缺失/损坏/骨骼不匹配仍沿 #35/#77 入口给出中文原因并
   回退内置角色；有效但无 Hoyo 贴图的外部 `.glb`（含仓库合成夹具
   `crates/raiden-avatar/tests/fixtures/synthetic-external.glb`）正常渲染。
