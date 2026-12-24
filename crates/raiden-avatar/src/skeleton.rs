@@ -1,10 +1,10 @@
 //! Canonical humanoid bone roles used by the demonstration rig.
 //!
 //! Third-party `.glb` files rarely share one naming convention. Instead of
-//! requiring an exact skeleton, the loader maps Mixamo, Blender and common
-//! DCC names onto a small set of roles. The app only animates roles that were
-//! found, and the loader rejects files that are missing the bones needed to
-//! perform a squat.
+//! requiring an exact skeleton, the loader maps Mixamo, Blender, Rigify
+//! (`DEF-thigh.L`) and common DCC/MMD names (`腰`, `足D.L`, `ひざ.L`) onto a
+//! small set of roles. The app only animates roles that were found, and the
+//! loader rejects files that are missing the bones needed to perform a squat.
 
 use std::collections::BTreeMap;
 
@@ -136,34 +136,69 @@ impl SkeletonProfile {
     }
 }
 
+/// A matched role plus the priority tier used when one file contains several
+/// candidates for the same role (for example MMD `D` deform bones next to
+/// zero-weight FK control bones, or Rigify `DEF-` bones next to helpers).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct BoneMatch {
+    pub(crate) role: BoneRole,
+    pub(crate) priority: u8,
+}
+
 /// Maps a raw glTF node name onto a canonical role.
 ///
 /// Recognised families include Mixamo (`mixamorig:LeftUpLeg`), Blender
-/// (`thigh.L`, `shin.L`), and common exports (`LeftUpperArm`, `RightCalf`).
-/// Unrelated mesh and prop nodes return `None`.
+/// (`thigh.L`, `shin.L`), common exports (`LeftUpperArm`, `RightCalf`), Rigify
+/// deform bones (`DEF-thigh.L`, `DEF-spine.003`, never `ORG-`/`MCH-` controls)
+/// and MMD Japanese names (`腰`, `上半身`, `上半身2`, `足D.L`, `ひざ.L`).
+/// Unrelated mesh, prop and helper nodes (`_shadow_*`, `_dummy_*`, `補助`,
+/// `捩`, `IK`, `ダミー`, skirt/sleeve chains) return `None`.
 pub fn classify_bone(raw: &str) -> Option<BoneRole> {
-    let name = normalize(raw);
+    classify_bone_match(raw).map(|matched| matched.role)
+}
+
+pub(crate) fn classify_bone_match(raw: &str) -> Option<BoneMatch> {
+    let (is_def, name) = normalized_name(raw);
     if name.is_empty() {
         return None;
     }
 
-    // Centre bones first. Blender and Mixamo sometimes add numeric suffixes.
+    // Rigify's deform spine chain has one hips root and separate torso/head
+    // segments. Handle the full segment name before any trailing-digit trim.
+    if is_def && let Some(role) = rigify_spine_role(&name) {
+        return Some(BoneMatch { role, priority: 3 });
+    }
+
+    // MMD centre bones are exact names: `上半身1` / `上半身2` are distinct
+    // chest segments and must not be collapsed by trailing-digit stripping.
+    if let Some(role) = mmd_centre_role(&name) {
+        return Some(BoneMatch { role, priority: 2 });
+    }
+
     let stem = name.trim_end_matches(|character: char| character.is_ascii_digit());
-    match stem {
-        "hips" | "hip" | "pelvis" => return Some(BoneRole::Hips),
-        "spine" | "spine1" => return Some(BoneRole::Spine),
-        "chest" | "upperchest" | "spine2" | "spine3" => return Some(BoneRole::Chest),
-        "neck" => return Some(BoneRole::Neck),
-        "head" => return Some(BoneRole::Head),
-        _ => {}
+    if let Some(role) = centre_role(stem) {
+        return Some(BoneMatch {
+            role,
+            priority: if is_def { 3 } else { 1 },
+        });
     }
 
     // Try every prefix/suffix spelling before accepting a side, so names like
     // Blender's "leg.L" are not mistaken for an "l" prefix.
+    let stripped_digits = stem.len() != name.len();
     for (side, rest) in side_candidates(stem) {
+        if let Some((role, priority)) = mmd_side_role(side, rest) {
+            return Some(BoneMatch { role, priority });
+        }
         let rest = rest.trim_end_matches(|character: char| character.is_ascii_digit());
         if let Some(role) = role_for_side(side, rest) {
-            return Some(role);
+            let priority = match (is_def, stripped_digits) {
+                (true, false) => 3,
+                (true, true) => 2,
+                (false, false) => 1,
+                (false, true) => 0,
+            };
+            return Some(BoneMatch { role, priority });
         }
     }
     None
@@ -206,52 +241,122 @@ fn side_candidates(stem: &str) -> impl Iterator<Item = (Side, &str)> {
     candidates.into_iter()
 }
 
-fn role_for_side(side: Side, rest: &str) -> Option<BoneRole> {
-    let left = side == Side::Left;
-    match rest {
-        // Match "forearm"/"lowerarm" before the generic arm pattern.
-        "forearm" | "lowerarm" | "loarm" => Some(if left {
-            BoneRole::LeftForeArm
-        } else {
-            BoneRole::RightForeArm
-        }),
-        "upperarm" | "arm" | "uparm" => Some(if left {
-            BoneRole::LeftUpperArm
-        } else {
-            BoneRole::RightUpperArm
-        }),
-        "hand" | "wrist" => Some(if left {
-            BoneRole::LeftHand
-        } else {
-            BoneRole::RightHand
-        }),
-        // Mixamo calls the thigh "UpLeg" and the shin "Leg".
-        "upleg" | "upperleg" | "thigh" => Some(if left {
-            BoneRole::LeftThigh
-        } else {
-            BoneRole::RightThigh
-        }),
-        "leg" | "shin" | "calf" | "lowerleg" | "lowleg" => Some(if left {
-            BoneRole::LeftShin
-        } else {
-            BoneRole::RightShin
-        }),
-        "foot" | "ankle" => Some(if left {
-            BoneRole::LeftFoot
-        } else {
-            BoneRole::RightFoot
-        }),
+fn centre_role(stem: &str) -> Option<BoneRole> {
+    match stem {
+        "hips" | "hip" | "pelvis" => Some(BoneRole::Hips),
+        "spine" | "spine1" => Some(BoneRole::Spine),
+        "chest" | "upperchest" | "spine2" | "spine3" => Some(BoneRole::Chest),
+        "neck" => Some(BoneRole::Neck),
+        "head" => Some(BoneRole::Head),
         _ => None,
     }
 }
 
-/// Lower-cases, keeps alphanumerics, and removes exporter prefixes.
-fn normalize(raw: &str) -> String {
+/// MMD Japanese centre bone names mapped onto canonical roles.
+fn mmd_centre_role(name: &str) -> Option<BoneRole> {
+    match name {
+        "腰" => Some(BoneRole::Hips),
+        "上半身" => Some(BoneRole::Spine),
+        "上半身2" => Some(BoneRole::Chest),
+        "首" => Some(BoneRole::Neck),
+        "頭" => Some(BoneRole::Head),
+        _ => None,
+    }
+}
+
+fn role_for_side(side: Side, rest: &str) -> Option<BoneRole> {
+    let left = side == Side::Left;
+    let arm =
+        |left_role: BoneRole, right_role: BoneRole| Some(if left { left_role } else { right_role });
+    match rest {
+        // Match "forearm"/"lowerarm" before the generic arm pattern.
+        "forearm" | "lowerarm" | "loarm" => arm(BoneRole::LeftForeArm, BoneRole::RightForeArm),
+        "upperarm" | "arm" | "uparm" => arm(BoneRole::LeftUpperArm, BoneRole::RightUpperArm),
+        "hand" | "wrist" => arm(BoneRole::LeftHand, BoneRole::RightHand),
+        // Mixamo calls the thigh "UpLeg" and the shin "Leg".
+        "upleg" | "upperleg" | "thigh" => arm(BoneRole::LeftThigh, BoneRole::RightThigh),
+        "leg" | "shin" | "calf" | "lowerleg" | "lowleg" => {
+            arm(BoneRole::LeftShin, BoneRole::RightShin)
+        }
+        "foot" | "ankle" => arm(BoneRole::LeftFoot, BoneRole::RightFoot),
+        _ => None,
+    }
+}
+
+/// MMD Japanese limb names. `D` variants are the deform bones that actually
+/// carry skin weights in MMD exports, so they outrank the FK control bones.
+fn mmd_side_role(side: Side, rest: &str) -> Option<(BoneRole, u8)> {
+    let left = side == Side::Left;
+    let (left_role, right_role, priority) = match rest {
+        "腕" => (BoneRole::LeftUpperArm, BoneRole::RightUpperArm, 2),
+        "ひじ" => (BoneRole::LeftForeArm, BoneRole::RightForeArm, 2),
+        "手首" => (BoneRole::LeftHand, BoneRole::RightHand, 2),
+        "足" => (BoneRole::LeftThigh, BoneRole::RightThigh, 2),
+        "足d" => (BoneRole::LeftThigh, BoneRole::RightThigh, 3),
+        "ひざ" => (BoneRole::LeftShin, BoneRole::RightShin, 2),
+        "ひざd" => (BoneRole::LeftShin, BoneRole::RightShin, 3),
+        "足首" => (BoneRole::LeftFoot, BoneRole::RightFoot, 2),
+        "足首d" => (BoneRole::LeftFoot, BoneRole::RightFoot, 3),
+        _ => return None,
+    };
+    Some((if left { left_role } else { right_role }, priority))
+}
+
+/// Rigify deform spine segments:
+/// `DEF-spine` (hips), `.001`/`.002` (spine), `.003` (chest),
+/// `.004` (neck), `.005`/`.006` (head).
+fn rigify_spine_role(name: &str) -> Option<BoneRole> {
+    let rest = name.strip_prefix("spine")?;
+    if rest.is_empty() {
+        return Some(BoneRole::Hips);
+    }
+    if !rest.chars().all(|character| character.is_ascii_digit()) {
+        return None;
+    }
+    match rest.parse::<u32>().ok()? {
+        1 | 2 => Some(BoneRole::Spine),
+        3 => Some(BoneRole::Chest),
+        4 => Some(BoneRole::Neck),
+        5 | 6 => Some(BoneRole::Head),
+        _ => None,
+    }
+}
+
+/// Lower-cases, folds full-width ASCII, keeps Unicode alphanumerics and
+/// removes exporter prefixes.
+///
+/// Returns whether the node carried a Rigify `DEF-` / `DEF_` prefix. `ORG-`
+/// and `MCH-` prefixes are intentionally left in place so those controls never
+/// match deform roles. Only `DEF-`/`DEF_` on the original name counts, so a
+/// word like "default" cannot lose its prefix accidentally.
+fn normalized_name(raw: &str) -> (bool, String) {
     let lower = raw.to_lowercase();
     let tail = lower.rsplit([':', '|']).next().unwrap_or(&lower);
-    let mut name: String = tail
+    let mut folded = String::with_capacity(tail.len());
+    for character in tail.chars() {
+        let mapped = match character {
+            '\u{FF01}'..='\u{FF5E}' => {
+                char::from_u32(character as u32 - 0xFEE0).unwrap_or(character)
+            }
+            '\u{3000}' => ' ',
+            _ => character,
+        };
+        for lowered in mapped.to_lowercase() {
+            folded.push(lowered);
+        }
+    }
+    let trimmed = folded.trim();
+    let (is_def, rest) = if let Some(rest) = trimmed
+        .strip_prefix("def-")
+        .or_else(|| trimmed.strip_prefix("def_"))
+    {
+        (true, rest)
+    } else {
+        (false, trimmed)
+    };
+    let mut name: String = rest
         .chars()
-        .filter(|character| character.is_ascii_alphanumeric())
+        .filter(|character| character.is_alphanumeric())
         .collect();
     loop {
         let trimmed = ["mixamorig", "armature", "character"]
@@ -262,7 +367,7 @@ fn normalize(raw: &str) -> String {
             _ => break,
         }
     }
-    name
+    (is_def, name)
 }
 
 #[cfg(test)]
@@ -318,5 +423,134 @@ mod tests {
                 BoneRole::RightShin
             ]
         );
+    }
+
+    #[test]
+    fn recognises_mmd_japanese_names_and_prefers_d_bones() {
+        assert_eq!(classify_bone("腰"), Some(BoneRole::Hips));
+        assert_eq!(classify_bone("上半身"), Some(BoneRole::Spine));
+        assert_eq!(classify_bone("上半身2"), Some(BoneRole::Chest));
+        assert_eq!(classify_bone("首"), Some(BoneRole::Neck));
+        assert_eq!(classify_bone("頭"), Some(BoneRole::Head));
+        assert_eq!(classify_bone("腕.L"), Some(BoneRole::LeftUpperArm));
+        assert_eq!(classify_bone("腕.R"), Some(BoneRole::RightUpperArm));
+        assert_eq!(classify_bone("ひじ.L"), Some(BoneRole::LeftForeArm));
+        assert_eq!(classify_bone("ひじ.R"), Some(BoneRole::RightForeArm));
+        assert_eq!(classify_bone("手首.L"), Some(BoneRole::LeftHand));
+        assert_eq!(classify_bone("手首.R"), Some(BoneRole::RightHand));
+        assert_eq!(classify_bone("足.L"), Some(BoneRole::LeftThigh));
+        assert_eq!(classify_bone("足.R"), Some(BoneRole::RightThigh));
+        assert_eq!(classify_bone("ひざ.L"), Some(BoneRole::LeftShin));
+        assert_eq!(classify_bone("ひざ.R"), Some(BoneRole::RightShin));
+        assert_eq!(classify_bone("足首.L"), Some(BoneRole::LeftFoot));
+        assert_eq!(classify_bone("足首.R"), Some(BoneRole::RightFoot));
+
+        assert_eq!(classify_bone("足D.L"), Some(BoneRole::LeftThigh));
+        assert_eq!(classify_bone("足D.R"), Some(BoneRole::RightThigh));
+        assert_eq!(classify_bone("ひざD.L"), Some(BoneRole::LeftShin));
+        assert_eq!(classify_bone("ひざD.R"), Some(BoneRole::RightShin));
+        assert_eq!(classify_bone("足首D.L"), Some(BoneRole::LeftFoot));
+        assert_eq!(classify_bone("足首D.R"), Some(BoneRole::RightFoot));
+
+        for (control, deform) in [
+            ("足.L", "足D.L"),
+            ("ひざ.R", "ひざD.R"),
+            ("足首.L", "足首D.L"),
+        ] {
+            let control = classify_bone_match(control).expect("control bone");
+            let deform = classify_bone_match(deform).expect("deform bone");
+            assert_eq!(control.role, deform.role);
+            assert!(deform.priority > control.priority);
+        }
+    }
+
+    #[test]
+    fn mmd_segments_and_helpers_are_not_collapsed() {
+        assert_eq!(classify_bone("上半身1"), None);
+        assert_eq!(classify_bone("上半身2"), Some(BoneRole::Chest));
+        assert_eq!(classify_bone("上半身"), Some(BoneRole::Spine));
+        assert_eq!(classify_bone("上半身２"), Some(BoneRole::Chest));
+        assert_eq!(classify_bone("足２.L"), None);
+
+        for helper in [
+            "_shadow_足D.L",
+            "_dummy_足D.L",
+            "_shadow_ひざD.L",
+            "_dummy_ひざD.L",
+            "足2.L",
+            "ひざ2.L",
+            "ひざ補助.L",
+            "足首補助.L",
+            "足IK親.L",
+            "足ＩＫ.L",
+            "つま先ＩＫ.L",
+            "腕捩.L",
+            "腕捩3.L",
+            "手捩.L",
+            "腕補助.L",
+            "ひじ補助.L",
+            "ひじ補助2.L",
+            "手首補助.L",
+            "腰キャンセル.L",
+            "ダミー.L",
+            "袖_12_1.L",
+            "裙_3_0.L",
+            "操作中心",
+            "全ての親",
+        ] {
+            assert_eq!(classify_bone(helper), None, "{helper} must be ignored");
+        }
+    }
+
+    #[test]
+    fn recognises_rigify_def_names_and_ignores_controls() {
+        assert_eq!(classify_bone("DEF-spine"), Some(BoneRole::Hips));
+        assert_eq!(classify_bone("DEF-spine.001"), Some(BoneRole::Spine));
+        assert_eq!(classify_bone("DEF-spine.002"), Some(BoneRole::Spine));
+        assert_eq!(classify_bone("DEF-spine.003"), Some(BoneRole::Chest));
+        assert_eq!(classify_bone("DEF-spine.004"), Some(BoneRole::Neck));
+        assert_eq!(classify_bone("DEF-spine.005"), Some(BoneRole::Head));
+        assert_eq!(classify_bone("DEF-spine.006"), Some(BoneRole::Head));
+        assert_eq!(
+            classify_bone("DEF_upper_arm.L"),
+            Some(BoneRole::LeftUpperArm)
+        );
+        assert_eq!(
+            classify_bone("DEF-upper_arm.R"),
+            Some(BoneRole::RightUpperArm)
+        );
+        assert_eq!(classify_bone("DEF-forearm.L"), Some(BoneRole::LeftForeArm));
+        assert_eq!(classify_bone("DEF-forearm.R"), Some(BoneRole::RightForeArm));
+        assert_eq!(classify_bone("DEF-hand.L"), Some(BoneRole::LeftHand));
+        assert_eq!(classify_bone("DEF-hand.R"), Some(BoneRole::RightHand));
+        assert_eq!(classify_bone("DEF-thigh.L"), Some(BoneRole::LeftThigh));
+        assert_eq!(classify_bone("DEF-thigh.R"), Some(BoneRole::RightThigh));
+        assert_eq!(classify_bone("DEF-shin.L"), Some(BoneRole::LeftShin));
+        assert_eq!(classify_bone("DEF-shin.R"), Some(BoneRole::RightShin));
+        assert_eq!(classify_bone("DEF-foot.L"), Some(BoneRole::LeftFoot));
+        assert_eq!(classify_bone("DEF-foot.R"), Some(BoneRole::RightFoot));
+        assert_eq!(classify_bone("DEF-toe.L"), None);
+        assert_eq!(classify_bone("DEF-shoulder.L"), None);
+        assert_eq!(
+            classify_bone("ＤＥＦ－ｔｈｉｇｈ．Ｌ"),
+            Some(BoneRole::LeftThigh)
+        );
+
+        // Control bones and helpers must not match deform roles.
+        for control in [
+            "ORG-thigh.L",
+            "ORG-spine",
+            "ORG-spine.003",
+            "ORG-shoulder.L",
+            "ORG-upper_arm.L",
+            "MCH-foot_fk.L",
+            "MCH-thigh_ik.L",
+            "MCH-spine.003",
+            "MCH-torso.parent",
+            "spine_fk",
+            "tweak_spine",
+        ] {
+            assert_eq!(classify_bone(control), None, "{control} must be ignored");
+        }
     }
 }

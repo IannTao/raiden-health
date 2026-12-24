@@ -3,7 +3,8 @@ use std::path::Path;
 
 use raiden_avatar::synthetic::{BLENDER_BONES, MIXAMO_BONES, glb_with_nodes, minimal_glb};
 use raiden_avatar::{
-    AvatarError, AvatarLoadStatus, AvatarLoader, GlbAvatarLoader, REQUIRED_BONES, validate_glb,
+    AvatarError, AvatarLoadStatus, AvatarLoader, BoneRole, GlbAvatarLoader, REQUIRED_BONES,
+    validate_glb,
 };
 use tempfile::tempdir;
 
@@ -271,6 +272,104 @@ fn a_valid_blender_style_character_loads_without_fallback() {
             .node_name(raiden_avatar::BoneRole::RightShin),
         Some("shin.R")
     );
+}
+
+#[test]
+fn a_valid_mmd_style_character_loads_without_fallback() {
+    let directory = tempdir().unwrap();
+    let path = directory.path().join("yixuan-like.glb");
+    write(
+        &path,
+        &glb_with_nodes(&[
+            "腰",
+            "上半身",
+            "上半身1",
+            "上半身2",
+            "首",
+            "頭",
+            "足.L",
+            "足D.L",
+            "ひざ.L",
+            "ひざD.L",
+            "足首.L",
+            "足首D.L",
+            "足.R",
+            "足D.R",
+            "ひざ.R",
+            "ひざD.R",
+            "足首.R",
+            "足首D.R",
+            "_shadow_足D.L",
+            "腕捩.L",
+            "腰キャンセル.L",
+        ]),
+    );
+
+    let outcome = GlbAvatarLoader::new().load(&path);
+
+    assert_eq!(
+        outcome.status,
+        AvatarLoadStatus::External {
+            name: "yixuan-like.glb".to_string()
+        }
+    );
+    let skeleton = outcome.avatar.skeleton();
+    assert_eq!(skeleton.node_name(BoneRole::Hips), Some("腰"));
+    assert_eq!(skeleton.node_name(BoneRole::Spine), Some("上半身"));
+    assert_eq!(skeleton.node_name(BoneRole::Chest), Some("上半身2"));
+    assert_eq!(skeleton.node_name(BoneRole::LeftThigh), Some("足D.L"));
+    assert_eq!(skeleton.node_name(BoneRole::LeftShin), Some("ひざD.L"));
+    assert_eq!(skeleton.node_name(BoneRole::LeftFoot), Some("足首D.L"));
+    assert_eq!(skeleton.node_name(BoneRole::RightThigh), Some("足D.R"));
+    assert_eq!(skeleton.node_name(BoneRole::RightShin), Some("ひざD.R"));
+    assert_eq!(skeleton.node_name(BoneRole::RightFoot), Some("足首D.R"));
+}
+
+#[test]
+fn a_valid_rigify_style_character_loads_without_fallback() {
+    let directory = tempdir().unwrap();
+    let path = directory.path().join("rigify.glb");
+    write(
+        &path,
+        &glb_with_nodes(&[
+            "Root",
+            "hips",
+            "chest",
+            "head",
+            "neck",
+            "ORG-thigh.L",
+            "MCH-foot_fk.L",
+            "DEF-spine",
+            "DEF-spine.001",
+            "DEF-spine.002",
+            "DEF-spine.003",
+            "DEF-spine.004",
+            "DEF-spine.005",
+            "DEF-spine.006",
+            "DEF-upper_arm.L",
+            "DEF-forearm.L",
+            "DEF-hand.L",
+            "DEF-upper_arm.R",
+            "DEF-forearm.R",
+            "DEF-hand.R",
+            "DEF-thigh.L",
+            "DEF-shin.L",
+            "DEF-foot.L",
+            "DEF-thigh.R",
+            "DEF-shin.R",
+            "DEF-foot.R",
+        ]),
+    );
+
+    let outcome = GlbAvatarLoader::new().load(&path);
+
+    assert!(!outcome.status.is_fallback());
+    let skeleton = outcome.avatar.skeleton();
+    assert_eq!(skeleton.node_name(BoneRole::Hips), Some("DEF-spine"));
+    assert_eq!(skeleton.node_name(BoneRole::Spine), Some("DEF-spine.001"));
+    assert_eq!(skeleton.node_name(BoneRole::Chest), Some("DEF-spine.003"));
+    assert_eq!(skeleton.node_name(BoneRole::LeftThigh), Some("DEF-thigh.L"));
+    assert_eq!(skeleton.node_name(BoneRole::RightShin), Some("DEF-shin.R"));
 }
 
 #[test]
