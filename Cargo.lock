@@ -1061,6 +1061,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "bevy_hoyo_npr"
+version = "0.1.0"
+source = "git+https://github.com/Hoyo-Dev/bevy-hoyo-npr?tag=v0.1.0#7a166134b2b8dd4f26ae0afc94847a8c46956dba"
+dependencies = [
+ "bevy",
+]
+
+[[package]]
 name = "bevy_image"
 version = "0.20.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -5173,6 +5181,7 @@ name = "raiden-app"
 version = "0.1.0"
 dependencies = [
  "bevy",
+ "bevy_hoyo_npr",
  "chrono",
  "crossbeam-channel",
  "image",

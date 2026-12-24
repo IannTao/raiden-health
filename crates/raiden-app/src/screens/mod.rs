@@ -17,7 +17,7 @@ mod shell;
 mod station_check;
 mod summary;
 mod transition;
-mod workout_companion;
+pub(crate) mod workout_companion;
 mod workout_preview;
 
 /// Top-level UI screens. `Home`, `Plan`, `History` and `Settings` share the

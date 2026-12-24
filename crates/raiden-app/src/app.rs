@@ -1,7 +1,9 @@
 use bevy::asset::AssetPlugin;
 use bevy::prelude::*;
+use bevy_hoyo_npr::AnimeCharacterPlugin;
 use raiden_store::{LoadStatus, SessionStore};
 
+use crate::avatar::npr::{GLOBAL_AMBIENT_BRIGHTNESS, GLOBAL_AMBIENT_COLOR};
 use crate::avatar::{AvatarAssetCache, AvatarPlugin, AvatarState};
 use crate::history::{self, SummaryState, TrainingHistoryResource};
 use crate::plan_state::{self, PlanLibraryResource};
@@ -85,6 +87,15 @@ pub fn run() {
                 ..default()
             }),
     );
+    app.insert_resource(GlobalAmbientLight {
+        color: Color::srgb(
+            GLOBAL_AMBIENT_COLOR[0],
+            GLOBAL_AMBIENT_COLOR[1],
+            GLOBAL_AMBIENT_COLOR[2],
+        ),
+        brightness: GLOBAL_AMBIENT_BRIGHTNESS,
+        ..default()
+    });
 
     // Load after the default plugins install the tracing subscriber so the
     // restore/fallback reason is visible in the log.
@@ -108,6 +119,7 @@ pub fn run() {
         .add_plugins((
             RaidenUiPlugin,
             AvatarPlugin,
+            AnimeCharacterPlugin,
             crate::pose::PosePlugin,
             crate::workout::WorkoutPlugin,
             crate::beat::BeatSoundPlugin,

@@ -8,6 +8,7 @@
 pub mod assets;
 pub mod camera;
 pub mod demo;
+pub mod npr;
 pub mod picker;
 pub mod rig;
 
@@ -360,6 +361,7 @@ pub struct AvatarPlugin;
 impl Plugin for AvatarPlugin {
     fn build(&self, app: &mut App) {
         camera::plugin(app);
+        npr::plugin(app);
         app.init_resource::<AvatarState>()
             .init_resource::<AvatarChoice>()
             .init_resource::<AvatarRequests>()
@@ -563,7 +565,7 @@ fn spawn_stage(
 ) {
     commands.spawn((
         DirectionalLight {
-            illuminance: 8_500.0,
+            illuminance: npr::STAGE_KEY_LUX,
             shadow_maps_enabled: false,
             ..default()
         },
@@ -573,7 +575,7 @@ fn spawn_stage(
     ));
     commands.spawn((
         DirectionalLight {
-            illuminance: 2_400.0,
+            illuminance: npr::STAGE_FILL_LUX,
             color: Color::srgb(0.66, 0.78, 1.0),
             shadow_maps_enabled: false,
             ..default()

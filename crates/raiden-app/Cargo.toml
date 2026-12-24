@@ -16,6 +16,7 @@ path = "src/main.rs"
 
 [dependencies]
 bevy = { workspace = true }
+bevy_hoyo_npr = { workspace = true }
 raiden-domain = { workspace = true }
 raiden-store = { workspace = true }
 raiden-avatar = { workspace = true }
