@@ -79,7 +79,10 @@ driver 610.88），Rust stable（本地 cargo 1.100.1），`raiden-app` debug �
 - `cargo deny --locked --all-features check`：`advisories ok, bans ok, licenses ok, sources ok`。
 - `cargo machete`：无未使用依赖。
 - `copy_audit`（workspace 测试内）：通过，无新增绝对/医疗措辞。
-- CI：PR 链接与两轮（`push` / `pull_request`）run ID 见下节，结果待 CI 完成后补记。
+- CI：PR <https://github.com/IannTao/raiden-health/pull/79>。`push` 运行
+  `51621932652` 与 `pull_request` 运行 `51621972355` 均为 Windows CI 全绿
+  （fmt / clippy / test / deny / machete）；本记录更新后的最终提交再次触发同一对
+  `push` / `pull_request` 运行，结果见 PR checks。
 
 ## 5. GUI 短冒烟（每次约 9–17 秒后截图并结束进程，≤20 秒）
 
