@@ -56,9 +56,9 @@ multiple-versions = "warn"
 wildcards = "allow"
 
 [sources]
-# crates.io plus the single pinned git dependency `bevy_hoyo_npr v0.1.0`
-# (tag v0.1.0, commit 7a16613) until it is published to crates.io. No other
-# git source is allowed.
+# crates.io plus the single pinned git dependency `bevy_hoyo_npr` (branch main,
+# commit ffb80e7) until it is published to crates.io. No other git source is
+# allowed.
 unknown-registry = "deny"
 unknown-git = "deny"
 allow-registry = ["https://github.com/rust-lang/crates.io-index"]

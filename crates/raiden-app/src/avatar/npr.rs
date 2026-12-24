@@ -13,9 +13,11 @@
 //!   source materials are classified as `Body`, not `Face`;
 //! - every adapted mesh gets `AnimeOutline` + `AnimeOutlineSettings`.
 //!
-//! The library's `_SMOOTH_NORMAL` generation and missing optional-slot
-//! fallbacks still run at runtime, so meshes without authored NPR attributes
-//! remain renderable. None of these decisions can panic on a user model.
+//! The library runs `_SMOOTH_NORMAL` generation itself at runtime (and
+//! requeues outline pipelines when the vertex layout changes), and missing
+//! optional-slot fallbacks still run at runtime, so meshes without authored
+//! NPR attributes remain renderable. None of these decisions can panic on a
+//! user model.
 
 use std::collections::HashMap;
 
@@ -26,7 +28,7 @@ use bevy::prelude::*;
 use bevy::render::render_resource::{Extent3d, TextureDimension, TextureFormat};
 use bevy_hoyo_npr::{
     AnimeAlphaMode, AnimeCharacterMaterial, AnimeMaterialConfig, AnimeMaterialKind, AnimeOutline,
-    AnimeOutlineSettings, AnimePreset, PackedMapBRole, apply_smooth_normals,
+    AnimeOutlineSettings, AnimePreset, PackedMapBRole,
 };
 
 use crate::screens::workout_companion::CompanionStage;
@@ -340,30 +342,20 @@ fn adapt_avatar_meshes_to_npr(
     meshes_query: Query<
         (
             Entity,
-            &Mesh3d,
             &MeshMaterial3d<StandardMaterial>,
             Option<&GltfMaterialName>,
         ),
         (Without<DemoStage>, Without<CompanionStage>),
     >,
     source_materials: Res<Assets<StandardMaterial>>,
-    mut mesh_assets: ResMut<Assets<Mesh>>,
     mut images: ResMut<Assets<Image>>,
     mut npr_materials: ResMut<Assets<AnimeCharacterMaterial>>,
     mut library: ResMut<NprMaterialLibrary>,
 ) {
-    for (entity, mesh3d, material, material_name) in &meshes_query {
+    for (entity, material, material_name) in &meshes_query {
         let Some(source) = source_materials.get(&material.0) else {
             continue;
         };
-        // Prepare `_SMOOTH_NORMAL` before the mesh ever enters the outline
-        // phase. Adding it lazily in the same frame the outline pipeline is
-        // first specialized changes the interleaved vertex stride after the
-        // pipeline was cached, which can draw garbage vertices.
-        if let Some(mut mesh) = mesh_assets.get_mut(&mesh3d.0) {
-            let asset = format!("raiden-health-avatar-mesh:{:?}", mesh3d.0.id());
-            let _ = apply_smooth_normals(&mut mesh, &asset, None);
-        }
         let handle = library.material_for(
             &mut images,
             &mut npr_materials,

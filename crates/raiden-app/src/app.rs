@@ -1,6 +1,7 @@
 use bevy::asset::AssetPlugin;
+use bevy::gltf::GltfPlugin;
 use bevy::prelude::*;
-use bevy_hoyo_npr::AnimeCharacterPlugin;
+use bevy_hoyo_npr::{AnimeCharacterPlugin, SMOOTH_NORMAL_ATTRIBUTE_NAME, smooth_normal_attribute};
 use raiden_store::{LoadStatus, SessionStore};
 
 use crate::avatar::npr::{GLOBAL_AMBIENT_BRIGHTNESS, GLOBAL_AMBIENT_COLOR};
@@ -73,6 +74,17 @@ pub fn run() {
     let mut app = App::new();
     app.add_plugins(
         DefaultPlugins
+            .set(
+                GltfPlugin::default()
+                    .add_custom_vertex_attribute(
+                        SMOOTH_NORMAL_ATTRIBUTE_NAME,
+                        smooth_normal_attribute(),
+                    )
+                    // gltf-json strips one leading underscore from custom
+                    // semantics, so register both the glTF spelling and the
+                    // stripped lookup key.
+                    .add_custom_vertex_attribute("SMOOTH_NORMAL", smooth_normal_attribute()),
+            )
             .set(WindowPlugin {
                 primary_window: Some(Window {
                     title: "Raiden Health · 居家力量跟练".to_string(),
@@ -119,7 +131,7 @@ pub fn run() {
         .add_plugins((
             RaidenUiPlugin,
             AvatarPlugin,
-            AnimeCharacterPlugin,
+            AnimeCharacterPlugin::without_gltf_loader_override(),
             crate::pose::PosePlugin,
             crate::workout::WorkoutPlugin,
             crate::beat::BeatSoundPlugin,

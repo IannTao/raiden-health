@@ -1063,7 +1063,7 @@ dependencies = [
 [[package]]
 name = "bevy_hoyo_npr"
 version = "0.1.0"
-source = "git+https://github.com/Hoyo-Dev/bevy-hoyo-npr?tag=v0.1.0#7a166134b2b8dd4f26ae0afc94847a8c46956dba"
+source = "git+https://github.com/Hoyo-Dev/bevy-hoyo-npr?branch=main#ffb80e77095c8fc34564ac565a5a60b976097d82"
 dependencies = [
  "bevy",
 ]
