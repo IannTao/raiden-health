@@ -243,6 +243,28 @@ fn an_external_zero_accessor_fixture_loads_without_fallback() {
     );
 }
 
+#[test]
+fn an_external_missing_skin_fixture_is_auto_bound_without_fallback() {
+    let directory = tempdir().unwrap();
+    let path = directory.path().join("missing-skin.glb");
+    let source = raiden_avatar::synthetic::glb_with_missing_skin();
+    write(&path, &source);
+    let loader = GlbAvatarLoader::new();
+
+    let outcome = loader.load(&path);
+
+    assert_eq!(
+        outcome.status,
+        AvatarLoadStatus::External {
+            name: "missing-skin.glb".to_string()
+        }
+    );
+    assert_ne!(outcome.avatar.bytes(), source.as_slice());
+    let json = glb_json(outcome.avatar.bytes());
+    assert_eq!(json["nodes"][0]["skin"], 0);
+    assert!((outcome.avatar.rest_min_y() - (-0.25)).abs() < 1e-5);
+}
+
 fn glb_json(bytes: &[u8]) -> serde_json::Value {
     let json_len = u32::from_le_bytes(bytes[12..16].try_into().unwrap()) as usize;
     serde_json::from_slice(&bytes[20..20 + json_len]).expect("fixture JSON")

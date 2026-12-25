@@ -30,6 +30,9 @@ pub enum AvatarError {
     NoMesh,
     /// Humanoid bones required by the squat are absent.
     MissingBones(Vec<BoneRole>),
+    /// Mesh primitives carry skin weights, but their nodes lack a usable skin
+    /// binding that Bevy can safely render with.
+    UnskinnedMesh(Vec<String>),
 }
 
 impl AvatarError {
@@ -55,6 +58,24 @@ impl AvatarError {
                 let labels: Vec<&str> = missing.iter().map(|role| role.label()).collect();
                 format!("模型骨骼不匹配，缺少：{}。", labels.join("、"))
             }
+            Self::UnskinnedMesh(nodes) => {
+                let shown: Vec<&str> = nodes.iter().take(3).map(String::as_str).collect();
+                let rest = nodes.len().saturating_sub(shown.len());
+                let suffix = if rest > 0 {
+                    format!(" 等 {} 个网格", nodes.len())
+                } else {
+                    String::new()
+                };
+                format!(
+                    "模型网格缺少蒙皮绑定（node.skin）：{}{}。请使用完整蒙皮导出的模型。",
+                    if shown.is_empty() {
+                        "未命名网格".to_string()
+                    } else {
+                        shown.join("、")
+                    },
+                    suffix
+                )
+            }
         }
     }
 
@@ -71,6 +92,7 @@ impl AvatarError {
             Self::NoScene => "no_scene",
             Self::NoMesh => "no_mesh",
             Self::MissingBones(_) => "missing_bones",
+            Self::UnskinnedMesh(_) => "unskinned_mesh",
         }
     }
 }
