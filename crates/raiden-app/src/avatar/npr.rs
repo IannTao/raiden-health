@@ -31,6 +31,7 @@ use bevy_hoyo_npr::{
     AnimeOutlineSettings, AnimePreset, PackedMapBRole,
 };
 
+use crate::screens::settings_avatar_preview::AvatarPreviewStage;
 use crate::screens::workout_companion::CompanionStage;
 
 use super::DemoStage;
@@ -345,7 +346,11 @@ fn adapt_avatar_meshes_to_npr(
             &MeshMaterial3d<StandardMaterial>,
             Option<&GltfMaterialName>,
         ),
-        (Without<DemoStage>, Without<CompanionStage>),
+        (
+            Without<DemoStage>,
+            Without<CompanionStage>,
+            Without<AvatarPreviewStage>,
+        ),
     >,
     source_materials: Res<Assets<StandardMaterial>>,
     mut images: ResMut<Assets<Image>>,

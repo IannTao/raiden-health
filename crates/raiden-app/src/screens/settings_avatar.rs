@@ -20,6 +20,10 @@ use raiden_store::MAX_CACHED_AVATARS;
 
 use crate::avatar::{AvatarPicker, AvatarState, request_local_avatar};
 use crate::screens::Screen;
+use crate::screens::settings_avatar_preview::{
+    self, AvatarPreviewNoticeText, AvatarPreviewPlaceholder, AvatarPreviewState,
+    AvatarPreviewStatusText, AvatarPreviewToggleLabel, AvatarPreviewViewport,
+};
 use crate::session::{AppSession, SaveStatus, SessionStoreResource, persist};
 use crate::{theme, ui};
 
@@ -335,24 +339,51 @@ pub fn spawn(parent: &mut ChildSpawnerCommands<'_>, session: &AppSession) {
     let status = current_role_status(session, &loader);
     let cache = session.avatar_cache();
 
-    parent.spawn(section_title("当前角色"));
-    parent.spawn(current_role_card(status));
+    parent.spawn(section_title("当前角色与实时预览"));
     parent
         .spawn(Node {
             width: percent(100),
             flex_direction: FlexDirection::Row,
             flex_wrap: FlexWrap::Wrap,
-            column_gap: px(8),
-            row_gap: px(8),
+            align_items: AlignItems::FlexStart,
+            column_gap: px(16),
+            row_gap: px(16),
             ..default()
         })
         .with_children(|row| {
-            row.spawn(pick_button());
-            row.spawn(restore_button());
+            row.spawn(Node {
+                flex_grow: 1.0,
+                flex_basis: px(320),
+                min_width: px(300),
+                flex_direction: FlexDirection::Column,
+                row_gap: px(10),
+                ..default()
+            })
+            .with_children(|left| {
+                left.spawn(current_role_card(status));
+                left.spawn(Node {
+                    width: percent(100),
+                    flex_direction: FlexDirection::Row,
+                    flex_wrap: FlexWrap::Wrap,
+                    column_gap: px(8),
+                    row_gap: px(8),
+                    ..default()
+                })
+                .with_children(|buttons| {
+                    buttons.spawn(pick_button());
+                    buttons.spawn(restore_button());
+                });
+                left.spawn((
+                    ui::paragraph(SELECT_HINT, 13.0, theme::TEXT_FAINT),
+                    AvatarNoticeText,
+                ));
+            });
+            row.spawn(preview_card());
         });
-    parent.spawn((
-        ui::text(SELECT_HINT, 13.0, theme::TEXT_FAINT),
-        AvatarNoticeText,
+    parent.spawn(ui::paragraph(
+        settings_avatar_preview::PREVIEW_HINT,
+        13.0,
+        theme::TEXT_FAINT,
     ));
 
     parent.spawn(section_title("角色缓存管理"));
@@ -379,6 +410,115 @@ pub fn spawn(parent: &mut ChildSpawnerCommands<'_>, session: &AppSession) {
     for index in 0..MAX_CACHED_AVATARS {
         spawn_cache_row(parent, index, cache.get(index));
     }
+}
+
+fn preview_card() -> impl Bundle {
+    (
+        Node {
+            flex_grow: 1.0,
+            flex_basis: px(320),
+            min_width: px(320),
+            flex_direction: FlexDirection::Column,
+            row_gap: px(8),
+            padding: UiRect::all(px(12)),
+            border: UiRect::all(px(1)),
+            border_radius: BorderRadius::all(px(16)),
+            ..default()
+        },
+        BackgroundColor(theme::SURFACE_ALT),
+        BorderColor::all(theme::SURFACE_BORDER),
+        children![
+            (
+                Node {
+                    width: percent(100),
+                    flex_direction: FlexDirection::Row,
+                    justify_content: JustifyContent::SpaceBetween,
+                    align_items: AlignItems::Center,
+                    column_gap: px(8),
+                    ..default()
+                },
+                children![
+                    ui::text(
+                        settings_avatar_preview::PREVIEW_TITLE,
+                        16.0,
+                        theme::TEXT_PRIMARY
+                    ),
+                    preview_toggle_button(),
+                ],
+            ),
+            (
+                Node {
+                    width: percent(100),
+                    height: px(280),
+                    position_type: PositionType::Relative,
+                    padding: UiRect::all(px(4)),
+                    border_radius: BorderRadius::all(px(12)),
+                    overflow: Overflow::clip(),
+                    ..default()
+                },
+                BackgroundColor(Color::srgb(0.02, 0.025, 0.03)),
+                children![
+                    (
+                        Node {
+                            width: percent(100),
+                            height: percent(100),
+                            ..default()
+                        },
+                        AvatarPreviewViewport,
+                    ),
+                    (
+                        Node {
+                            position_type: PositionType::Absolute,
+                            left: px(0),
+                            top: px(0),
+                            width: percent(100),
+                            height: percent(100),
+                            justify_content: JustifyContent::Center,
+                            align_items: AlignItems::Center,
+                            ..default()
+                        },
+                        children![(
+                            ui::text(
+                                settings_avatar_preview::PREVIEW_PLACEHOLDER_PREPARING,
+                                14.0,
+                                theme::TEXT_MUTED
+                            ),
+                            AvatarPreviewPlaceholder,
+                        )],
+                    ),
+                ],
+            ),
+            (
+                ui::text(
+                    settings_avatar_preview::PREVIEW_STATUS_BUILTIN,
+                    13.0,
+                    theme::TEXT_MUTED
+                ),
+                AvatarPreviewStatusText,
+            ),
+            (
+                ui::paragraph("", 13.0, theme::WARNING),
+                AvatarPreviewNoticeText,
+            ),
+        ],
+    )
+}
+
+fn preview_toggle_button() -> impl Bundle {
+    (
+        ui::button_marked(
+            settings_avatar_preview::PREVIEW_LABEL_TO_REST,
+            13.0,
+            ui::ButtonPalette::secondary(),
+            px(148),
+            AvatarPreviewToggleLabel,
+        ),
+        observe(
+            |_: On<PointerClick>, mut preview: ResMut<AvatarPreviewState>| {
+                preview.toggle_action();
+            },
+        ),
+    )
 }
 
 fn section_title(label: &'static str) -> impl Bundle {

@@ -11,6 +11,7 @@ mod rest;
 mod safety_gate;
 mod settings;
 mod settings_avatar;
+pub(crate) mod settings_avatar_preview;
 mod settings_camera;
 mod settings_data;
 mod settings_voice;
@@ -216,6 +217,7 @@ pub fn plugin(app: &mut App) {
     history::plugin(app);
     settings::plugin(app);
     settings_avatar::plugin(app);
+    settings_avatar_preview::plugin(app);
     settings_camera::plugin(app);
     settings_data::plugin(app);
     settings_voice::plugin(app);
