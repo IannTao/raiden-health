@@ -21,7 +21,7 @@ use crate::history::{
 use crate::screens::Screen;
 use crate::session::SessionStoreResource;
 use crate::workout::WorkoutState;
-use crate::{font, theme, ui};
+use crate::{font, scroll, theme, ui};
 
 #[derive(Component)]
 struct SummaryBody;
@@ -173,6 +173,7 @@ fn setup(
                     ));
                 });
             });
+            scroll::spawn_scrollbar(root);
         });
 }
 

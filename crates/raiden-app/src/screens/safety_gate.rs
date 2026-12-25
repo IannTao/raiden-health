@@ -8,7 +8,7 @@ use crate::screens::Screen;
 use crate::session::{
     AppSession, SaveStatus, SessionStoreResource, initial_screen, persist, screen_after_gate,
 };
-use crate::{theme, ui};
+use crate::{scroll, theme, ui};
 
 #[derive(Component)]
 struct GateToggleButton;
@@ -55,7 +55,7 @@ fn setup(
 
     commands
         .spawn((
-            ui::screen_root(),
+            ui::scrollable_screen_root(),
             BackgroundColor(theme::BACKGROUND),
             DespawnOnExit(Screen::SafetyGate),
         ))
@@ -191,6 +191,7 @@ fn setup(
                     TextLayout::justify(Justify::Center),
                 ));
             });
+            scroll::spawn_scrollbar(root);
         });
 }
 

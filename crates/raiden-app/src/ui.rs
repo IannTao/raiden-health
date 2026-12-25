@@ -1,10 +1,10 @@
-use bevy::input::mouse::{AccumulatedMouseScroll, MouseScrollUnit};
 use bevy::picking::Pickable;
 use bevy::picking::hover::Hovered;
 use bevy::prelude::*;
 use bevy::ui::{InteractionDisabled, Pressed, ScrollPosition};
 use bevy::ui_widgets::Button;
 
+use crate::scroll;
 use crate::{font, theme};
 
 /// Visual palette for one button. Stored on the entity so a single system can
@@ -178,11 +178,12 @@ pub fn divider() -> impl Bundle {
     )
 }
 
-/// Full-screen root used by every screen.
+/// Full-screen root used by every screen. Centers its content; only use this
+/// when the content fits or the screen itself manages its scroll area.
 pub fn screen_root() -> Node {
     Node {
-        width: percent(100),
-        height: percent(100),
+        width: vw(100),
+        height: vh(100),
         flex_direction: FlexDirection::Column,
         align_items: AlignItems::Center,
         justify_content: JustifyContent::Center,
@@ -191,17 +192,29 @@ pub fn screen_root() -> Node {
     }
 }
 
-/// Marks a root whose content may be taller than the window.
-#[derive(Component)]
-pub struct ScrollableRoot;
+/// Full-screen frame with a top-aligned, height-constrained content column.
+/// Pages that keep a fixed header (and mute button) or a fixed 3D viewport use
+/// this so their inner scroll areas never push key controls off screen.
+pub fn frame_screen_root() -> Node {
+    Node {
+        width: vw(100),
+        height: vh(100),
+        flex_direction: FlexDirection::Column,
+        align_items: AlignItems::Center,
+        justify_content: JustifyContent::FlexStart,
+        padding: UiRect::all(px(24)),
+        ..default()
+    }
+}
 
 /// A full-screen root that starts at the top and scrolls with the mouse wheel
-/// when its content is taller than the window.
+/// when its content is taller than the window. Call
+/// `scroll::spawn_scrollbar(root)` after spawning its children.
 pub fn scrollable_screen_root() -> impl Bundle {
     (
         Node {
-            width: percent(100),
-            height: percent(100),
+            width: vw(100),
+            height: vh(100),
             flex_direction: FlexDirection::Column,
             align_items: AlignItems::Center,
             justify_content: JustifyContent::FlexStart,
@@ -210,28 +223,13 @@ pub fn scrollable_screen_root() -> impl Bundle {
             ..default()
         },
         ScrollPosition::default(),
-        ScrollableRoot,
+        scroll::ScrollRegion,
     )
 }
 
 pub fn plugin(app: &mut App) {
-    app.add_systems(Update, (update_button_appearance, scroll_pages));
-}
-
-fn scroll_pages(
-    scroll: Res<AccumulatedMouseScroll>,
-    mut nodes: Query<&mut ScrollPosition, With<ScrollableRoot>>,
-) {
-    if scroll.delta.y.abs() < f32::EPSILON {
-        return;
-    }
-    let pixels = match scroll.unit {
-        MouseScrollUnit::Line => scroll.delta.y * 42.0,
-        MouseScrollUnit::Pixel => scroll.delta.y,
-    };
-    for mut position in &mut nodes {
-        position.0.y = (position.0.y - pixels).max(0.0);
-    }
+    app.add_systems(Update, update_button_appearance);
+    scroll::plugin(app);
 }
 
 type ButtonAppearanceQuery<'w, 's> = Query<
@@ -258,5 +256,43 @@ fn update_button_appearance(mut buttons: ButtonAppearanceQuery<'_, '_>) {
         } else {
             palette.normal
         };
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn full_screen_roots_pin_to_the_viewport_instead_of_growing_with_content() {
+        // A percentage height on a root node is resolved against the implicit
+        // UI grid's auto row in Bevy 0.20, so an overflowing page would grow
+        // past the window and never scroll. Viewport units keep the root at
+        // the window size on every DPI and window size.
+        let mut app = App::new();
+        let centered = app.world_mut().spawn(screen_root()).id();
+        let framed = app.world_mut().spawn(frame_screen_root()).id();
+        let scrolling = app.world_mut().spawn(scrollable_screen_root()).id();
+        for entity in [centered, framed] {
+            let node = app.world().entity(entity).get::<Node>().unwrap();
+            assert_eq!(node.width, vw(100));
+            assert_eq!(node.height, vh(100));
+        }
+        let node = app.world().entity(scrolling).get::<Node>().unwrap();
+        assert_eq!(node.width, vw(100));
+        assert_eq!(node.height, vh(100));
+        assert_eq!(node.overflow.y, OverflowAxis::Scroll);
+        assert!(
+            app.world()
+                .entity(scrolling)
+                .get::<scroll::ScrollRegion>()
+                .is_some()
+        );
+        assert!(
+            app.world()
+                .entity(scrolling)
+                .get::<ScrollPosition>()
+                .is_some()
+        );
     }
 }

@@ -11,10 +11,10 @@
 //! [`WorkoutLaunch`]; the normal demonstration/station entry consumes it, so
 //! the detail page never duplicates flow rules.
 
+use bevy::ecs::hierarchy::ChildSpawnerCommands;
 use bevy::ecs::spawn::SpawnIter;
 use bevy::picking::events::PointerClick;
 use bevy::prelude::*;
-use bevy::ui::ScrollPosition;
 use bevy::ui_widgets::observe;
 
 use crate::avatar::{CameraPreset, DemoClock, OrbitCamera, demo::SLOW_MOTION_RATE};
@@ -24,7 +24,7 @@ use crate::quick_start::QuickStart;
 use crate::screens::Screen;
 use crate::session::AppSession;
 use crate::workout::WorkoutLaunch;
-use crate::{theme, ui};
+use crate::{scroll, theme, ui};
 use raiden_exercise::{ExerciseId, ExerciseSpec};
 
 const PANEL: Color = Color::srgba(0.043, 0.055, 0.071, 0.9);
@@ -287,8 +287,8 @@ fn setup(
     commands
         .spawn((
             Node {
-                width: percent(100),
-                height: percent(100),
+                width: vw(100),
+                height: vh(100),
                 flex_direction: FlexDirection::Column,
                 row_gap: px(12),
                 padding: UiRect::all(px(18)),
@@ -308,7 +308,7 @@ fn setup(
             })
             .with_children(|row| {
                 row.spawn(left_stage_column());
-                row.spawn(read_panel(detail.quick_start, completed_runs));
+                spawn_read_panel(row, detail.quick_start, completed_runs);
             });
         });
 }
@@ -490,55 +490,62 @@ fn preset_button(label: &'static str, preset: CameraPreset) -> impl Bundle {
     )
 }
 
-fn read_panel(quick: QuickStart, completed_runs: usize) -> impl Bundle {
+fn spawn_read_panel(
+    parent: &mut ChildSpawnerCommands<'_>,
+    quick: QuickStart,
+    completed_runs: usize,
+) {
     let spec = quick.spec();
     let guide = guide_for(quick.exercise());
-    (
-        Node {
-            width: px(462),
-            height: percent(100),
-            flex_direction: FlexDirection::Column,
-            row_gap: px(10),
-            padding: UiRect::all(px(18)),
-            border: UiRect::all(px(1)),
-            border_radius: BorderRadius::all(px(16)),
-            flex_shrink: 0.0,
-            ..default()
-        },
-        BackgroundColor(PANEL),
-        BorderColor::all(PANEL_BORDER),
-        children![
-            (
+    parent
+        .spawn((
+            Node {
+                width: px(462),
+                height: percent(100),
+                min_height: px(0),
+                flex_direction: FlexDirection::Column,
+                row_gap: px(10),
+                padding: UiRect::all(px(18)),
+                border: UiRect::all(px(1)),
+                border_radius: BorderRadius::all(px(16)),
+                flex_shrink: 0.0,
+                ..default()
+            },
+            BackgroundColor(PANEL),
+            BorderColor::all(PANEL_BORDER),
+        ))
+        .with_children(|panel| {
+            // The guide text scrolls independently so the 3D stage, the
+            // parameter steppers and the start actions stay fixed.
+            scroll::spawn_region(
+                panel,
                 Node {
                     width: percent(100),
                     flex_grow: 1.0,
                     min_height: px(0),
                     flex_direction: FlexDirection::Column,
                     row_gap: px(10),
-                    overflow: Overflow::scroll_y(),
+                    padding: UiRect::right(px(14)),
                     ..default()
                 },
-                ScrollPosition::default(),
-                ui::ScrollableRoot,
-                children![
-                    ui::text(
+                |reading| {
+                    reading.spawn(ui::text(
                         format!(
                             "{} · 累计完成次数 {completed_runs}",
                             exercise_catalog::meta_label(spec)
                         ),
                         13.0,
-                        theme::TEXT_MUTED
-                    ),
-                    guide_section("动作要点", guide.key_points),
-                    guide_section("温和注意点", guide.cautions),
-                    guide_section("推荐站位示意", guide.stance),
-                    not_evaluated_box(spec),
-                ],
-            ),
-            params_section(quick),
-            action_buttons(),
-        ],
-    )
+                        theme::TEXT_MUTED,
+                    ));
+                    reading.spawn(guide_section("动作要点", guide.key_points));
+                    reading.spawn(guide_section("温和注意点", guide.cautions));
+                    reading.spawn(guide_section("推荐站位示意", guide.stance));
+                    reading.spawn(not_evaluated_box(spec));
+                },
+            );
+            panel.spawn(params_section(quick));
+            panel.spawn(action_buttons());
+        });
 }
 
 fn guide_section(title: &'static str, lines: &'static [&'static str]) -> impl Bundle {

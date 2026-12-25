@@ -21,7 +21,7 @@ use crate::screens::Screen;
 use crate::session::AppSession;
 use crate::voice::{self, VoiceRuntime};
 use crate::workout::{Interrupt, WorkoutState, interrupt_training};
-use crate::{theme, ui};
+use crate::{scroll, theme, ui};
 use raiden_pose::keypoint::KeypointKind;
 
 /// Width of the left column (camera preview + 3D companion).
@@ -151,7 +151,7 @@ fn setup(
 
     commands
         .spawn((
-            ui::screen_root(),
+            ui::frame_screen_root(),
             BackgroundColor(theme::BACKGROUND),
             DespawnOnExit(Screen::WorkoutPreview),
         ))
@@ -159,6 +159,8 @@ fn setup(
             root.spawn(Node {
                 width: percent(100),
                 max_width: px(1128),
+                height: percent(100),
+                min_height: px(0),
                 flex_direction: FlexDirection::Column,
                 row_gap: px(14),
                 ..default()
@@ -167,25 +169,33 @@ fn setup(
                 page.spawn(header(state.exercise_id()));
                 page.spawn(Node {
                     width: percent(100),
+                    flex_grow: 1.0,
+                    min_height: px(0),
                     flex_direction: FlexDirection::Row,
                     column_gap: px(18),
                     align_items: AlignItems::Stretch,
                     ..default()
                 })
                 .with_children(|row| {
-                    row.spawn(Node {
+                    row.spawn(scroll::region(Node {
                         width: px(LEFT_COLUMN),
                         flex_shrink: 0.0,
+                        min_width: px(0),
+                        min_height: px(0),
                         flex_direction: FlexDirection::Column,
                         row_gap: px(12),
+                        padding: UiRect::right(px(10)),
                         ..default()
-                    })
+                    }))
                     .with_children(|left| {
                         spawn_preview(left, placeholder);
                         left.spawn(workout_companion::companion_card());
+                        scroll::spawn_scrollbar(left);
                     });
                     row.spawn(Node {
                         flex_grow: 1.0,
+                        min_width: px(0),
+                        min_height: px(0),
                         flex_direction: FlexDirection::Column,
                         row_gap: px(10),
                         ..default()
@@ -340,15 +350,17 @@ fn spawn_preview(parent: &mut ChildSpawnerCommands<'_>, placeholder: Handle<Imag
 fn spawn_live_panel(parent: &mut ChildSpawnerCommands<'_>, exercise: raiden_exercise::ExerciseId) {
     parent
         .spawn((
-            Node {
+            scroll::region(Node {
                 flex_grow: 1.0,
+                min_width: px(0),
+                min_height: px(0),
                 flex_direction: FlexDirection::Column,
                 row_gap: px(8),
                 padding: UiRect::all(px(20)),
                 border: UiRect::all(px(1)),
                 border_radius: BorderRadius::all(px(18)),
                 ..default()
-            },
+            }),
             BackgroundColor(theme::SURFACE),
             BorderColor::all(theme::SURFACE_BORDER),
             LivePanel,
@@ -549,6 +561,7 @@ fn spawn_live_panel(parent: &mut ChildSpawnerCommands<'_>, exercise: raiden_exer
                 13.0,
                 theme::TEXT_MUTED,
             ));
+            scroll::spawn_scrollbar(panel);
         });
 }
 

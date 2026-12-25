@@ -16,7 +16,7 @@ use crate::screens::Screen;
 use crate::session::AppSession;
 use crate::voice::{self, VoiceRuntime};
 use crate::workout::WorkoutState;
-use crate::{demo_only, theme, ui};
+use crate::{demo_only, scroll, theme, ui};
 use raiden_flow::Stage;
 use raiden_pose::keypoint::KeypointKind;
 use raiden_pose::station::{StationConfig, StationState};
@@ -124,7 +124,7 @@ fn setup(
 
     commands
         .spawn((
-            ui::screen_root(),
+            ui::frame_screen_root(),
             BackgroundColor(theme::BACKGROUND),
             DespawnOnExit(Screen::StationCheck),
         ))
@@ -132,6 +132,8 @@ fn setup(
             root.spawn(Node {
                 width: percent(100),
                 max_width: px(920),
+                height: percent(100),
+                min_height: px(0),
                 flex_direction: FlexDirection::Column,
                 row_gap: px(16),
                 ..default()
@@ -140,6 +142,8 @@ fn setup(
                 page.spawn(header());
                 page.spawn(Node {
                     width: percent(100),
+                    flex_grow: 1.0,
+                    min_height: px(0),
                     flex_direction: FlexDirection::Row,
                     column_gap: px(22),
                     align_items: AlignItems::Stretch,
@@ -363,15 +367,17 @@ fn spawn_countdown_overlay(parent: &mut ChildSpawnerCommands<'_>) {
 fn spawn_panel(parent: &mut ChildSpawnerCommands<'_>) {
     parent
         .spawn((
-            Node {
+            scroll::region(Node {
                 flex_grow: 1.0,
+                min_height: px(0),
+                min_width: px(0),
                 flex_direction: FlexDirection::Column,
                 row_gap: px(12),
                 padding: UiRect::all(px(24)),
                 border: UiRect::all(px(1)),
                 border_radius: BorderRadius::all(px(18)),
                 ..default()
-            },
+            }),
             BackgroundColor(theme::SURFACE),
             BorderColor::all(theme::SURFACE_BORDER),
         ))
@@ -539,6 +545,7 @@ fn spawn_panel(parent: &mut ChildSpawnerCommands<'_>) {
                     state.stop();
                 }),
             ));
+            scroll::spawn_scrollbar(panel);
         });
 }
 
