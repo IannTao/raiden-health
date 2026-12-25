@@ -23,6 +23,7 @@ use bevy_hoyo_npr::{AnimeCameraPreset, AnimeQualityPreset};
 use raiden_avatar::{AvatarLoadOutcome, AvatarLoadStatus, AvatarLoader};
 
 use crate::avatar::npr::{STAGE_FILL_LUX, STAGE_KEY_LUX};
+use crate::avatar::pose::ProceduralPoseTrack;
 use crate::avatar::rig::AvatarRig;
 use crate::avatar::{AvatarChoice, AvatarState, FpsMeter, fallback_notice, resolve_current_avatar};
 use crate::companion::{CompanionClose, CompanionRuntime};
@@ -81,7 +82,6 @@ pub struct CompanionNoticeText;
 #[derive(Resource, Debug, Default)]
 struct CompanionAvatar {
     skeleton: Option<raiden_avatar::SkeletonProfile>,
-    pose_arms: bool,
     loaded: bool,
     /// Persisted path that produced the current scene (`None` = built-in).
     selected: Option<PathBuf>,
@@ -318,7 +318,6 @@ fn mount_companion_outcome(
         DespawnOnExit(Screen::WorkoutPreview),
     ));
     avatar.skeleton = Some(outcome.avatar.skeleton().clone());
-    avatar.pose_arms = !external;
     avatar.external = external;
     avatar.name = match &outcome.status {
         AvatarLoadStatus::External { name } => name.clone(),
@@ -471,13 +470,10 @@ fn tick_companion(
         && rig.0.bound_count() > 0
     {
         let tempo = runtime.window().tempo();
-        rig.0.animate_exercise(
-            state.exercise_id(),
-            tempo.phase_seconds(),
-            tempo.cycle_seconds(),
-            avatar.pose_arms,
-            &mut transforms,
-        );
+        let track =
+            ProceduralPoseTrack::with_cycle_seconds(state.exercise_id(), tempo.cycle_seconds());
+        rig.0
+            .animate_track(&track, tempo.phase_seconds(), &mut transforms);
     }
 }
 
