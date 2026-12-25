@@ -5211,6 +5211,7 @@ dependencies = [
 name = "raiden-avatar"
 version = "0.1.0"
 dependencies = [
+ "glam",
  "serde_json",
  "tempfile",
  "tracing",

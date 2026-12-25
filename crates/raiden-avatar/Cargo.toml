@@ -9,6 +9,7 @@ publish.workspace = true
 [dependencies]
 serde_json = { workspace = true }
 tracing = { workspace = true }
+glam = { workspace = true }
 
 [dev-dependencies]
 tempfile = { workspace = true }

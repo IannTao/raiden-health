@@ -17,6 +17,7 @@ use std::collections::{BTreeMap, HashMap};
 
 use bevy::ecs::hierarchy::ChildOf;
 use bevy::prelude::*;
+use raiden_avatar::springbone::SpringChainSpec;
 use raiden_avatar::{BoneRole, SkeletonProfile};
 use raiden_exercise::ExerciseId;
 
@@ -24,6 +25,7 @@ use crate::avatar::pose::{
     CanonicalPose, PoseTrack, ProceduralPoseTrack, ROLE_COUNT, canonical_direction,
     canonical_parent, normalize_or_identity, role_index,
 };
+use crate::avatar::springbone::{CoreBoneRest, SpringBoneRuntime};
 
 /// One bound joint plus the rest pose data captured at bind time.
 #[derive(Debug, Clone, Copy)]
@@ -66,6 +68,7 @@ struct HipDropTarget {
 pub struct AvatarRig {
     bones: BTreeMap<BoneRole, BoneState>,
     hip_drop_target: Option<HipDropTarget>,
+    spring: SpringBoneRuntime,
 }
 
 /// Rest-pose world transforms recomputed while (re)binding bones.
@@ -145,11 +148,27 @@ impl AvatarRig {
     pub fn reset(&mut self) {
         self.bones.clear();
         self.hip_drop_target = None;
+        self.spring.reset();
     }
 
     /// Number of mapped joints, useful for status messages.
     pub fn bound_count(&self) -> usize {
         self.bones.len()
+    }
+
+    /// Number of bound secondary spring chains.
+    pub fn spring_chain_count(&self) -> usize {
+        self.spring.chain_count()
+    }
+
+    /// Number of joints driven by the spring chains.
+    pub fn spring_joint_count(&self) -> usize {
+        self.spring.joint_count()
+    }
+
+    /// Last spring-chain update CPU time in milliseconds.
+    pub fn last_spring_update_ms(&self) -> f32 {
+        self.spring.last_update_ms()
     }
 
     /// Whether the rig has all bones needed for the squat.
@@ -165,18 +184,27 @@ impl AvatarRig {
     pub fn bind(
         &mut self,
         skeleton: &SkeletonProfile,
+        spring_chains: &[SpringChainSpec],
         query: &Query<(Entity, Option<&Name>, &Transform, Option<&ChildOf>)>,
     ) -> usize {
         let mut named: HashMap<&str, Entity> = HashMap::new();
         let mut parents: HashMap<Entity, Entity> = HashMap::new();
         let mut rotations: HashMap<Entity, Quat> = HashMap::new();
         let mut translations: HashMap<Entity, Vec3> = HashMap::new();
+        let mut locals: HashMap<Entity, (Vec3, Quat)> = HashMap::new();
         for (entity, name, transform, parent) in query.iter() {
             if let Some(name) = name {
                 named.entry(name.as_str()).or_insert(entity);
             }
             rotations.insert(entity, transform.rotation);
             translations.insert(entity, transform.translation);
+            locals.insert(
+                entity,
+                (
+                    transform.translation,
+                    normalize_or_identity(transform.rotation),
+                ),
+            );
             if let Some(parent) = parent {
                 let parent = parent.parent();
                 if parent != entity {
@@ -230,6 +258,41 @@ impl AvatarRig {
         if self.hip_drop_target.is_none() && self.is_complete() {
             self.hip_drop_target =
                 compute_hip_drop_target(&self.bones, &parents, &rotations, &translations);
+        }
+
+        if !spring_chains.is_empty() {
+            self.spring
+                .bind_missing(spring_chains, &named, &locals, &parents);
+            if self.spring.chain_count() > 0 && self.spring.needs_collider_setup() {
+                let mut world = RestWorld::new(&parents, &rotations, &translations);
+                let mut core = HashMap::new();
+                for role in [
+                    BoneRole::Hips,
+                    BoneRole::Spine,
+                    BoneRole::Chest,
+                    BoneRole::Neck,
+                    BoneRole::Head,
+                    BoneRole::LeftThigh,
+                    BoneRole::LeftShin,
+                    BoneRole::RightThigh,
+                    BoneRole::RightShin,
+                ] {
+                    if let Some(state) = self.bones.get(&role) {
+                        let entity = state.entity;
+                        let position = world.position(entity);
+                        let rotation = world.rotation(entity);
+                        core.insert(
+                            role,
+                            CoreBoneRest {
+                                entity,
+                                position,
+                                rotation,
+                            },
+                        );
+                    }
+                }
+                self.spring.configure_colliders(&core, &parents);
+            }
         }
         bound
     }
@@ -297,24 +360,31 @@ impl AvatarRig {
     /// consumes a [`PoseTrack`] and never knows whether the frames come from
     /// procedural curves or an offline clip.
     pub fn animate_track(
-        &self,
+        &mut self,
         track: &dyn PoseTrack,
         elapsed: f32,
+        dt: f32,
+        playing: bool,
         transforms: &mut Query<&mut Transform>,
     ) {
         let pose = track.sample(elapsed);
         self.apply_pose(&pose, transforms);
+        if playing {
+            self.spring.step(dt, transforms);
+        }
     }
 
     /// Applies one frame with the exercise's own procedural track.
     pub fn animate_for(
-        &self,
+        &mut self,
         exercise: ExerciseId,
         elapsed: f32,
+        dt: f32,
+        playing: bool,
         transforms: &mut Query<&mut Transform>,
     ) {
         let track = ProceduralPoseTrack::new(exercise);
-        self.animate_track(&track, elapsed, transforms);
+        self.animate_track(&track, elapsed, dt, playing, transforms);
     }
 
     /// Retargets one canonical pose onto the bound skeleton.
@@ -711,23 +781,29 @@ mod tests {
         let mut world = World::new();
         let target = world.spawn(Transform::from_xyz(1.0, 2.0, 3.0)).id();
         let mut state = SystemState::<Query<&mut Transform>>::new(&mut world);
-        let rig = AvatarRig {
+        let mut rig = AvatarRig {
             bones: BTreeMap::new(),
             hip_drop_target: Some(HipDropTarget {
                 entity: target,
                 base_translation: Vec3::new(1.0, 2.0, 3.0),
                 local_drop_direction: Vec3::NEG_Y,
             }),
+            spring: SpringBoneRuntime::default(),
         };
         let track = ProceduralPoseTrack::new(ExerciseId::GobletSquat);
         {
             let mut transforms = state.get_mut(&mut world).expect("query");
-            rig.animate_track(&track, track.cycle_seconds() * 0.5, &mut transforms);
+            rig.animate_track(
+                &track,
+                track.cycle_seconds() * 0.5,
+                1.0 / 60.0,
+                true,
+                &mut transforms,
+            );
         }
         let transform = world.get::<Transform>(target).expect("target transform");
         assert!((transform.translation - Vec3::new(1.0, 2.0 - 0.36, 3.0)).length() < 1e-5);
 
-        let mut rig = rig;
         rig.reset();
         assert!(rig.hip_drop_target.is_none());
     }

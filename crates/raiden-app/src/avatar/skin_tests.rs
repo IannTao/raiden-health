@@ -268,7 +268,7 @@ impl SkinnedFixture {
                 Query<(Entity, Option<&Name>, &Transform, Option<&ChildOf>)>,
             >::new(&mut world);
             let query = bind_state.get(&world).expect("bind query");
-            assert_eq!(rig.bind(&skeleton, &query), 17);
+            assert_eq!(rig.bind(&skeleton, &[], &query), 17);
             assert!(rig.is_complete());
         }
 
@@ -354,7 +354,8 @@ impl SkinnedFixture {
             let mut transforms = transforms_state
                 .get_mut(&mut self.world)
                 .expect("transform query");
-            self.rig.animate_track(&track, elapsed, &mut transforms);
+            self.rig
+                .animate_track(&track, elapsed, 1.0 / 60.0, true, &mut transforms);
         }
         self.skin_current()
     }

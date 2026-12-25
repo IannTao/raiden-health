@@ -373,7 +373,7 @@ impl Fixture {
                 Query<(Entity, Option<&Name>, &Transform, Option<&ChildOf>)>,
             >::new(&mut world);
             let query = bind_state.get(&world).expect("bind query");
-            let bound = rig.bind(&skeleton, &query);
+            let bound = rig.bind(&skeleton, &[], &query);
             assert_eq!(bound, 17, "{style:?} must bind all 17 core roles");
             assert!(rig.is_complete(), "{style:?} rig must be complete");
         }
@@ -386,7 +386,8 @@ impl Fixture {
         {
             let mut transforms_state = SystemState::<Query<&mut Transform>>::new(&mut self.world);
             let mut transforms = transforms_state.get_mut(&mut self.world).expect("query");
-            self.rig.animate_track(&track, elapsed, &mut transforms);
+            self.rig
+                .animate_track(&track, elapsed, 1.0 / 60.0, true, &mut transforms);
         }
         read_world_poses(&mut self.world, &self.roles)
     }

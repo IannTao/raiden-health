@@ -23,6 +23,50 @@ fn embedded_placeholder_is_valid_and_has_the_required_bones() {
     }
     assert!(avatar.mesh_count() >= 1);
     assert!(!avatar.bytes().is_empty());
+    assert!(
+        avatar.spring_chains().is_empty(),
+        "the built-in placeholder has no secondary chains and must stay zero-cost"
+    );
+}
+
+#[test]
+fn the_synthetic_springbone_fixture_is_classified_into_hair_skirt_and_cloth() {
+    use raiden_avatar::springbone::SpringChainKind;
+
+    let bytes = include_bytes!("fixtures/synthetic-springbone.glb");
+    let avatar = validate_glb(bytes).expect("spring-bone fixture");
+    assert_eq!(avatar.skeleton().len(), 17);
+    let chains = avatar.spring_chains();
+    assert_eq!(chains.len(), 3);
+    let hair: Vec<_> = chains
+        .iter()
+        .filter(|chain| chain.kind == SpringChainKind::Hair)
+        .collect();
+    let skirt: Vec<_> = chains
+        .iter()
+        .filter(|chain| chain.kind == SpringChainKind::Skirt)
+        .collect();
+    let cloth: Vec<_> = chains
+        .iter()
+        .filter(|chain| chain.kind == SpringChainKind::Cloth)
+        .collect();
+    assert_eq!(hair.len(), 1);
+    assert_eq!(hair[0].joints.len(), 4);
+    assert_eq!(hair[0].joints[0], "Hair_Back_1");
+    assert_eq!(skirt.len(), 1);
+    assert_eq!(skirt[0].joints.len(), 4);
+    assert_eq!(skirt[0].joints[0], "Skirt_Left_1");
+    assert_eq!(cloth.len(), 1);
+    assert_eq!(cloth[0].joints.len(), 3);
+    assert_eq!(cloth[0].joints[0], "Sleeve_Left_1");
+    for chain in chains {
+        for name in &chain.joints {
+            assert!(
+                raiden_avatar::classify_bone(name).is_none(),
+                "{name} must not be a core humanoid bone"
+            );
+        }
+    }
 }
 
 #[test]

@@ -7,7 +7,7 @@
 
 use bevy::prelude::*;
 
-use crate::avatar::FpsMeter;
+use crate::avatar::{FpsMeter, SpringBoneMetrics};
 use crate::pose::PoseRuntime;
 use crate::screens::Screen;
 use crate::voice::VoiceRuntime;
@@ -29,6 +29,7 @@ fn log_performance(
     fps: Res<FpsMeter>,
     pose: Res<PoseRuntime>,
     voice: Res<VoiceRuntime>,
+    spring: Res<SpringBoneMetrics>,
     mut accumulator: Local<f32>,
 ) {
     if !matches!(
@@ -53,15 +54,26 @@ fn log_performance(
         .last_live_latency_ms()
         .map(|milliseconds| format!("{milliseconds:.0} ms"))
         .unwrap_or_else(|| "—".to_string());
-    let screen = match screen.get() {
+    let screen_state = *screen.get();
+    let screen = match screen_state {
         Screen::Demonstration => "示范",
         Screen::StationCheck => "站位",
         Screen::WorkoutPreview => "跟练",
         Screen::Rest => "休息",
         _ => "其他",
     };
+    let spring_suffix = if spring.joint_count > 0
+        && matches!(screen_state, Screen::Demonstration | Screen::WorkoutPreview)
+    {
+        format!(
+            " · 弹簧骨 {:.2} ms / {} 关节（{} 条链）",
+            spring.smoothed_update_ms, spring.joint_count, spring.chain_count
+        )
+    } else {
+        String::new()
+    };
     info!(
-        "性能采样：{screen} · 平滑 {} FPS · 采集 {:.1} FPS · 姿态推理 {:.1} FPS · 单帧 {:.0} ms · 最近提示延迟 {cue_latency}",
+        "性能采样：{screen} · 平滑 {} FPS · 采集 {:.1} FPS · 姿态推理 {:.1} FPS · 单帧 {:.0} ms · 最近提示延迟 {cue_latency}{spring_suffix}",
         fps.frames_per_second(),
         status.capture_fps,
         status.inference_fps,
