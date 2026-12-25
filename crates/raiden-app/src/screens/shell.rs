@@ -12,7 +12,7 @@ use bevy::prelude::*;
 use bevy::ui_widgets::observe;
 
 use crate::screens::{NavSection, Screen};
-use crate::{theme, ui, voice};
+use crate::{scroll, theme, ui, voice};
 
 /// Width of the left navigation rail.
 pub const SIDEBAR_WIDTH: f32 = 216.0;
@@ -40,8 +40,8 @@ pub fn spawn_page(
     commands
         .spawn((
             Node {
-                width: percent(100),
-                height: percent(100),
+                width: vw(100),
+                height: vh(100),
                 flex_direction: FlexDirection::Row,
                 ..default()
             },
@@ -50,30 +50,29 @@ pub fn spawn_page(
         ))
         .with_children(|root| {
             root.spawn(sidebar(active));
-            root.spawn((
+            scroll::spawn_region(
+                root,
                 Node {
                     flex_grow: 1.0,
                     height: percent(100),
+                    min_width: px(0),
                     flex_direction: FlexDirection::Column,
                     align_items: AlignItems::Center,
                     padding: UiRect::all(px(24)),
-                    overflow: Overflow::scroll_y(),
                     ..default()
                 },
-                ScrollPosition::default(),
-                ui::ScrollableRoot,
-            ))
-            .with_children(|content| {
-                content
-                    .spawn(Node {
-                        width: percent(100),
-                        max_width: px(1040),
-                        flex_direction: FlexDirection::Column,
-                        row_gap: px(20),
-                        ..default()
-                    })
-                    .with_children(build);
-            });
+                |content| {
+                    content
+                        .spawn(Node {
+                            width: percent(100),
+                            max_width: px(1040),
+                            flex_direction: FlexDirection::Column,
+                            row_gap: px(20),
+                            ..default()
+                        })
+                        .with_children(build);
+                },
+            );
         })
         .id()
 }

@@ -26,6 +26,7 @@ pub mod pose;
 mod quick_start;
 mod safety_copy;
 mod screens;
+mod scroll;
 mod session;
 mod settings_license;
 mod theme;

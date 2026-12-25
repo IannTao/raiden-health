@@ -30,7 +30,7 @@ use crate::pose::devices::CameraListing;
 use crate::pose::{PoseRuntime, PreviewFrame};
 use crate::session::{AppSession, SaveStatus, SessionStoreResource, persist};
 use crate::voice::{self, PreviewDecision, VoiceRuntime};
-use crate::{theme, ui};
+use crate::{scroll, theme, ui};
 
 /// The 试听 button; the sentence itself comes from the voice coach.
 pub const PREVIEW_BUTTON_LABEL: &str = "试听一句";
@@ -205,23 +205,20 @@ fn setup(
                 ));
                 card.spawn(ui::divider());
 
-                card.spawn((
-                    Node {
-                        width: percent(100),
-                        flex_grow: 1.0,
-                        min_height: px(0),
-                        flex_direction: FlexDirection::Column,
-                        row_gap: px(16),
-                        overflow: Overflow::scroll_y(),
-                        ..default()
-                    },
-                    ScrollPosition::default(),
-                    ui::ScrollableRoot,
-                ))
+                card.spawn(scroll::region(Node {
+                    width: percent(100),
+                    flex_grow: 1.0,
+                    min_height: px(0),
+                    flex_direction: FlexDirection::Column,
+                    row_gap: px(16),
+                    padding: UiRect::right(px(14)),
+                    ..default()
+                }))
                 .with_children(|panels| {
                     spawn_camera_panel(panels);
                     spawn_voice_panel(panels);
                     spawn_placement_panel(panels);
+                    scroll::spawn_scrollbar(panels);
                 });
 
                 card.spawn(ui::divider());

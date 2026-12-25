@@ -11,7 +11,7 @@ use bevy::ui_widgets::observe;
 use crate::screens::Screen;
 use crate::voice::{self, VoiceRuntime};
 use crate::workout::{self, Interrupt, WorkoutState, interrupt_training};
-use crate::{demo_only, theme, ui};
+use crate::{demo_only, scroll, theme, ui};
 use raiden_exercise::SetSummary;
 
 /// Copy for the rest-page next-set stepper. Kept together so the wording test
@@ -74,7 +74,7 @@ fn setup(mut commands: Commands, state: Res<WorkoutState>) {
     let demo_only = state.is_demo_only();
     commands
         .spawn((
-            ui::screen_root(),
+            ui::frame_screen_root(),
             BackgroundColor(theme::BACKGROUND),
             DespawnOnExit(Screen::Rest),
         ))
@@ -82,6 +82,8 @@ fn setup(mut commands: Commands, state: Res<WorkoutState>) {
             root.spawn(Node {
                 width: percent(100),
                 max_width: px(900),
+                height: percent(100),
+                min_height: px(0),
                 flex_direction: FlexDirection::Column,
                 row_gap: px(18),
                 ..default()
@@ -90,6 +92,8 @@ fn setup(mut commands: Commands, state: Res<WorkoutState>) {
                 page.spawn(header(demo_only));
                 page.spawn(Node {
                     width: percent(100),
+                    flex_grow: 1.0,
+                    min_height: px(0),
                     flex_direction: FlexDirection::Row,
                     column_gap: px(22),
                     align_items: AlignItems::Stretch,
@@ -155,15 +159,16 @@ fn spawn_countdown(
 ) {
     parent
         .spawn((
-            Node {
+            scroll::region(Node {
                 flex_grow: 1.0,
+                min_height: px(0),
                 flex_direction: FlexDirection::Column,
                 row_gap: px(14),
                 padding: UiRect::all(px(24)),
                 border: UiRect::all(px(1)),
                 border_radius: BorderRadius::all(px(18)),
                 ..default()
-            },
+            }),
             BackgroundColor(theme::SURFACE),
             BorderColor::all(theme::SURFACE_BORDER),
         ))
@@ -311,6 +316,7 @@ fn spawn_countdown(
                     },
                 ),
             ));
+            scroll::spawn_scrollbar(panel);
         });
 }
 
@@ -321,15 +327,16 @@ fn spawn_summary(
 ) {
     parent
         .spawn((
-            Node {
+            scroll::region(Node {
                 flex_grow: 1.0,
+                min_height: px(0),
                 flex_direction: FlexDirection::Column,
                 row_gap: px(12),
                 padding: UiRect::all(px(24)),
                 border: UiRect::all(px(1)),
                 border_radius: BorderRadius::all(px(18)),
                 ..default()
-            },
+            }),
             BackgroundColor(theme::SURFACE),
             BorderColor::all(theme::SURFACE_BORDER),
         ))
@@ -348,6 +355,7 @@ fn spawn_summary(
                     13.0,
                     theme::TEXT_MUTED,
                 ));
+                scroll::spawn_scrollbar(panel);
                 return;
             }
             // Card titles come from the exercise spec's metric names.
@@ -375,6 +383,7 @@ fn spawn_summary(
                 13.0,
                 theme::TEXT_MUTED,
             ));
+            scroll::spawn_scrollbar(panel);
         });
 }
 

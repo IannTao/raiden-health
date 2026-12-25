@@ -13,7 +13,7 @@ use bevy::ui_widgets::observe;
 use crate::screens::Screen;
 use crate::voice::{self, VoiceRuntime};
 use crate::workout::{self, Interrupt, WorkoutState, interrupt_training};
-use crate::{demo_only, theme, ui};
+use crate::{demo_only, scroll, theme, ui};
 
 /// Heading of the transition page.
 pub const TRANSITION_HEADER: &str = "RAIDEN HEALTH · 动作间休息";
@@ -80,7 +80,7 @@ fn setup(mut commands: Commands, state: Res<WorkoutState>) {
     let spec = next.spec();
     commands
         .spawn((
-            ui::screen_root(),
+            ui::frame_screen_root(),
             BackgroundColor(theme::BACKGROUND),
             DespawnOnExit(Screen::Transition),
         ))
@@ -88,6 +88,8 @@ fn setup(mut commands: Commands, state: Res<WorkoutState>) {
             root.spawn(Node {
                 width: percent(100),
                 max_width: px(920),
+                height: percent(100),
+                min_height: px(0),
                 flex_direction: FlexDirection::Column,
                 row_gap: px(18),
                 ..default()
@@ -96,6 +98,8 @@ fn setup(mut commands: Commands, state: Res<WorkoutState>) {
                 page.spawn(header(demo_only));
                 page.spawn(Node {
                     width: percent(100),
+                    flex_grow: 1.0,
+                    min_height: px(0),
                     flex_direction: FlexDirection::Row,
                     column_gap: px(22),
                     align_items: AlignItems::Stretch,
@@ -147,15 +151,16 @@ fn header(companion: bool) -> impl Bundle {
 fn spawn_countdown(parent: &mut ChildSpawnerCommands<'_>) {
     parent
         .spawn((
-            Node {
+            scroll::region(Node {
                 flex_grow: 1.0,
+                min_height: px(0),
                 flex_direction: FlexDirection::Column,
                 row_gap: px(14),
                 padding: UiRect::all(px(24)),
                 border: UiRect::all(px(1)),
                 border_radius: BorderRadius::all(px(18)),
                 ..default()
-            },
+            }),
             BackgroundColor(theme::SURFACE),
             BorderColor::all(theme::SURFACE_BORDER),
         ))
@@ -257,6 +262,7 @@ fn spawn_countdown(parent: &mut ChildSpawnerCommands<'_>) {
                     },
                 ),
             ));
+            scroll::spawn_scrollbar(panel);
         });
 }
 
@@ -283,15 +289,16 @@ fn spawn_next_preview(
     );
     parent
         .spawn((
-            Node {
+            scroll::region(Node {
                 flex_grow: 1.0,
+                min_height: px(0),
                 flex_direction: FlexDirection::Column,
                 row_gap: px(12),
                 padding: UiRect::all(px(24)),
                 border: UiRect::all(px(1)),
                 border_radius: BorderRadius::all(px(18)),
                 ..default()
-            },
+            }),
             BackgroundColor(theme::SURFACE_ALT),
             BorderColor::all(theme::SURFACE_BORDER),
         ))
@@ -315,6 +322,7 @@ fn spawn_next_preview(
                 14.0,
                 theme::TEXT_MUTED,
             ));
+            scroll::spawn_scrollbar(panel);
         });
 }
 
