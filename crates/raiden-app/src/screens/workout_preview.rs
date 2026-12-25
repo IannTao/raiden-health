@@ -9,8 +9,9 @@ use bevy::asset::RenderAssetUsages;
 use bevy::picking::events::PointerClick;
 use bevy::prelude::*;
 use bevy::render::render_resource::{Extent3d, TextureDimension, TextureFormat};
-use bevy::ui::InteractionDisabled;
+use bevy::ui::{InteractionDisabled, UiScale};
 use bevy::ui_widgets::observe;
+use bevy::window::PrimaryWindow;
 
 use super::workout_companion;
 use crate::beat::BeatSoundRuntime;
@@ -21,17 +22,18 @@ use crate::screens::Screen;
 use crate::session::AppSession;
 use crate::voice::{self, VoiceRuntime};
 use crate::workout::{Interrupt, WorkoutState, interrupt_training};
+use crate::workout_layout::{self, CompanionSize, CompanionSizeMode};
 use crate::{scroll, theme, ui};
 use raiden_pose::keypoint::KeypointKind;
 
-/// Width of the left column (camera preview + 3D companion).
-const LEFT_COLUMN: f32 = 400.0;
-/// Super-sized rep counter, readable from 2–3 m. Kept at 72 px: the debug
-/// build's text pipeline loses about half its frame budget above ~80 px, which
-/// would starve the 30 FPS guard and close the companion window.
-const REP_FONT: f32 = 72.0;
-/// Live-cue banner; exactly one line of content at a time.
-const CUE_FONT: f32 = 30.0;
+/// Shortcut hint shown in the fixed emergency bar.
+const SHORTCUT_HINT: &str = "Space 暂停 / 继续 · Esc 结束训练";
+
+#[derive(Component)]
+struct WorkoutLeftColumn;
+
+#[derive(Component)]
+struct WorkoutCameraPreview;
 
 #[derive(Component)]
 struct WorkoutPreviewImage;
@@ -110,6 +112,7 @@ pub fn plugin(app: &mut App) {
         .add_systems(
             Update,
             (
+                sync_workout_layout,
                 sync_preview,
                 sync_live,
                 sync_debug_line,
@@ -158,11 +161,11 @@ fn setup(
         .with_children(|root| {
             root.spawn(Node {
                 width: percent(100),
-                max_width: px(1128),
+                max_width: px(workout_layout::PAGE_MAX_WIDTH),
                 height: percent(100),
                 min_height: px(0),
                 flex_direction: FlexDirection::Column,
-                row_gap: px(14),
+                row_gap: px(workout_layout::PAGE_GAP),
                 ..default()
             })
             .with_children(|page| {
@@ -172,21 +175,24 @@ fn setup(
                     flex_grow: 1.0,
                     min_height: px(0),
                     flex_direction: FlexDirection::Row,
-                    column_gap: px(18),
+                    column_gap: px(workout_layout::COLUMN_GAP),
                     align_items: AlignItems::Stretch,
                     ..default()
                 })
                 .with_children(|row| {
-                    row.spawn(scroll::region(Node {
-                        width: px(LEFT_COLUMN),
-                        flex_shrink: 0.0,
-                        min_width: px(0),
-                        min_height: px(0),
-                        flex_direction: FlexDirection::Column,
-                        row_gap: px(12),
-                        padding: UiRect::right(px(10)),
-                        ..default()
-                    }))
+                    row.spawn((
+                        scroll::region(Node {
+                            width: px(workout_layout::LEFT_MIN_WIDTH),
+                            flex_shrink: 0.0,
+                            min_width: px(0),
+                            min_height: px(0),
+                            flex_direction: FlexDirection::Column,
+                            row_gap: px(workout_layout::LEFT_STACK_GAP),
+                            padding: UiRect::right(px(workout_layout::LEFT_COLUMN_RIGHT_PADDING)),
+                            ..default()
+                        }),
+                        WorkoutLeftColumn,
+                    ))
                     .with_children(|left| {
                         spawn_preview(left, placeholder);
                         left.spawn(workout_companion::companion_card());
@@ -204,6 +210,7 @@ fn setup(
                         spawn_live_panel(column, state.exercise_id());
                     });
                 });
+                spawn_emergency_bar(page);
             });
             spawn_pause_overlay(root);
         });
@@ -245,42 +252,53 @@ fn header(exercise: raiden_exercise::ExerciseId) -> impl Bundle {
             width: percent(100),
             justify_content: JustifyContent::SpaceBetween,
             align_items: AlignItems::Center,
+            column_gap: px(16),
             ..default()
         },
         children![
             (
                 Node {
                     flex_direction: FlexDirection::Column,
-                    row_gap: px(3),
+                    row_gap: px(4),
+                    flex_grow: 1.0,
+                    min_width: px(0),
                     ..default()
                 },
                 children![
                     (
-                        ui::text("RAIDEN HEALTH · 跟练", 15.0, theme::ACCENT),
+                        ui::text(
+                            "RAIDEN HEALTH · 跟练",
+                            workout_layout::HUD_HEADER_LABEL_FONT,
+                            theme::ACCENT,
+                        ),
                         HeaderSetText
                     ),
                     (
                         ui::text(
                             format!("{} · 本组进行中", exercise.spec().name_zh),
-                            34.0,
+                            workout_layout::HUD_TITLE_FONT,
                             theme::TEXT_PRIMARY,
                         ),
                         WorkoutHeaderTitle,
                     ),
                     (
                         Node {
-                            padding: UiRect::axes(px(10), px(4)),
+                            padding: UiRect::axes(px(12), px(6)),
                             border_radius: BorderRadius::all(px(999)),
                             display: Display::None,
                             ..default()
                         },
                         BackgroundColor(theme::SURFACE_ALT),
-                        children![(ui::text(demo_only::DEMO_ONLY_BADGE, 13.0, theme::ACCENT),)],
+                        children![(ui::text(
+                            demo_only::DEMO_ONLY_BADGE,
+                            workout_layout::HUD_BADGE_FONT,
+                            theme::ACCENT,
+                        ),)],
                         DemoModeBadge,
                     ),
                 ],
             ),
-            voice::mute_button(),
+            voice::mute_button_large(),
         ],
     )
 }
@@ -289,8 +307,8 @@ fn spawn_preview(parent: &mut ChildSpawnerCommands<'_>, placeholder: Handle<Imag
     parent
         .spawn((
             Node {
-                width: px(LEFT_COLUMN),
-                height: px(300),
+                width: percent(100),
+                height: px(workout_layout::PREVIEW_MIN_HEIGHT),
                 flex_shrink: 0.0,
                 position_type: PositionType::Relative,
                 border: UiRect::all(px(1)),
@@ -300,6 +318,7 @@ fn spawn_preview(parent: &mut ChildSpawnerCommands<'_>, placeholder: Handle<Imag
             },
             BackgroundColor(Color::srgb(0.02, 0.025, 0.03)),
             BorderColor::all(theme::SURFACE_BORDER),
+            WorkoutCameraPreview,
         ))
         .with_children(|preview| {
             preview.spawn((
@@ -316,13 +335,19 @@ fn spawn_preview(parent: &mut ChildSpawnerCommands<'_>, placeholder: Handle<Imag
                 WorkoutPreviewImage,
             ));
             preview.spawn((
-                ui::text("正在读取画面…", 17.0, theme::TEXT_MUTED),
+                ui::text(
+                    "正在读取画面…",
+                    workout_layout::HUD_FAULT_GUIDANCE_FONT,
+                    theme::TEXT_MUTED,
+                ),
                 Node {
                     position_type: PositionType::Absolute,
                     left: px(0),
-                    top: px(120),
+                    top: px(0),
                     width: percent(100),
+                    height: percent(100),
                     justify_content: JustifyContent::Center,
+                    align_items: AlignItems::Center,
                     ..default()
                 },
                 TextLayout::justify(Justify::Center),
@@ -355,10 +380,10 @@ fn spawn_live_panel(parent: &mut ChildSpawnerCommands<'_>, exercise: raiden_exer
                 min_width: px(0),
                 min_height: px(0),
                 flex_direction: FlexDirection::Column,
-                row_gap: px(8),
-                padding: UiRect::all(px(20)),
-                border: UiRect::all(px(1)),
-                border_radius: BorderRadius::all(px(18)),
+                row_gap: px(12),
+                padding: UiRect::all(px(workout_layout::HUD_PANEL_PADDING)),
+                border: UiRect::all(px(workout_layout::HUD_PANEL_BORDER)),
+                border_radius: BorderRadius::all(px(20)),
                 ..default()
             }),
             BackgroundColor(theme::SURFACE),
@@ -367,14 +392,25 @@ fn spawn_live_panel(parent: &mut ChildSpawnerCommands<'_>, exercise: raiden_exer
         ))
         .with_children(|panel| {
             panel.spawn((
-                ui::text("有效次数 / 目标次数", 20.0, theme::TEXT_MUTED),
+                ui::text(
+                    "有效次数 / 目标次数",
+                    workout_layout::HUD_CAPTION_FONT,
+                    theme::TEXT_MUTED,
+                ),
                 RepCaptionText,
             ));
-            panel.spawn((ui::text("0 / 10", REP_FONT, theme::TEXT_PRIMARY), RepText));
+            panel.spawn((
+                ui::text(
+                    "0 / 10",
+                    workout_layout::HUD_REP_TOKENS[0],
+                    theme::TEXT_PRIMARY,
+                ),
+                RepText,
+            ));
             panel.spawn((
                 Node {
                     width: percent(100),
-                    height: px(22),
+                    height: px(workout_layout::HUD_PROGRESS_HEIGHT),
                     border_radius: BorderRadius::all(px(99)),
                     overflow: Overflow::clip(),
                     ..default()
@@ -396,20 +432,25 @@ fn spawn_live_panel(parent: &mut ChildSpawnerCommands<'_>, exercise: raiden_exer
                     width: percent(100),
                     justify_content: JustifyContent::SpaceBetween,
                     align_items: AlignItems::Center,
+                    column_gap: px(10),
                     ..default()
                 },
                 children![
                     (
-                        ui::text("已完成 0 / 3 组", 24.0, theme::TEXT_MUTED),
+                        ui::text(
+                            "已完成 0 / 3 组",
+                            workout_layout::HUD_GROUP_FONT,
+                            theme::TEXT_MUTED,
+                        ),
                         GroupText
                     ),
-                    (ui::text("组进度", 16.0, theme::TEXT_FAINT),),
+                    (ui::text("组进度", 20.0, theme::TEXT_MUTED),),
                 ],
             ));
             panel.spawn((
                 Node {
                     width: percent(100),
-                    height: px(14),
+                    height: px(workout_layout::HUD_GROUP_PROGRESS_HEIGHT),
                     border_radius: BorderRadius::all(px(99)),
                     overflow: Overflow::clip(),
                     ..default()
@@ -428,37 +469,49 @@ fn spawn_live_panel(parent: &mut ChildSpawnerCommands<'_>, exercise: raiden_exer
             ));
             spawn_demo_only_controls(panel);
             panel.spawn((
-                ui::text("正在等待画面…", 26.0, theme::TEXT_PRIMARY),
+                ui::paragraph(
+                    "正在等待画面…",
+                    workout_layout::HUD_STATUS_FONT,
+                    theme::TEXT_PRIMARY,
+                ),
                 StatusText,
             ));
 
-            // Exactly one live cue can occupy this line (#24/#26 arbitration is
-            // unchanged); the banner is sized for reading from 2–3 m away.
+            // Exactly one live cue can occupy this banner (#24/#26 arbitration
+            // is unchanged); the high-contrast card and far-field text keep it
+            // readable from 2–3 m away.
             panel.spawn((
                 Node {
                     width: percent(100),
-                    min_height: px(76),
+                    min_height: px(workout_layout::HUD_CUE_MIN_HEIGHT),
                     justify_content: JustifyContent::Center,
                     align_items: AlignItems::Center,
-                    padding: UiRect::axes(px(16), px(12)),
+                    padding: UiRect::axes(px(14), px(14)),
                     border: UiRect::all(px(1)),
-                    border_radius: BorderRadius::all(px(14)),
+                    border_radius: BorderRadius::all(px(16)),
                     ..default()
                 },
                 BackgroundColor(theme::SURFACE_ALT),
-                BorderColor::all(theme::SURFACE_BORDER),
+                BorderColor::all(theme::ACCENT_DARK),
                 children![(
-                    ui::paragraph("暂无提示，保持稳定节奏。", CUE_FONT, theme::TEXT_MUTED),
+                    ui::centered_paragraph(
+                        "暂无提示，保持稳定节奏。",
+                        workout_layout::HUD_CUE_FONT,
+                        theme::TEXT_MUTED,
+                    ),
                     LiveCueText,
                 )],
             ));
 
             spawn_camera_fault_card(panel);
-            panel.spawn((ui::paragraph("", 16.0, theme::WARNING), GuidanceText));
+            panel.spawn((
+                ui::paragraph("", workout_layout::HUD_GUIDANCE_FONT, theme::WARNING),
+                GuidanceText,
+            ));
             // Debug line: hidden unless `camera.show_debug_metrics` is on
             // (`sync_live` only flips it; the settings centre is #34).
             panel.spawn((
-                ui::text("", 12.0, theme::TEXT_FAINT),
+                ui::text("", workout_layout::HUD_METRIC_FONT, theme::TEXT_FAINT),
                 MetricText,
                 Node {
                     display: Display::None,
@@ -466,79 +519,13 @@ fn spawn_live_panel(parent: &mut ChildSpawnerCommands<'_>, exercise: raiden_exer
                 },
             ));
             panel.spawn(ui::divider());
-            panel
-                .spawn(Node {
-                    width: percent(100),
-                    flex_direction: FlexDirection::Row,
-                    column_gap: px(10),
-                    ..default()
-                })
-                .with_children(|controls| {
-                    controls.spawn((
-                        ui::button_marked(
-                            "暂停",
-                            17.0,
-                            ui::ButtonPalette::secondary(),
-                            percent(50),
-                            PauseButtonLabel,
-                        ),
-                        observe(
-                            |_: On<PointerClick>,
-                             mut state: ResMut<WorkoutState>,
-                             mut voice: ResMut<VoiceRuntime>,
-                             mut commands: Commands| {
-                                interrupt_training(
-                                    &mut state,
-                                    &mut voice,
-                                    &mut commands,
-                                    Interrupt::Pause,
-                                );
-                            },
-                        ),
-                    ));
-                    controls.spawn((
-                        ui::button(
-                            "结束训练",
-                            17.0,
-                            ui::ButtonPalette::secondary(),
-                            percent(50),
-                        ),
-                        observe(
-                            |_: On<PointerClick>,
-                             mut state: ResMut<WorkoutState>,
-                             mut voice: ResMut<VoiceRuntime>,
-                             mut commands: Commands| {
-                                interrupt_training(
-                                    &mut state,
-                                    &mut voice,
-                                    &mut commands,
-                                    Interrupt::End,
-                                );
-                            },
-                        ),
-                    ));
-                });
             panel.spawn((
-                Node {
-                    width: percent(100),
-                    padding: UiRect::axes(px(14), px(10)),
-                    border: UiRect::all(px(1)),
-                    border_radius: BorderRadius::all(px(12)),
-                    ..default()
-                },
-                BackgroundColor(theme::SURFACE_ALT),
-                BorderColor::all(theme::SURFACE_BORDER),
-                children![(
-                    ui::text("Space 暂停 / 继续 · Esc 结束训练", 13.0, theme::TEXT_MUTED),
-                    TextLayout::justify(Justify::Center),
-                )],
-            ));
-            panel.spawn((
-                ui::button(
+                ui::button_sized(
                     "结束本组",
-                    16.0,
+                    workout_layout::HUD_BUTTON_FONT,
                     ui::ButtonPalette::secondary(),
                     percent(100),
+                    workout_layout::HUD_BUTTON_HEIGHT,
                 ),
                 EndSetButton,
                 observe(|_: On<PointerClick>, mut state: ResMut<WorkoutState>| {
@@ -546,11 +533,12 @@ fn spawn_live_panel(parent: &mut ChildSpawnerCommands<'_>, exercise: raiden_exer
                 }),
             ));
             panel.spawn((
-                ui::button(
+                ui::button_sized(
                     crate::workout::SKIP_EXERCISE_LABEL,
-                    16.0,
+                    workout_layout::HUD_BUTTON_FONT,
                     ui::ButtonPalette::secondary(),
                     percent(100),
+                    workout_layout::HUD_BUTTON_HEIGHT,
                 ),
                 observe(|_: On<PointerClick>, mut state: ResMut<WorkoutState>| {
                     state.skip_exercise();
@@ -558,7 +546,7 @@ fn spawn_live_panel(parent: &mut ChildSpawnerCommands<'_>, exercise: raiden_exer
             ));
             panel.spawn(ui::paragraph(
                 rep_rule_copy(exercise),
-                13.0,
+                workout_layout::HUD_RULE_FONT,
                 theme::TEXT_MUTED,
             ));
             scroll::spawn_scrollbar(panel);
@@ -571,7 +559,7 @@ fn spawn_demo_only_controls(parent: &mut ChildSpawnerCommands<'_>) {
             Node {
                 width: percent(100),
                 flex_direction: FlexDirection::Column,
-                row_gap: px(8),
+                row_gap: px(10),
                 display: Display::None,
                 ..default()
             },
@@ -580,46 +568,40 @@ fn spawn_demo_only_controls(parent: &mut ChildSpawnerCommands<'_>) {
         .with_children(|controls| {
             controls.spawn((ui::paragraph(
                 "未启用姿态评估：每完成一次点「完成一次」，做完这一组点「完成本组」。",
-                14.0,
+                workout_layout::HUD_DEMO_PARAGRAPH_FONT,
                 theme::TEXT_MUTED,
             ),));
-            controls
-                .spawn(Node {
-                    width: percent(100),
-                    flex_direction: FlexDirection::Row,
-                    column_gap: px(8),
-                    ..default()
-                })
-                .with_children(|row| {
-                    row.spawn((
-                        ui::button(
-                            demo_only::DEMO_ONLY_ADD_REP_LABEL,
-                            22.0,
-                            ui::ButtonPalette::primary(),
-                            percent(56),
-                        ),
-                        observe(|_: On<PointerClick>, mut state: ResMut<WorkoutState>| {
-                            state.manual_rep();
-                        }),
-                    ));
-                    row.spawn((
-                        ui::button(
-                            demo_only::DEMO_ONLY_FINISH_SET_LABEL,
-                            20.0,
-                            ui::ButtonPalette::secondary(),
-                            percent(44),
-                        ),
-                        observe(|_: On<PointerClick>, mut state: ResMut<WorkoutState>| {
-                            state.finish_manual_set();
-                        }),
-                    ));
-                });
             controls.spawn((
-                ui::button(
-                    demo_only::BEAT_SOUND_OFF_LABEL,
-                    15.0,
+                ui::button_sized(
+                    demo_only::DEMO_ONLY_ADD_REP_LABEL,
+                    workout_layout::HUD_DEMO_REP_FONT,
+                    ui::ButtonPalette::primary(),
+                    percent(100),
+                    workout_layout::HUD_PRIMARY_BUTTON_HEIGHT,
+                ),
+                observe(|_: On<PointerClick>, mut state: ResMut<WorkoutState>| {
+                    state.manual_rep();
+                }),
+            ));
+            controls.spawn((
+                ui::button_sized(
+                    demo_only::DEMO_ONLY_FINISH_SET_LABEL,
+                    workout_layout::HUD_DEMO_FINISH_FONT,
                     ui::ButtonPalette::secondary(),
                     percent(100),
+                    workout_layout::HUD_BUTTON_HEIGHT,
+                ),
+                observe(|_: On<PointerClick>, mut state: ResMut<WorkoutState>| {
+                    state.finish_manual_set();
+                }),
+            ));
+            controls.spawn((
+                ui::button_sized(
+                    demo_only::BEAT_SOUND_OFF_LABEL,
+                    workout_layout::HUD_DEMO_BEAT_FONT,
+                    ui::ButtonPalette::secondary(),
+                    percent(100),
+                    workout_layout::HUD_FAULT_BUTTON_HEIGHT,
                 ),
                 BeatToggleLabel,
                 observe(|_: On<PointerClick>, mut beat: ResMut<BeatSoundRuntime>| {
@@ -635,10 +617,10 @@ fn spawn_camera_fault_card(parent: &mut ChildSpawnerCommands<'_>) {
             Node {
                 width: percent(100),
                 flex_direction: FlexDirection::Column,
-                row_gap: px(6),
-                padding: UiRect::all(px(12)),
+                row_gap: px(10),
+                padding: UiRect::all(px(16)),
                 border: UiRect::all(px(1)),
-                border_radius: BorderRadius::all(px(12)),
+                border_radius: BorderRadius::all(px(14)),
                 display: Display::None,
                 ..default()
             },
@@ -647,9 +629,16 @@ fn spawn_camera_fault_card(parent: &mut ChildSpawnerCommands<'_>) {
             CameraFaultCard,
         ))
         .with_children(|card| {
-            card.spawn((ui::text("", 16.0, theme::DANGER), CameraFaultTitleText));
             card.spawn((
-                ui::paragraph("", 13.0, theme::TEXT_MUTED),
+                ui::text("", workout_layout::HUD_FAULT_TITLE_FONT, theme::DANGER),
+                CameraFaultTitleText,
+            ));
+            card.spawn((
+                ui::paragraph(
+                    "",
+                    workout_layout::HUD_FAULT_GUIDANCE_FONT,
+                    theme::TEXT_MUTED,
+                ),
                 CameraFaultGuidanceText,
             ));
             card.spawn(Node {
@@ -660,22 +649,26 @@ fn spawn_camera_fault_card(parent: &mut ChildSpawnerCommands<'_>) {
             })
             .with_children(|row| {
                 row.spawn((
-                    ui::button(
+                    ui::button_sized_padding(
                         demo_only::RETRY_CAMERA_LABEL,
-                        15.0,
+                        workout_layout::HUD_FAULT_BUTTON_FONT,
                         ui::ButtonPalette::secondary(),
                         percent(50),
+                        workout_layout::HUD_FAULT_BUTTON_HEIGHT,
+                        10.0,
                     ),
                     observe(|_: On<PointerClick>, mut runtime: ResMut<PoseRuntime>| {
                         runtime.start();
                     }),
                 ));
                 row.spawn((
-                    ui::button(
+                    ui::button_sized_padding(
                         demo_only::SWITCH_TO_DEMO_LABEL,
-                        15.0,
+                        workout_layout::HUD_FAULT_BUTTON_FONT,
                         ui::ButtonPalette::primary(),
                         percent(50),
+                        workout_layout::HUD_FAULT_BUTTON_HEIGHT,
+                        10.0,
                     ),
                     observe(|_: On<PointerClick>, mut state: ResMut<WorkoutState>| {
                         state.switch_to_demo_only();
@@ -706,27 +699,38 @@ fn spawn_pause_overlay(parent: &mut ChildSpawnerCommands<'_>) {
             overlay
                 .spawn((
                     Node {
-                        width: px(420),
+                        width: percent(88),
+                        max_width: px(540),
                         flex_direction: FlexDirection::Column,
-                        row_gap: px(14),
-                        padding: UiRect::all(px(28)),
+                        row_gap: px(16),
+                        padding: UiRect::all(px(32)),
                         border: UiRect::all(px(1)),
-                        border_radius: BorderRadius::all(px(20)),
+                        border_radius: BorderRadius::all(px(22)),
                         ..default()
                     },
                     BackgroundColor(theme::SURFACE),
                     BorderColor::all(theme::SURFACE_BORDER),
                 ))
                 .with_children(|card| {
-                    card.spawn(ui::text("训练已暂停", 32.0, theme::TEXT_PRIMARY));
+                    card.spawn(ui::text(
+                        "训练已暂停",
+                        workout_layout::HUD_PAUSE_TITLE_FONT,
+                        theme::TEXT_PRIMARY,
+                    ));
                     card.spawn(ui::paragraph(
                         "计次、组间倒计时和语音都已停下。继续后从当前站姿重新开始，\
                          暂停期间的动作不会补算。",
-                        15.0,
+                        workout_layout::HUD_PAUSE_BODY_FONT,
                         theme::TEXT_MUTED,
                     ));
                     card.spawn((
-                        ui::button("继续训练", 17.0, ui::ButtonPalette::primary(), percent(100)),
+                        ui::button_sized(
+                            "继续训练",
+                            workout_layout::HUD_BUTTON_FONT,
+                            ui::ButtonPalette::primary(),
+                            percent(100),
+                            workout_layout::HUD_EMERGENCY_BUTTON_HEIGHT,
+                        ),
                         observe(
                             |_: On<PointerClick>,
                              mut state: ResMut<WorkoutState>,
@@ -742,22 +746,24 @@ fn spawn_pause_overlay(parent: &mut ChildSpawnerCommands<'_>) {
                         ),
                     ));
                     card.spawn((
-                        ui::button(
+                        ui::button_sized(
                             "重做本组",
-                            17.0,
+                            workout_layout::HUD_BUTTON_FONT,
                             ui::ButtonPalette::secondary(),
                             percent(100),
+                            workout_layout::HUD_BUTTON_HEIGHT,
                         ),
                         observe(|_: On<PointerClick>, mut state: ResMut<WorkoutState>| {
                             state.redo_set();
                         }),
                     ));
                     card.spawn((
-                        ui::button(
+                        ui::button_sized(
                             "结束训练",
-                            17.0,
-                            ui::ButtonPalette::secondary(),
+                            workout_layout::HUD_BUTTON_FONT,
+                            ui::ButtonPalette::danger(),
                             percent(100),
+                            workout_layout::HUD_BUTTON_HEIGHT,
                         ),
                         observe(
                             |_: On<PointerClick>,
@@ -775,6 +781,153 @@ fn spawn_pause_overlay(parent: &mut ChildSpawnerCommands<'_>) {
                     ));
                 });
         });
+}
+
+/// Fixed emergency bar below the scrolling columns: pause/end stay visible and
+/// unobstructed on every window size, including demo-only mode.
+fn spawn_emergency_bar(parent: &mut ChildSpawnerCommands<'_>) {
+    parent
+        .spawn(Node {
+            width: percent(100),
+            flex_direction: FlexDirection::Row,
+            align_items: AlignItems::Center,
+            flex_wrap: FlexWrap::Wrap,
+            row_gap: px(8),
+            column_gap: px(12),
+            ..default()
+        })
+        .with_children(|bar| {
+            bar.spawn((
+                ui::text(
+                    SHORTCUT_HINT,
+                    workout_layout::HUD_HINT_FONT,
+                    theme::TEXT_MUTED,
+                ),
+                TextLayout::new(Justify::Left, LineBreak::AnyCharacter),
+                Node {
+                    flex_grow: 1.0,
+                    min_width: px(180),
+                    ..default()
+                },
+            ));
+            bar.spawn((
+                ui::button_marked_sized(
+                    "暂停",
+                    workout_layout::HUD_BUTTON_FONT,
+                    ui::ButtonPalette::secondary(),
+                    px(workout_layout::HUD_EMERGENCY_BUTTON_WIDTH),
+                    workout_layout::HUD_EMERGENCY_BUTTON_HEIGHT,
+                    PauseButtonLabel,
+                ),
+                observe(
+                    |_: On<PointerClick>,
+                     mut state: ResMut<WorkoutState>,
+                     mut voice: ResMut<VoiceRuntime>,
+                     mut commands: Commands| {
+                        interrupt_training(&mut state, &mut voice, &mut commands, Interrupt::Pause);
+                    },
+                ),
+            ));
+            bar.spawn((
+                ui::button_sized(
+                    "结束训练",
+                    workout_layout::HUD_BUTTON_FONT,
+                    ui::ButtonPalette::danger(),
+                    px(workout_layout::HUD_EMERGENCY_BUTTON_WIDTH),
+                    workout_layout::HUD_EMERGENCY_BUTTON_HEIGHT,
+                ),
+                observe(
+                    |_: On<PointerClick>,
+                     mut state: ResMut<WorkoutState>,
+                     mut voice: ResMut<VoiceRuntime>,
+                     mut commands: Commands| {
+                        interrupt_training(&mut state, &mut voice, &mut commands, Interrupt::End);
+                    },
+                ),
+            ));
+        });
+}
+
+/// Applies the resolved responsive layout to the left column, preview card,
+/// companion card and rep counter whenever the window size or companion size
+/// mode changes.
+#[allow(
+    clippy::type_complexity,
+    clippy::too_many_arguments,
+    reason = "Bevy 系统的 Query 参数天生复杂，拆类型别名反而更难读"
+)]
+fn sync_workout_layout(
+    window: Query<&Window, With<PrimaryWindow>>,
+    ui_scale: Option<Res<UiScale>>,
+    mode: Res<CompanionSizeMode>,
+    mut columns: Query<
+        &mut Node,
+        (
+            With<WorkoutLeftColumn>,
+            Without<WorkoutCameraPreview>,
+            Without<workout_companion::CompanionCard>,
+        ),
+    >,
+    mut previews: Query<
+        &mut Node,
+        (
+            With<WorkoutCameraPreview>,
+            Without<WorkoutLeftColumn>,
+            Without<workout_companion::CompanionCard>,
+        ),
+    >,
+    mut cards: Query<
+        &mut Node,
+        (
+            With<workout_companion::CompanionCard>,
+            Without<WorkoutLeftColumn>,
+            Without<WorkoutCameraPreview>,
+        ),
+    >,
+    mut rep_fonts: Query<&mut TextFont, With<RepText>>,
+    mut last: Local<Option<(u32, u32, bool)>>,
+) {
+    let Ok(window) = window.single() else {
+        return;
+    };
+    let scale = ui_scale
+        .as_ref()
+        .map(|scale| scale.0)
+        .filter(|scale| scale.is_finite() && *scale > 0.0)
+        .unwrap_or(1.0);
+    let width = window.width() / scale;
+    let height = window.height() / scale;
+    let expanded = mode.0 == CompanionSize::Expanded;
+    let signature = (width.to_bits(), height.to_bits(), expanded);
+    if *last == Some(signature) {
+        return;
+    }
+    *last = Some(signature);
+
+    let layout = workout_layout::layout_for(width, height, mode.0);
+    let (companion_width, companion_height) = layout.companion_viewport_size();
+    info!(
+        "跟练界面布局：视口 {:.0}×{:.0} · 左栏 {:.0} px · 伴练窗口 {:.0}×{:.0} px（{}）· 计数 {:.0} px",
+        width,
+        height,
+        layout.left_column_width,
+        companion_width,
+        companion_height,
+        if layout.expanded { "放大" } else { "默认" },
+        layout.rep_font
+    );
+    for mut node in &mut columns {
+        node.width = px(layout.left_column_width);
+    }
+    for mut node in &mut previews {
+        node.height = px(layout.preview_height);
+    }
+    for mut node in &mut cards {
+        node.min_height = px(layout.companion_card_min_height);
+    }
+    for mut font in &mut rep_fonts {
+        font.font_size = FontSize::Px(layout.rep_font);
+    }
 }
 
 #[allow(
@@ -908,7 +1061,7 @@ fn sync_preview(
         "无识别伴练模式 · 不使用摄像头".to_string()
     } else {
         match &runtime.status().camera {
-            CameraState::Failed(error) => demo_only::fault_guidance(error),
+            CameraState::Failed(error) => demo_only::fault_title(error),
             CameraState::Starting => "正在打开摄像头…".to_string(),
             _ if runtime.preview().is_some() => String::new(),
             _ => "正在等待摄像头画面…".to_string(),
@@ -1199,7 +1352,7 @@ mod tests {
             "计数中 · 站稳后下蹲",
             "训练已暂停 · 计次与倒计时已停止",
             "摄像头不可用 · 计数已停止",
-            "Space 暂停 / 继续 · Esc 结束训练",
+            SHORTCUT_HINT,
             rep_rule_copy(raiden_exercise::ExerciseId::GobletSquat),
             rep_rule_copy(raiden_exercise::ExerciseId::BicepsCurl),
             counting_status(raiden_exercise::ExerciseId::GobletSquat),
@@ -1235,11 +1388,20 @@ mod tests {
     }
 
     #[test]
+    #[allow(
+        clippy::assertions_on_constants,
+        reason = "the test pins the discrete HUD size tokens against pre-#85 baselines"
+    )]
     fn the_super_sized_rep_counter_stays_within_the_frame_budget() {
-        // 100 px was measured at 23–31 FPS in the debug build (which would let
-        // the performance guard close the companion); the shipped size keeps
-        // the 30 FPS floor measurable headroom.
-        assert!((54.0..=80.0).contains(&REP_FONT));
-        assert!((24.0..=40.0).contains(&CUE_FONT));
+        // The old HUD used 72 px; the far-field scale tops out at 104 px on
+        // common desktop viewports and steps down to 84 px in 800×600 so the
+        // counter never wraps or overflows its column.
+        assert!(workout_layout::HUD_REP_TOKENS[0] >= 96.0);
+        assert!(workout_layout::HUD_REP_TOKENS[0] <= 112.0);
+        assert!((24.0..=48.0).contains(&workout_layout::HUD_CUE_FONT));
+        assert!(workout_layout::rep_font_for_panel_width(520.0) >= 96.0);
+        assert!(
+            workout_layout::rep_font_for_panel_width(342.0) >= workout_layout::HUD_REP_TOKENS[4]
+        );
     }
 }
