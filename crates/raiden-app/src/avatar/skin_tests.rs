@@ -273,7 +273,7 @@ impl SkinnedFixture {
         }
 
         let mut role_slots = BTreeMap::new();
-        for role in BoneRole::ALL {
+        for role in raiden_avatar::CORE_BONES {
             let name = skeleton.node_name(role).expect("role name");
             let node_index = data
                 .nodes

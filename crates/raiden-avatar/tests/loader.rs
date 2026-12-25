@@ -70,6 +70,69 @@ fn the_synthetic_springbone_fixture_is_classified_into_hair_skirt_and_cloth() {
 }
 
 #[test]
+fn the_synthetic_detail_bones_fixture_binds_the_optional_roles() {
+    let bytes = include_bytes!("fixtures/synthetic-detail-bones.glb");
+    let avatar = validate_glb(bytes).expect("detail-bones fixture");
+    let skeleton = avatar.skeleton();
+    assert_eq!(skeleton.len(), 51);
+    assert!(skeleton.missing_required().is_empty());
+    let expected = [
+        (BoneRole::Hips, "mixamorig:Hips"),
+        (BoneRole::Chest, "mixamorig:Spine2"),
+        (BoneRole::LeftShoulder, "mixamorig:LeftShoulder"),
+        (BoneRole::RightShoulder, "mixamorig:RightShoulder"),
+        (BoneRole::LeftThumb1, "mixamorig:LeftHandThumb1"),
+        (BoneRole::LeftThumb3, "mixamorig:LeftHandThumb3"),
+        (BoneRole::LeftIndex2, "mixamorig:LeftHandIndex2"),
+        (BoneRole::RightMiddle1, "mixamorig:RightHandMiddle1"),
+        (BoneRole::RightRing3, "mixamorig:RightHandRing3"),
+        (BoneRole::LeftPinky2, "mixamorig:LeftHandPinky2"),
+        (BoneRole::LeftToe, "mixamorig:LeftToeBase"),
+        (BoneRole::RightToe, "mixamorig:RightToeBase"),
+    ];
+    for (role, name) in expected {
+        assert_eq!(skeleton.node_name(role), Some(name));
+    }
+    // The hair chain remains a spring chain; no shoulder/finger/toe bone is.
+    assert_eq!(avatar.spring_chains().len(), 1);
+    let joints = &avatar.spring_chains()[0].joints;
+    assert_eq!(
+        joints,
+        &["Hair_Front_1".to_string(), "Hair_Front_2".to_string()]
+    );
+}
+
+#[test]
+fn a_simplified_model_without_detail_bones_still_validates_and_never_falls_back() {
+    let directory = tempdir().unwrap();
+    let path = directory.path().join("simple.glb");
+    // Minimal Mixamo-style humanoid: no shoulders, no fingers, no toes.
+    write(&path, &minimal_glb(true));
+    let loader = GlbAvatarLoader::new();
+    let outcome = loader.load(&path);
+    assert_eq!(
+        outcome.status,
+        AvatarLoadStatus::External {
+            name: "simple.glb".to_string()
+        }
+    );
+    assert!(!outcome.status.is_fallback());
+    let skeleton = outcome.avatar.skeleton();
+    assert_eq!(skeleton.len(), 14);
+    assert!(skeleton.missing_required().is_empty());
+    for role in [
+        BoneRole::LeftShoulder,
+        BoneRole::RightShoulder,
+        BoneRole::LeftThumb1,
+        BoneRole::RightPinky3,
+        BoneRole::LeftToe,
+        BoneRole::RightToe,
+    ] {
+        assert!(!skeleton.contains(role), "{role:?} must be optional");
+    }
+}
+
+#[test]
 fn the_loader_starts_on_the_builtin_avatar() {
     let loader = GlbAvatarLoader::new();
     let outcome = loader.load_builtin();

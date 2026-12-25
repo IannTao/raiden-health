@@ -10,9 +10,11 @@ use std::collections::BTreeMap;
 
 /// A joint the demonstration can drive directly.
 ///
-/// Only the five roles in [`REQUIRED_BONES`] are mandatory. Optional roles are
+/// Only the six roles in [`REQUIRED_BONES`] are mandatory. Optional roles are
 /// used when present so external characters keep their arms and feet attached
-/// to the same motion.
+/// to the same motion, and richer rigs can add shoulder/clavicle lift, simplified
+/// finger grip curls and toe flexion.
+#[repr(u8)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum BoneRole {
     Hips,
@@ -20,41 +22,225 @@ pub enum BoneRole {
     Chest,
     Neck,
     Head,
+    LeftShoulder,
     LeftUpperArm,
     LeftForeArm,
     LeftHand,
+    LeftThumb1,
+    LeftThumb2,
+    LeftThumb3,
+    LeftIndex1,
+    LeftIndex2,
+    LeftIndex3,
+    LeftMiddle1,
+    LeftMiddle2,
+    LeftMiddle3,
+    LeftRing1,
+    LeftRing2,
+    LeftRing3,
+    LeftPinky1,
+    LeftPinky2,
+    LeftPinky3,
+    RightShoulder,
     RightUpperArm,
     RightForeArm,
     RightHand,
+    RightThumb1,
+    RightThumb2,
+    RightThumb3,
+    RightIndex1,
+    RightIndex2,
+    RightIndex3,
+    RightMiddle1,
+    RightMiddle2,
+    RightMiddle3,
+    RightRing1,
+    RightRing2,
+    RightRing3,
+    RightPinky1,
+    RightPinky2,
+    RightPinky3,
     LeftThigh,
     LeftShin,
     LeftFoot,
+    LeftToe,
     RightThigh,
     RightShin,
     RightFoot,
+    RightToe,
 }
 
+/// The 17 canonical humanoid bones that every V1 rig drives.
+pub const CORE_BONES: [BoneRole; 17] = [
+    BoneRole::Hips,
+    BoneRole::Spine,
+    BoneRole::Chest,
+    BoneRole::Neck,
+    BoneRole::Head,
+    BoneRole::LeftUpperArm,
+    BoneRole::LeftForeArm,
+    BoneRole::LeftHand,
+    BoneRole::RightUpperArm,
+    BoneRole::RightForeArm,
+    BoneRole::RightHand,
+    BoneRole::LeftThigh,
+    BoneRole::LeftShin,
+    BoneRole::LeftFoot,
+    BoneRole::RightThigh,
+    BoneRole::RightShin,
+    BoneRole::RightFoot,
+];
+
 impl BoneRole {
-    /// Every role the runtime knows how to animate.
-    pub const ALL: [Self; 17] = [
+    /// Every role the runtime knows how to animate, in topological
+    /// parent-before-child order. The optional shoulder, finger and toe roles
+    /// are silently skipped by rigs that do not contain them.
+    pub const ALL: [Self; 51] = [
         Self::Hips,
         Self::Spine,
         Self::Chest,
         Self::Neck,
         Self::Head,
+        Self::LeftShoulder,
         Self::LeftUpperArm,
         Self::LeftForeArm,
         Self::LeftHand,
+        Self::LeftThumb1,
+        Self::LeftThumb2,
+        Self::LeftThumb3,
+        Self::LeftIndex1,
+        Self::LeftIndex2,
+        Self::LeftIndex3,
+        Self::LeftMiddle1,
+        Self::LeftMiddle2,
+        Self::LeftMiddle3,
+        Self::LeftRing1,
+        Self::LeftRing2,
+        Self::LeftRing3,
+        Self::LeftPinky1,
+        Self::LeftPinky2,
+        Self::LeftPinky3,
+        Self::RightShoulder,
         Self::RightUpperArm,
         Self::RightForeArm,
         Self::RightHand,
+        Self::RightThumb1,
+        Self::RightThumb2,
+        Self::RightThumb3,
+        Self::RightIndex1,
+        Self::RightIndex2,
+        Self::RightIndex3,
+        Self::RightMiddle1,
+        Self::RightMiddle2,
+        Self::RightMiddle3,
+        Self::RightRing1,
+        Self::RightRing2,
+        Self::RightRing3,
+        Self::RightPinky1,
+        Self::RightPinky2,
+        Self::RightPinky3,
         Self::LeftThigh,
         Self::LeftShin,
         Self::LeftFoot,
+        Self::LeftToe,
         Self::RightThigh,
         Self::RightShin,
         Self::RightFoot,
+        Self::RightToe,
     ];
+
+    /// Whether this role is part of the 17-bone canonical core.
+    pub const fn is_core(self) -> bool {
+        matches!(
+            self,
+            Self::Hips
+                | Self::Spine
+                | Self::Chest
+                | Self::Neck
+                | Self::Head
+                | Self::LeftUpperArm
+                | Self::LeftForeArm
+                | Self::LeftHand
+                | Self::RightUpperArm
+                | Self::RightForeArm
+                | Self::RightHand
+                | Self::LeftThigh
+                | Self::LeftShin
+                | Self::LeftFoot
+                | Self::RightThigh
+                | Self::RightShin
+                | Self::RightFoot
+        )
+    }
+
+    /// Whether this role is one of the optional shoulder/clavicle bones.
+    pub const fn is_shoulder(self) -> bool {
+        matches!(self, Self::LeftShoulder | Self::RightShoulder)
+    }
+
+    /// Whether this role is one of the optional toe bones.
+    pub const fn is_toe(self) -> bool {
+        matches!(self, Self::LeftToe | Self::RightToe)
+    }
+
+    /// Whether this role is one of the simplified finger phalanges.
+    pub const fn is_finger(self) -> bool {
+        matches!(
+            self,
+            Self::LeftThumb1
+                | Self::LeftThumb2
+                | Self::LeftThumb3
+                | Self::LeftIndex1
+                | Self::LeftIndex2
+                | Self::LeftIndex3
+                | Self::LeftMiddle1
+                | Self::LeftMiddle2
+                | Self::LeftMiddle3
+                | Self::LeftRing1
+                | Self::LeftRing2
+                | Self::LeftRing3
+                | Self::LeftPinky1
+                | Self::LeftPinky2
+                | Self::LeftPinky3
+                | Self::RightThumb1
+                | Self::RightThumb2
+                | Self::RightThumb3
+                | Self::RightIndex1
+                | Self::RightIndex2
+                | Self::RightIndex3
+                | Self::RightMiddle1
+                | Self::RightMiddle2
+                | Self::RightMiddle3
+                | Self::RightRing1
+                | Self::RightRing2
+                | Self::RightRing3
+                | Self::RightPinky1
+                | Self::RightPinky2
+                | Self::RightPinky3
+        )
+    }
+
+    /// Whether this finger role belongs to the left hand.
+    pub const fn is_left_finger(self) -> bool {
+        matches!(
+            self,
+            Self::LeftThumb1
+                | Self::LeftThumb2
+                | Self::LeftThumb3
+                | Self::LeftIndex1
+                | Self::LeftIndex2
+                | Self::LeftIndex3
+                | Self::LeftMiddle1
+                | Self::LeftMiddle2
+                | Self::LeftMiddle3
+                | Self::LeftRing1
+                | Self::LeftRing2
+                | Self::LeftRing3
+                | Self::LeftPinky1
+                | Self::LeftPinky2
+                | Self::LeftPinky3
+        )
+    }
 
     /// Chinese label used in validation messages.
     pub const fn label(self) -> &'static str {
@@ -64,18 +250,32 @@ impl BoneRole {
             Self::Chest => "胸部",
             Self::Neck => "颈部",
             Self::Head => "头部",
+            Self::LeftShoulder => "左肩",
             Self::LeftUpperArm => "左上臂",
             Self::LeftForeArm => "左前臂",
             Self::LeftHand => "左手",
+            Self::LeftThumb1 | Self::LeftThumb2 | Self::LeftThumb3 => "左拇指",
+            Self::LeftIndex1 | Self::LeftIndex2 | Self::LeftIndex3 => "左食指",
+            Self::LeftMiddle1 | Self::LeftMiddle2 | Self::LeftMiddle3 => "左中指",
+            Self::LeftRing1 | Self::LeftRing2 | Self::LeftRing3 => "左无名指",
+            Self::LeftPinky1 | Self::LeftPinky2 | Self::LeftPinky3 => "左小指",
+            Self::RightShoulder => "右肩",
             Self::RightUpperArm => "右上臂",
             Self::RightForeArm => "右前臂",
             Self::RightHand => "右手",
+            Self::RightThumb1 | Self::RightThumb2 | Self::RightThumb3 => "右拇指",
+            Self::RightIndex1 | Self::RightIndex2 | Self::RightIndex3 => "右食指",
+            Self::RightMiddle1 | Self::RightMiddle2 | Self::RightMiddle3 => "右中指",
+            Self::RightRing1 | Self::RightRing2 | Self::RightRing3 => "右无名指",
+            Self::RightPinky1 | Self::RightPinky2 | Self::RightPinky3 => "右小指",
             Self::LeftThigh => "左大腿",
             Self::LeftShin => "左小腿",
             Self::LeftFoot => "左脚",
+            Self::LeftToe => "左脚趾",
             Self::RightThigh => "右大腿",
             Self::RightShin => "右小腿",
             Self::RightFoot => "右脚",
+            Self::RightToe => "右脚趾",
         }
     }
 }
@@ -163,6 +363,12 @@ pub(crate) fn classify_bone_match(raw: &str) -> Option<BoneMatch> {
         return None;
     }
 
+    // Optional finger phalanges carry a 1-3 segment index and side marker, so
+    // handle them before generic trailing-digit trimming strips that index.
+    if let Some(matched) = finger_match(&name, is_def) {
+        return Some(matched);
+    }
+
     // Rigify's deform spine chain has one hips root and separate torso/head
     // segments. Handle the full segment name before any trailing-digit trim.
     if is_def && let Some(role) = rigify_spine_role(&name) {
@@ -173,6 +379,16 @@ pub(crate) fn classify_bone_match(raw: &str) -> Option<BoneMatch> {
     // chest segments and must not be collapsed by trailing-digit stripping.
     if let Some(role) = mmd_centre_role(&name) {
         return Some(BoneMatch { role, priority: 2 });
+    }
+
+    // Mixamo/Unreal style numbered spine segments: `Spine1` is still the
+    // mid-spine while `Spine2`/`Spine3` are the chest.
+    if let Some(role) = match name.as_str() {
+        "spine1" => Some(BoneRole::Spine),
+        "spine2" | "spine3" => Some(BoneRole::Chest),
+        _ => None,
+    } {
+        return Some(BoneMatch { role, priority: 1 });
     }
 
     let stem = name.trim_end_matches(|character: char| character.is_ascii_digit());
@@ -241,6 +457,163 @@ fn side_candidates(stem: &str) -> impl Iterator<Item = (Side, &str)> {
     candidates.into_iter()
 }
 
+const LEFT_FINGERS: [[BoneRole; 3]; 5] = [
+    [
+        BoneRole::LeftThumb1,
+        BoneRole::LeftThumb2,
+        BoneRole::LeftThumb3,
+    ],
+    [
+        BoneRole::LeftIndex1,
+        BoneRole::LeftIndex2,
+        BoneRole::LeftIndex3,
+    ],
+    [
+        BoneRole::LeftMiddle1,
+        BoneRole::LeftMiddle2,
+        BoneRole::LeftMiddle3,
+    ],
+    [
+        BoneRole::LeftRing1,
+        BoneRole::LeftRing2,
+        BoneRole::LeftRing3,
+    ],
+    [
+        BoneRole::LeftPinky1,
+        BoneRole::LeftPinky2,
+        BoneRole::LeftPinky3,
+    ],
+];
+const RIGHT_FINGERS: [[BoneRole; 3]; 5] = [
+    [
+        BoneRole::RightThumb1,
+        BoneRole::RightThumb2,
+        BoneRole::RightThumb3,
+    ],
+    [
+        BoneRole::RightIndex1,
+        BoneRole::RightIndex2,
+        BoneRole::RightIndex3,
+    ],
+    [
+        BoneRole::RightMiddle1,
+        BoneRole::RightMiddle2,
+        BoneRole::RightMiddle3,
+    ],
+    [
+        BoneRole::RightRing1,
+        BoneRole::RightRing2,
+        BoneRole::RightRing3,
+    ],
+    [
+        BoneRole::RightPinky1,
+        BoneRole::RightPinky2,
+        BoneRole::RightPinky3,
+    ],
+];
+
+const FINGER_TOKENS: [(&str, usize); 11] = [
+    ("thumb", 0),
+    ("index", 1),
+    ("middle", 2),
+    ("ring", 3),
+    ("pinky", 4),
+    ("little", 4),
+    ("親指", 0),
+    ("人指", 1),
+    ("中指", 2),
+    ("薬指", 3),
+    ("小指", 4),
+];
+
+/// Matches finger phalanges across Mixamo (`LeftHandThumb1`), Blender/Rigify
+/// (`thumb.01.L`, `DEF-f_index.02.R`) and MMD (`親指１.L`, `左人指2`) names.
+///
+/// `name` is already lower-cased, prefix-stripped and alphanumeric-only, so
+/// dots/underscores are gone (`DEF-f_index.01.L` -> `findex01l`).
+fn finger_match(name: &str, is_def: bool) -> Option<BoneMatch> {
+    let (token, finger) = FINGER_TOKENS
+        .iter()
+        .find_map(|(token, finger)| name.contains(token).then_some((*token, *finger)))?;
+    let remainder = name.replacen(token, "", 1);
+    let mmd_side = remainder.contains('左') || remainder.contains('右');
+    let mmd_deform = !mmd_side
+        && remainder
+            .replace("hand", "")
+            .replace("finger", "")
+            .contains('d');
+    let mut parsed_segment = None;
+    let mut digits = String::new();
+    for character in remainder.chars() {
+        if character.is_ascii_digit() {
+            digits.push(character);
+        } else if !digits.is_empty() {
+            if parsed_segment.is_none() {
+                parsed_segment = digits.parse::<u8>().ok();
+            }
+            digits.clear();
+        }
+    }
+    if !digits.is_empty() && parsed_segment.is_none() {
+        parsed_segment = digits.parse::<u8>().ok();
+    }
+    let parsed_segment = parsed_segment?;
+    // MMD numbers the three thumb joints 0, 1, 2 (proximal to distal); some
+    // exporters relabel them 1-3, so accept both spellings for `親指`.
+    let segment = if token == "親指" {
+        match parsed_segment {
+            0 => 1,
+            1 => 2,
+            2 | 3 => 3,
+            _ => return None,
+        }
+    } else if (1..=3).contains(&parsed_segment) {
+        parsed_segment
+    } else {
+        return None;
+    };
+    let cleaned = remainder
+        .replace("hand", "")
+        .replace("finger", "")
+        .replace("left", "")
+        .replace("right", "")
+        .replace(['左', '右', 'd', 'f'], "")
+        .chars()
+        .filter(|character| !character.is_ascii_digit())
+        .collect::<String>();
+    let left_marker = remainder.contains("left") || remainder.contains('左');
+    let right_marker = remainder.contains("right") || remainder.contains('右');
+    let side = match (left_marker, right_marker) {
+        (true, false) => Some(Side::Left),
+        (false, true) => Some(Side::Right),
+        _ => match cleaned.as_str() {
+            "l" => Some(Side::Left),
+            "r" => Some(Side::Right),
+            _ => None,
+        },
+    };
+    let side = side?;
+    if !mmd_side && !mmd_deform && !matches!(cleaned.as_str(), "" | "l" | "r") {
+        return None;
+    }
+    if (mmd_side || mmd_deform) && !cleaned.is_empty() && !matches!(cleaned.as_str(), "l" | "r") {
+        return None;
+    }
+    let index = usize::from(segment - 1);
+    let role = match side {
+        Side::Left => LEFT_FINGERS[finger][index],
+        Side::Right => RIGHT_FINGERS[finger][index],
+    };
+    let priority = if is_def || mmd_deform {
+        3
+    } else if mmd_side || !token.is_ascii() {
+        2
+    } else {
+        1
+    };
+    Some(BoneMatch { role, priority })
+}
+
 fn centre_role(stem: &str) -> Option<BoneRole> {
     match stem {
         "hips" | "hip" | "pelvis" => Some(BoneRole::Hips),
@@ -270,6 +643,7 @@ fn role_for_side(side: Side, rest: &str) -> Option<BoneRole> {
         |left_role: BoneRole, right_role: BoneRole| Some(if left { left_role } else { right_role });
     match rest {
         // Match "forearm"/"lowerarm" before the generic arm pattern.
+        "shoulder" | "clavicle" | "collar" => arm(BoneRole::LeftShoulder, BoneRole::RightShoulder),
         "forearm" | "lowerarm" | "loarm" => arm(BoneRole::LeftForeArm, BoneRole::RightForeArm),
         "upperarm" | "arm" | "uparm" => arm(BoneRole::LeftUpperArm, BoneRole::RightUpperArm),
         "hand" | "wrist" => arm(BoneRole::LeftHand, BoneRole::RightHand),
@@ -279,6 +653,7 @@ fn role_for_side(side: Side, rest: &str) -> Option<BoneRole> {
             arm(BoneRole::LeftShin, BoneRole::RightShin)
         }
         "foot" | "ankle" => arm(BoneRole::LeftFoot, BoneRole::RightFoot),
+        "toe" | "toebase" => arm(BoneRole::LeftToe, BoneRole::RightToe),
         _ => None,
     }
 }
@@ -289,6 +664,8 @@ fn mmd_side_role(side: Side, rest: &str) -> Option<(BoneRole, u8)> {
     let left = side == Side::Left;
     let (left_role, right_role, priority) = match rest {
         "腕" => (BoneRole::LeftUpperArm, BoneRole::RightUpperArm, 2),
+        "肩" => (BoneRole::LeftShoulder, BoneRole::RightShoulder, 2),
+        "肩d" => (BoneRole::LeftShoulder, BoneRole::RightShoulder, 3),
         "ひじ" => (BoneRole::LeftForeArm, BoneRole::RightForeArm, 2),
         "手首" => (BoneRole::LeftHand, BoneRole::RightHand, 2),
         "足" => (BoneRole::LeftThigh, BoneRole::RightThigh, 2),
@@ -297,6 +674,8 @@ fn mmd_side_role(side: Side, rest: &str) -> Option<(BoneRole, u8)> {
         "ひざd" => (BoneRole::LeftShin, BoneRole::RightShin, 3),
         "足首" => (BoneRole::LeftFoot, BoneRole::RightFoot, 2),
         "足首d" => (BoneRole::LeftFoot, BoneRole::RightFoot, 3),
+        "つま先" => (BoneRole::LeftToe, BoneRole::RightToe, 2),
+        "つま先d" => (BoneRole::LeftToe, BoneRole::RightToe, 3),
         _ => return None,
     };
     Some((if left { left_role } else { right_role }, priority))
@@ -413,6 +792,8 @@ mod tests {
             classify_bone("mixamorig:LeftForeArm"),
             Some(BoneRole::LeftForeArm)
         );
+        assert_eq!(classify_bone("mixamorig:Spine2"), Some(BoneRole::Chest));
+        assert_eq!(classify_bone("mixamorig:Spine1"), Some(BoneRole::Spine));
         assert_eq!(classify_bone("mixamorig:Head"), Some(BoneRole::Head));
     }
 
@@ -429,8 +810,14 @@ mod tests {
     fn ignores_props_and_unrelated_nodes() {
         assert_eq!(classify_bone("Dumbbell"), None);
         assert_eq!(classify_bone("Cube"), None);
-        assert_eq!(classify_bone("LeftShoulder"), None);
-        assert_eq!(classify_bone("mixamorig:LeftToeBase"), None);
+        assert_eq!(classify_bone("LeftShoulder"), Some(BoneRole::LeftShoulder));
+        assert_eq!(
+            classify_bone("mixamorig:LeftToeBase"),
+            Some(BoneRole::LeftToe)
+        );
+        assert_eq!(classify_bone("LeftToe_End"), None);
+        assert_eq!(classify_bone("LeftHandFinger1"), None);
+        assert_eq!(classify_bone("shoulder_twist.L"), None);
     }
 
     #[test]
@@ -553,8 +940,16 @@ mod tests {
         assert_eq!(classify_bone("DEF-shin.R"), Some(BoneRole::RightShin));
         assert_eq!(classify_bone("DEF-foot.L"), Some(BoneRole::LeftFoot));
         assert_eq!(classify_bone("DEF-foot.R"), Some(BoneRole::RightFoot));
-        assert_eq!(classify_bone("DEF-toe.L"), None);
-        assert_eq!(classify_bone("DEF-shoulder.L"), None);
+        assert_eq!(classify_bone("DEF-toe.L"), Some(BoneRole::LeftToe));
+        assert_eq!(classify_bone("DEF-toe.R"), Some(BoneRole::RightToe));
+        assert_eq!(
+            classify_bone("DEF-shoulder.L"),
+            Some(BoneRole::LeftShoulder)
+        );
+        assert_eq!(
+            classify_bone("DEF-shoulder.R"),
+            Some(BoneRole::RightShoulder)
+        );
         assert_eq!(
             classify_bone("ＤＥＦ－ｔｈｉｇｈ．Ｌ"),
             Some(BoneRole::LeftThigh)
@@ -566,7 +961,6 @@ mod tests {
             "ORG-spine",
             "ORG-spine.003",
             "ORG-shoulder.L",
-            "ORG-upper_arm.L",
             "MCH-foot_fk.L",
             "MCH-thigh_ik.L",
             "MCH-spine.003",
@@ -576,5 +970,144 @@ mod tests {
         ] {
             assert_eq!(classify_bone(control), None, "{control} must be ignored");
         }
+    }
+
+    #[test]
+    fn recognises_mixamo_shoulders_fingers_and_toes() {
+        assert_eq!(classify_bone("LeftShoulder"), Some(BoneRole::LeftShoulder));
+        assert_eq!(
+            classify_bone("mixamorig:RightShoulder"),
+            Some(BoneRole::RightShoulder)
+        );
+        assert_eq!(
+            classify_bone("mixamorig:LeftToeBase"),
+            Some(BoneRole::LeftToe)
+        );
+        assert_eq!(
+            classify_bone("mixamorig:RightToeBase"),
+            Some(BoneRole::RightToe)
+        );
+        let expected = [
+            ("LeftHandThumb1", BoneRole::LeftThumb1),
+            ("LeftHandThumb2", BoneRole::LeftThumb2),
+            ("LeftHandThumb3", BoneRole::LeftThumb3),
+            ("mixamorig:LeftHandIndex1", BoneRole::LeftIndex1),
+            ("mixamorig:LeftHandIndex2", BoneRole::LeftIndex2),
+            ("mixamorig:LeftHandIndex3", BoneRole::LeftIndex3),
+            ("RightHandMiddle1", BoneRole::RightMiddle1),
+            ("RightHandMiddle2", BoneRole::RightMiddle2),
+            ("RightHandMiddle3", BoneRole::RightMiddle3),
+            ("RightHandRing1", BoneRole::RightRing1),
+            ("RightHandRing2", BoneRole::RightRing2),
+            ("RightHandRing3", BoneRole::RightRing3),
+            ("LeftHandPinky1", BoneRole::LeftPinky1),
+            ("LeftHandPinky2", BoneRole::LeftPinky2),
+            ("LeftHandPinky3", BoneRole::LeftPinky3),
+        ];
+        for (name, role) in expected {
+            assert_eq!(classify_bone(name), Some(role), "{name}");
+        }
+    }
+
+    #[test]
+    fn recognises_rigify_def_shoulders_fingers_and_toes() {
+        let expected = [
+            ("DEF-shoulder.L", BoneRole::LeftShoulder),
+            ("DEF-shoulder.R", BoneRole::RightShoulder),
+            ("DEF-toe.L", BoneRole::LeftToe),
+            ("DEF-toe.R", BoneRole::RightToe),
+            ("DEF-thumb.01.L", BoneRole::LeftThumb1),
+            ("DEF-thumb.02.L", BoneRole::LeftThumb2),
+            ("DEF-thumb.03.L", BoneRole::LeftThumb3),
+            ("DEF-f_index.01.L", BoneRole::LeftIndex1),
+            ("DEF-f_index.02.L", BoneRole::LeftIndex2),
+            ("DEF-f_index.03.L", BoneRole::LeftIndex3),
+            ("DEF-f_middle.01.R", BoneRole::RightMiddle1),
+            ("DEF-f_middle.02.R", BoneRole::RightMiddle2),
+            ("DEF-f_middle.03.R", BoneRole::RightMiddle3),
+            ("DEF-f_ring.01.L", BoneRole::LeftRing1),
+            ("DEF-f_ring.02.L", BoneRole::LeftRing2),
+            ("DEF-f_ring.03.L", BoneRole::LeftRing3),
+            ("DEF-f_pinky.01.R", BoneRole::RightPinky1),
+            ("DEF-f_pinky.02.R", BoneRole::RightPinky2),
+            ("DEF-f_pinky.03.R", BoneRole::RightPinky3),
+        ];
+        for (name, role) in expected {
+            assert_eq!(classify_bone(name), Some(role), "{name}");
+        }
+        assert_eq!(classify_bone("ORG-f_index.01.L"), None);
+        assert_eq!(classify_bone("MCH-f_index.01.L"), None);
+        // Non-DEF Blender names work too.
+        assert_eq!(classify_bone("shoulder.L"), Some(BoneRole::LeftShoulder));
+        assert_eq!(classify_bone("toe.R"), Some(BoneRole::RightToe));
+        assert_eq!(classify_bone("thumb.01.R"), Some(BoneRole::RightThumb1));
+        assert_eq!(classify_bone("f_index.03.L"), Some(BoneRole::LeftIndex3));
+    }
+
+    #[test]
+    fn recognises_mmd_shoulders_fingers_and_toes() {
+        let expected = [
+            ("肩.L", BoneRole::LeftShoulder),
+            ("肩.R", BoneRole::RightShoulder),
+            ("つま先.L", BoneRole::LeftToe),
+            ("つま先.R", BoneRole::RightToe),
+            ("親指０.L", BoneRole::LeftThumb1),
+            ("親指１.L", BoneRole::LeftThumb2),
+            ("親指２.L", BoneRole::LeftThumb3),
+            ("親指3.L", BoneRole::LeftThumb3),
+            ("人指1.R", BoneRole::RightIndex1),
+            ("人指2.R", BoneRole::RightIndex2),
+            ("人指3.R", BoneRole::RightIndex3),
+            ("中指1.L", BoneRole::LeftMiddle1),
+            ("中指2.L", BoneRole::LeftMiddle2),
+            ("中指3.L", BoneRole::LeftMiddle3),
+            ("薬指1.R", BoneRole::RightRing1),
+            ("薬指2.R", BoneRole::RightRing2),
+            ("薬指3.R", BoneRole::RightRing3),
+            ("小指1.L", BoneRole::LeftPinky1),
+            ("小指2.L", BoneRole::LeftPinky2),
+            ("小指3.L", BoneRole::LeftPinky3),
+            ("左親指0", BoneRole::LeftThumb1),
+            ("右人指2", BoneRole::RightIndex2),
+        ];
+        for (name, role) in expected {
+            assert_eq!(classify_bone(name), Some(role), "{name}");
+        }
+        // Deform D variants outrank FK controls, IK helpers stay ignored.
+        let control = classify_bone_match("肩.L").expect("control shoulder");
+        let deform = classify_bone_match("肩D.L").expect("deform shoulder");
+        assert_eq!(deform.role, BoneRole::LeftShoulder);
+        assert!(deform.priority > control.priority);
+        let control_toe = classify_bone_match("つま先.L").expect("control toe");
+        let deform_toe = classify_bone_match("つま先D.L").expect("deform toe");
+        assert_eq!(deform_toe.role, BoneRole::LeftToe);
+        assert!(deform_toe.priority > control_toe.priority);
+        assert_eq!(classify_bone("つま先ＩＫ.L"), None);
+        assert_eq!(classify_bone("親指1補助.L"), None);
+    }
+
+    #[test]
+    fn missing_optional_detail_bones_still_satisfy_validation() {
+        let mut profile = SkeletonProfile::default();
+        for role in REQUIRED_BONES {
+            profile.insert(role, "placeholder");
+        }
+        assert!(profile.missing_required().is_empty());
+        for role in [
+            BoneRole::LeftShoulder,
+            BoneRole::RightShoulder,
+            BoneRole::LeftThumb1,
+            BoneRole::RightPinky3,
+            BoneRole::LeftToe,
+            BoneRole::RightToe,
+        ] {
+            assert!(!profile.contains(role));
+        }
+        assert_eq!(REQUIRED_BONES.len(), 6);
+        for role in BoneRole::ALL {
+            assert_eq!(role.is_core(), CORE_BONES.contains(&role));
+        }
+        assert_eq!(CORE_BONES.len(), 17);
+        assert_eq!(BoneRole::ALL.len(), 51);
     }
 }

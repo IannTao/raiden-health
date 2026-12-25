@@ -3,9 +3,10 @@
 //! External `.glb` characters rarely carry physics data, so the runtime builds
 //! small damped spring chains from the existing bone hierarchy:
 //!
-//! 1. [`detect_spring_chains`] scans the glTF node tree outside the 17 core
-//!    humanoid bones for continuous, keyword-categorised chains. Face, finger,
-//!    IK and helper/control bones are strictly blacklisted.
+//! 1. [`detect_spring_chains`] scans the glTF node tree outside the canonical
+//!    humanoid roles (17 core bones plus optional shoulder, finger and toe
+//!    roles) for continuous, keyword-categorised chains. Face, finger, IK and
+//!    helper/control bones are strictly blacklisted.
 //! 2. [`SpringChainSolver`] simulates each joint's tail with world-space
 //!    inertial Verlet integration and a damped spring toward its animated rest
 //!    direction, plus gravity, an angle cone, collider push-out and an exact
@@ -105,8 +106,9 @@ impl SpringChainKind {
 pub struct SpringChainSpec {
     /// Hair, skirt or cloth.
     pub kind: SpringChainKind,
-    /// Node names in parent-to-child order. Every name is outside the 17 core
-    /// humanoid bones and the face/finger/IK blacklist.
+    /// Node names in parent-to-child order. Every name is outside the canonical
+    /// humanoid roles (including optional shoulders/fingers/toes) and the
+    /// face/finger/IK blacklist.
     pub joints: Vec<String>,
 }
 
@@ -618,8 +620,9 @@ fn push_out_capsule(point: Vec3, a: Vec3, b: Vec3, radius: f32) -> Vec3 {
     }
 }
 
-/// Scans glTF nodes for secondary chains, excluding the 17 core humanoid bones
-/// and the face/finger/IK/helper blacklist. The input is the glTF `nodes`
+/// Scans glTF nodes for secondary chains, excluding every canonical humanoid
+/// role (core and optional shoulder/finger/toe bones) and the
+/// face/finger/IK/helper blacklist. The input is the glTF `nodes`
 /// array, so hierarchy and names come straight from validation.
 pub fn detect_spring_chains(nodes: &[Value]) -> Vec<SpringChainSpec> {
     let count = nodes.len();
@@ -1670,5 +1673,77 @@ mod tests {
         ]));
         assert!(hair.contains(&vec!["B1".to_string(), "B2".to_string()]));
         assert_eq!(chains.iter().map(|c| c.joint_count()).sum::<usize>(), 5);
+    }
+
+    #[test]
+    fn optional_shoulder_finger_and_toe_roles_are_never_spring_joints() {
+        use crate::skeleton::BoneRole;
+        let optional = [
+            ("LeftShoulder", BoneRole::LeftShoulder),
+            ("RightShoulder", BoneRole::RightShoulder),
+            ("DEF-shoulder.L", BoneRole::LeftShoulder),
+            ("肩.L", BoneRole::LeftShoulder),
+            ("LeftHandThumb1", BoneRole::LeftThumb1),
+            ("LeftHandThumb2", BoneRole::LeftThumb2),
+            ("LeftHandThumb3", BoneRole::LeftThumb3),
+            ("LeftHandIndex1", BoneRole::LeftIndex1),
+            ("RightHandMiddle2", BoneRole::RightMiddle2),
+            ("RightHandRing3", BoneRole::RightRing3),
+            ("LeftHandPinky1", BoneRole::LeftPinky1),
+            ("DEF-f_index.01.L", BoneRole::LeftIndex1),
+            ("DEF-thumb.02.R", BoneRole::RightThumb2),
+            ("親指１.L", BoneRole::LeftThumb2),
+            ("人指2.R", BoneRole::RightIndex2),
+            ("LeftToeBase", BoneRole::LeftToe),
+            ("RightToeBase", BoneRole::RightToe),
+            ("DEF-toe.L", BoneRole::LeftToe),
+            ("toe.R", BoneRole::RightToe),
+            ("つま先.L", BoneRole::LeftToe),
+            ("つま先.R", BoneRole::RightToe),
+        ];
+        let mut spec: Vec<(&str, Option<usize>)> = vec![("Armature", None), ("Head", Some(0))];
+        for (name, _) in optional {
+            assert_eq!(classify_bone(name), Some(optional_role(name)), "{name}");
+            spec.push((name, Some(1)));
+        }
+        // A real hair chain shares the hierarchy and must still be detected.
+        let hair_start = spec.len();
+        spec.push(("Hair_1", Some(1)));
+        spec.push(("Hair_2", Some(hair_start)));
+        let nodes = glb_nodes(&spec);
+        let chains = detect_spring_chains(&nodes);
+        assert_eq!(chains.len(), 1);
+        assert_eq!(chains[0].kind, SpringChainKind::Hair);
+        assert_eq!(chains[0].joints, ["Hair_1", "Hair_2"]);
+        let all: Vec<&str> = chains
+            .iter()
+            .flat_map(|chain| chain.joints.iter().map(String::as_str))
+            .collect();
+        for (name, _) in optional {
+            assert!(
+                !all.contains(&name),
+                "{name} must never enter a spring chain"
+            );
+        }
+
+        fn optional_role(name: &str) -> BoneRole {
+            match name {
+                "LeftShoulder" | "DEF-shoulder.L" | "肩.L" => BoneRole::LeftShoulder,
+                "RightShoulder" => BoneRole::RightShoulder,
+                "LeftHandThumb1" => BoneRole::LeftThumb1,
+                "LeftHandThumb2" => BoneRole::LeftThumb2,
+                "LeftHandThumb3" => BoneRole::LeftThumb3,
+                "LeftHandIndex1" | "DEF-f_index.01.L" => BoneRole::LeftIndex1,
+                "RightHandMiddle2" => BoneRole::RightMiddle2,
+                "RightHandRing3" => BoneRole::RightRing3,
+                "LeftHandPinky1" => BoneRole::LeftPinky1,
+                "DEF-thumb.02.R" => BoneRole::RightThumb2,
+                "親指１.L" => BoneRole::LeftThumb2,
+                "人指2.R" => BoneRole::RightIndex2,
+                "LeftToeBase" | "DEF-toe.L" | "つま先.L" => BoneRole::LeftToe,
+                "RightToeBase" | "toe.R" | "つま先.R" => BoneRole::RightToe,
+                other => panic!("unexpected optional bone {other}"),
+            }
+        }
     }
 }

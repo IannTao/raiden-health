@@ -470,19 +470,53 @@ fn segment_child_candidates(role: BoneRole) -> &'static [BoneRole] {
         BoneRole::Spine => &[BoneRole::Chest, BoneRole::Neck, BoneRole::Head],
         BoneRole::Chest => &[BoneRole::Neck, BoneRole::Head],
         BoneRole::Neck => &[BoneRole::Head],
+        BoneRole::LeftShoulder => &[BoneRole::LeftUpperArm],
         BoneRole::LeftUpperArm => &[BoneRole::LeftForeArm],
         BoneRole::LeftForeArm => &[BoneRole::LeftHand],
+        BoneRole::LeftHand => &[BoneRole::LeftThumb1, BoneRole::LeftIndex1],
+        BoneRole::LeftThumb1 => &[BoneRole::LeftThumb2],
+        BoneRole::LeftThumb2 => &[BoneRole::LeftThumb3],
+        BoneRole::LeftIndex1 => &[BoneRole::LeftIndex2],
+        BoneRole::LeftIndex2 => &[BoneRole::LeftIndex3],
+        BoneRole::LeftMiddle1 => &[BoneRole::LeftMiddle2],
+        BoneRole::LeftMiddle2 => &[BoneRole::LeftMiddle3],
+        BoneRole::LeftRing1 => &[BoneRole::LeftRing2],
+        BoneRole::LeftRing2 => &[BoneRole::LeftRing3],
+        BoneRole::LeftPinky1 => &[BoneRole::LeftPinky2],
+        BoneRole::LeftPinky2 => &[BoneRole::LeftPinky3],
+        BoneRole::RightShoulder => &[BoneRole::RightUpperArm],
         BoneRole::RightUpperArm => &[BoneRole::RightForeArm],
         BoneRole::RightForeArm => &[BoneRole::RightHand],
+        BoneRole::RightHand => &[BoneRole::RightThumb1, BoneRole::RightIndex1],
+        BoneRole::RightThumb1 => &[BoneRole::RightThumb2],
+        BoneRole::RightThumb2 => &[BoneRole::RightThumb3],
+        BoneRole::RightIndex1 => &[BoneRole::RightIndex2],
+        BoneRole::RightIndex2 => &[BoneRole::RightIndex3],
+        BoneRole::RightMiddle1 => &[BoneRole::RightMiddle2],
+        BoneRole::RightMiddle2 => &[BoneRole::RightMiddle3],
+        BoneRole::RightRing1 => &[BoneRole::RightRing2],
+        BoneRole::RightRing2 => &[BoneRole::RightRing3],
+        BoneRole::RightPinky1 => &[BoneRole::RightPinky2],
+        BoneRole::RightPinky2 => &[BoneRole::RightPinky3],
         BoneRole::LeftThigh => &[BoneRole::LeftShin],
         BoneRole::LeftShin => &[BoneRole::LeftFoot],
+        BoneRole::LeftFoot => &[BoneRole::LeftToe],
         BoneRole::RightThigh => &[BoneRole::RightShin],
         BoneRole::RightShin => &[BoneRole::RightFoot],
+        BoneRole::RightFoot => &[BoneRole::RightToe],
         BoneRole::Head
-        | BoneRole::LeftHand
-        | BoneRole::RightHand
-        | BoneRole::LeftFoot
-        | BoneRole::RightFoot => &[],
+        | BoneRole::LeftToe
+        | BoneRole::RightToe
+        | BoneRole::LeftThumb3
+        | BoneRole::LeftIndex3
+        | BoneRole::LeftMiddle3
+        | BoneRole::LeftRing3
+        | BoneRole::LeftPinky3
+        | BoneRole::RightThumb3
+        | BoneRole::RightIndex3
+        | BoneRole::RightMiddle3
+        | BoneRole::RightRing3
+        | BoneRole::RightPinky3 => &[],
     }
 }
 

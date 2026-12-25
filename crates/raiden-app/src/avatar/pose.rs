@@ -19,8 +19,28 @@ use raiden_exercise::ExerciseId;
 
 use crate::avatar::demo::cycle_seconds;
 
-/// Number of canonical humanoid roles the pose tracks can address.
-pub const ROLE_COUNT: usize = 17;
+/// Number of canonical humanoid roles the pose tracks can address, including
+/// the optional shoulder, finger and toe bones.
+pub const ROLE_COUNT: usize = BoneRole::ALL.len();
+
+/// Largest shoulder/clavicle lift angle the procedural tracks request, in
+/// radians (~11.5 degrees). Keeps overhead elevation subtle and safe.
+pub const MAX_SHOULDER_LIFT: f32 = 0.20;
+
+/// Relaxed finger curl per unit weight when grip is `0.0` (slight natural bend).
+const FINGER_RELAXED_CURL: f32 = 0.14;
+/// Full grip curl per unit weight when grip is `1.0` (holding a dumbbell).
+const FINGER_GRIP_CURL: f32 = 1.00;
+/// Per-joint curl weights: thumb, index, middle, ring, pinky; proximal,
+/// intermediate, distal. Every weight is positive so fingers only flex toward
+/// the palm and can never bend backwards.
+const FINGER_WEIGHTS: [[f32; 3]; 5] = [
+    [0.58, 0.68, 0.55],
+    [0.90, 1.00, 0.78],
+    [0.95, 1.05, 0.82],
+    [0.92, 1.02, 0.80],
+    [0.85, 0.95, 0.72],
+];
 
 /// Canonical direction a bone points along in the rest pose, in canonical
 /// world coordinates (metres/unit axes).
@@ -29,18 +49,51 @@ pub(crate) const fn canonical_direction(role: BoneRole) -> CanonicalDirection {
         BoneRole::Hips | BoneRole::Spine | BoneRole::Chest | BoneRole::Neck | BoneRole::Head => {
             CanonicalDirection::Up
         }
+        BoneRole::LeftShoulder => CanonicalDirection::Left,
+        BoneRole::RightShoulder => CanonicalDirection::Right,
+        BoneRole::LeftFoot | BoneRole::LeftToe | BoneRole::RightFoot | BoneRole::RightToe => {
+            CanonicalDirection::Forward
+        }
         BoneRole::LeftUpperArm
         | BoneRole::LeftForeArm
         | BoneRole::LeftHand
+        | BoneRole::LeftThumb1
+        | BoneRole::LeftThumb2
+        | BoneRole::LeftThumb3
+        | BoneRole::LeftIndex1
+        | BoneRole::LeftIndex2
+        | BoneRole::LeftIndex3
+        | BoneRole::LeftMiddle1
+        | BoneRole::LeftMiddle2
+        | BoneRole::LeftMiddle3
+        | BoneRole::LeftRing1
+        | BoneRole::LeftRing2
+        | BoneRole::LeftRing3
+        | BoneRole::LeftPinky1
+        | BoneRole::LeftPinky2
+        | BoneRole::LeftPinky3
         | BoneRole::RightUpperArm
         | BoneRole::RightForeArm
         | BoneRole::RightHand
+        | BoneRole::RightThumb1
+        | BoneRole::RightThumb2
+        | BoneRole::RightThumb3
+        | BoneRole::RightIndex1
+        | BoneRole::RightIndex2
+        | BoneRole::RightIndex3
+        | BoneRole::RightMiddle1
+        | BoneRole::RightMiddle2
+        | BoneRole::RightMiddle3
+        | BoneRole::RightRing1
+        | BoneRole::RightRing2
+        | BoneRole::RightRing3
+        | BoneRole::RightPinky1
+        | BoneRole::RightPinky2
+        | BoneRole::RightPinky3
         | BoneRole::LeftThigh
         | BoneRole::LeftShin
-        | BoneRole::LeftFoot
         | BoneRole::RightThigh
-        | BoneRole::RightShin
-        | BoneRole::RightFoot => CanonicalDirection::Down,
+        | BoneRole::RightShin => CanonicalDirection::Down,
     }
 }
 
@@ -51,6 +104,9 @@ pub(crate) const fn canonical_direction(role: BoneRole) -> CanonicalDirection {
 pub(crate) enum CanonicalDirection {
     Up,
     Down,
+    Forward,
+    Left,
+    Right,
 }
 
 impl CanonicalDirection {
@@ -59,31 +115,18 @@ impl CanonicalDirection {
         match self {
             Self::Up => bevy::prelude::Vec3::Y,
             Self::Down => bevy::prelude::Vec3::NEG_Y,
+            Self::Forward => bevy::prelude::Vec3::Z,
+            Self::Left => bevy::prelude::Vec3::X,
+            Self::Right => bevy::prelude::Vec3::NEG_X,
         }
     }
 }
 
 /// Slot of `role` in [`CanonicalPose`]'s fixed rotation array.
+///
+/// `BoneRole::ALL` is in the same declaration order as the enum.
 pub(crate) const fn role_index(role: BoneRole) -> usize {
-    match role {
-        BoneRole::Hips => 0,
-        BoneRole::Spine => 1,
-        BoneRole::Chest => 2,
-        BoneRole::Neck => 3,
-        BoneRole::Head => 4,
-        BoneRole::LeftUpperArm => 5,
-        BoneRole::LeftForeArm => 6,
-        BoneRole::LeftHand => 7,
-        BoneRole::RightUpperArm => 8,
-        BoneRole::RightForeArm => 9,
-        BoneRole::RightHand => 10,
-        BoneRole::LeftThigh => 11,
-        BoneRole::LeftShin => 12,
-        BoneRole::LeftFoot => 13,
-        BoneRole::RightThigh => 14,
-        BoneRole::RightShin => 15,
-        BoneRole::RightFoot => 16,
-    }
+    role as usize
 }
 
 /// Parent bone of `role` in the canonical humanoid hierarchy.
@@ -94,16 +137,86 @@ pub(crate) const fn canonical_parent(role: BoneRole) -> Option<BoneRole> {
         BoneRole::Chest => Some(BoneRole::Spine),
         BoneRole::Neck => Some(BoneRole::Chest),
         BoneRole::Head => Some(BoneRole::Neck),
-        BoneRole::LeftUpperArm | BoneRole::RightUpperArm => Some(BoneRole::Chest),
+        BoneRole::LeftShoulder | BoneRole::RightShoulder => Some(BoneRole::Chest),
+        BoneRole::LeftUpperArm => Some(BoneRole::LeftShoulder),
         BoneRole::LeftForeArm => Some(BoneRole::LeftUpperArm),
         BoneRole::LeftHand => Some(BoneRole::LeftForeArm),
+        BoneRole::LeftThumb1
+        | BoneRole::LeftIndex1
+        | BoneRole::LeftMiddle1
+        | BoneRole::LeftRing1
+        | BoneRole::LeftPinky1 => Some(BoneRole::LeftHand),
+        BoneRole::LeftThumb2 => Some(BoneRole::LeftThumb1),
+        BoneRole::LeftThumb3 => Some(BoneRole::LeftThumb2),
+        BoneRole::LeftIndex2 => Some(BoneRole::LeftIndex1),
+        BoneRole::LeftIndex3 => Some(BoneRole::LeftIndex2),
+        BoneRole::LeftMiddle2 => Some(BoneRole::LeftMiddle1),
+        BoneRole::LeftMiddle3 => Some(BoneRole::LeftMiddle2),
+        BoneRole::LeftRing2 => Some(BoneRole::LeftRing1),
+        BoneRole::LeftRing3 => Some(BoneRole::LeftRing2),
+        BoneRole::LeftPinky2 => Some(BoneRole::LeftPinky1),
+        BoneRole::LeftPinky3 => Some(BoneRole::LeftPinky2),
+        BoneRole::RightUpperArm => Some(BoneRole::RightShoulder),
         BoneRole::RightForeArm => Some(BoneRole::RightUpperArm),
         BoneRole::RightHand => Some(BoneRole::RightForeArm),
+        BoneRole::RightThumb1
+        | BoneRole::RightIndex1
+        | BoneRole::RightMiddle1
+        | BoneRole::RightRing1
+        | BoneRole::RightPinky1 => Some(BoneRole::RightHand),
+        BoneRole::RightThumb2 => Some(BoneRole::RightThumb1),
+        BoneRole::RightThumb3 => Some(BoneRole::RightThumb2),
+        BoneRole::RightIndex2 => Some(BoneRole::RightIndex1),
+        BoneRole::RightIndex3 => Some(BoneRole::RightIndex2),
+        BoneRole::RightMiddle2 => Some(BoneRole::RightMiddle1),
+        BoneRole::RightMiddle3 => Some(BoneRole::RightMiddle2),
+        BoneRole::RightRing2 => Some(BoneRole::RightRing1),
+        BoneRole::RightRing3 => Some(BoneRole::RightRing2),
+        BoneRole::RightPinky2 => Some(BoneRole::RightPinky1),
+        BoneRole::RightPinky3 => Some(BoneRole::RightPinky2),
         BoneRole::LeftThigh | BoneRole::RightThigh => Some(BoneRole::Hips),
         BoneRole::LeftShin => Some(BoneRole::LeftThigh),
         BoneRole::LeftFoot => Some(BoneRole::LeftShin),
+        BoneRole::LeftToe => Some(BoneRole::LeftFoot),
         BoneRole::RightShin => Some(BoneRole::RightThigh),
         BoneRole::RightFoot => Some(BoneRole::RightShin),
+        BoneRole::RightToe => Some(BoneRole::RightFoot),
+    }
+}
+
+fn sanitize_grip(grip: f32) -> f32 {
+    if grip.is_finite() {
+        grip.clamp(0.0, 1.0)
+    } else {
+        0.0
+    }
+}
+
+/// Canonical local rotation for one finger phalanx derived from hand grip.
+///
+/// All phalanges flex around canonical `+X` with a negative angle so the
+/// fingertip sweeps toward the canonical palm normal (`+Z`); weights are
+/// strictly positive, so a joint can never hyperextend backwards. The thumb
+/// adds an opposition yaw at its base while keeping the same palm-ward flexion.
+fn finger_rotation(role: BoneRole, left_grip: f32, right_grip: f32) -> Quat {
+    let left = role.is_left_finger();
+    let grip = sanitize_grip(if left { left_grip } else { right_grip });
+    let curl = FINGER_RELAXED_CURL + (FINGER_GRIP_CURL - FINGER_RELAXED_CURL) * grip;
+    let base = if left {
+        BoneRole::LeftThumb1 as u8
+    } else {
+        BoneRole::RightThumb1 as u8
+    };
+    let offset = usize::from(role as u8 - base);
+    let finger = offset / 3;
+    let segment = offset % 3;
+    let flex = Quat::from_rotation_x(-FINGER_WEIGHTS[finger][segment] * curl);
+    if finger == 0 && segment == 0 {
+        let sign = if left { -1.0 } else { 1.0 };
+        let opposition = sign * (0.18 + 0.32 * grip);
+        Quat::from_rotation_z(opposition) * flex
+    } else {
+        flex
     }
 }
 
@@ -112,11 +225,17 @@ pub(crate) const fn canonical_parent(role: BoneRole) -> Option<BoneRole> {
 /// `rotations` are local joint rotations relative to the canonical rest pose
 /// (arms down, torso up, legs down). They are applied hierarchically by the
 /// retargeting layer; the stored quaternions are always finite and unit length.
+/// Finger rotations are derived from `left_grip` / `right_grip` (`0.0` relaxed
+/// slight curl, `1.0` closed grip around a dumbbell).
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct CanonicalPose {
     rotations: [Quat; ROLE_COUNT],
     /// Downward root (hip) translation in metres; `0.0` means no drop.
     pub hip_drop: f32,
+    /// Left-hand grip amount in `0.0..=1.0`.
+    pub left_grip: f32,
+    /// Right-hand grip amount in `0.0..=1.0`.
+    pub right_grip: f32,
 }
 
 impl Default for CanonicalPose {
@@ -126,27 +245,55 @@ impl Default for CanonicalPose {
 }
 
 impl CanonicalPose {
-    /// Identity joint rotations and no hip drop.
+    /// Identity joint rotations, relaxed hands and no hip drop.
     pub fn rest() -> Self {
         Self {
             rotations: [Quat::IDENTITY; ROLE_COUNT],
             hip_drop: 0.0,
+            left_grip: 0.0,
+            right_grip: 0.0,
         }
     }
 
     /// Canonical local rotation for `role`.
     pub fn rotation(&self, role: BoneRole) -> Quat {
-        self.rotations[role_index(role)]
+        if role.is_finger() {
+            finger_rotation(role, self.left_grip, self.right_grip)
+        } else {
+            self.rotations[role_index(role)]
+        }
     }
 
     /// Overwrites the canonical local rotation for `role`.
+    ///
+    /// Finger phalanges are driven by the grip parameters instead.
     pub fn set_rotation(&mut self, role: BoneRole, rotation: Quat) {
-        self.rotations[role_index(role)] = normalize_or_identity(rotation);
+        if !role.is_finger() {
+            self.rotations[role_index(role)] = normalize_or_identity(rotation);
+        }
+    }
+
+    /// Sets both hand grip amounts, clamping to `0.0..=1.0`.
+    pub fn set_grips(&mut self, left: f32, right: f32) {
+        self.set_left_grip(left);
+        self.set_right_grip(right);
+    }
+
+    /// Sets the left hand grip amount, clamping to `0.0..=1.0`.
+    pub fn set_left_grip(&mut self, grip: f32) {
+        self.left_grip = sanitize_grip(grip);
+    }
+
+    /// Sets the right hand grip amount, clamping to `0.0..=1.0`.
+    pub fn set_right_grip(&mut self, grip: f32) {
+        self.right_grip = sanitize_grip(grip);
     }
 
     /// Whether every rotation is finite and unit length.
     pub fn is_numerically_valid(&self) -> bool {
         self.hip_drop.is_finite()
+            && self.left_grip.is_finite()
+            && self.right_grip.is_finite()
             && self
                 .rotations
                 .iter()
@@ -249,15 +396,31 @@ fn torso_pitch(angle: f32) -> Quat {
     Quat::from_rotation_x(angle)
 }
 
+/// Shoulder/clavicle lift requested during overhead/lateral elevation.
+///
+/// Clamped to [`MAX_SHOULDER_LIFT`] so no pose track can push the clavicle
+/// past a safe range.
+fn shoulder_lift(progress: f32) -> f32 {
+    MAX_SHOULDER_LIFT * progress.clamp(0.0, 1.0)
+}
+
+fn set_shoulder_lift(pose: &mut CanonicalPose, lift: f32) {
+    let lift = lift.clamp(-MAX_SHOULDER_LIFT, MAX_SHOULDER_LIFT);
+    pose.set_rotation(BoneRole::LeftShoulder, Quat::from_rotation_z(lift));
+    pose.set_rotation(BoneRole::RightShoulder, Quat::from_rotation_z(-lift));
+}
+
 /// Canonical local elevation/abduction rotations for the lateral raise.
 ///
 /// `progress` runs from arms hanging at the sides (`0.0`) to upper arms at
 /// shoulder height (`1.0`). In canonical space the arms hang along `-Y`; a
 /// positive roll around `+Z` swings the left arm outward along `+X` and a
-/// negative roll swings the right arm along `-X`.
+/// negative roll swings the right arm along `-X`. The shoulders share a small
+/// upward rotation during the high phase.
 fn lateral_raise_pose(progress: f32) -> CanonicalPose {
     let lift = std::f32::consts::FRAC_PI_2 * progress;
     let mut pose = CanonicalPose::rest();
+    pose.set_grips(0.9, 0.9);
     pose.set_rotation(BoneRole::LeftUpperArm, Quat::from_rotation_z(lift));
     pose.set_rotation(BoneRole::RightUpperArm, Quat::from_rotation_z(-lift));
     pose.set_rotation(
@@ -268,6 +431,7 @@ fn lateral_raise_pose(progress: f32) -> CanonicalPose {
         BoneRole::RightForeArm,
         Quat::from_rotation_z(-0.08 * progress),
     );
+    set_shoulder_lift(&mut pose, shoulder_lift(progress));
     pose
 }
 
@@ -289,6 +453,7 @@ pub(crate) fn pose_at_progress(exercise: ExerciseId, progress: f32) -> Canonical
 
     match exercise {
         ExerciseId::BicepsCurl => {
+            pose.set_grips(1.0, 1.0);
             // Upper arms stay pinned at the torso sides; only the elbows
             // flex, folding the forearms up towards the shoulders.
             let fold = Quat::from_rotation_x(-2.25 * p);
@@ -296,6 +461,10 @@ pub(crate) fn pose_at_progress(exercise: ExerciseId, progress: f32) -> Canonical
             pose.set_rotation(BoneRole::RightForeArm, fold);
         }
         ExerciseId::StandingPress => {
+            pose.set_grips(1.0, 1.0);
+            // At the overhead phase the clavicles elevate slightly so the
+            // shoulder line does not stay rigid while the arms pass overhead.
+            set_shoulder_lift(&mut pose, shoulder_lift(p));
             // Upper arms sweep from slightly down-forward to overhead while
             // the forearms stay vertical (folded up over the shoulders at
             // progress 0, in line with the upper arms overhead at 1.0).
@@ -312,6 +481,7 @@ pub(crate) fn pose_at_progress(exercise: ExerciseId, progress: f32) -> Canonical
             }
         }
         ExerciseId::ReverseLunge => {
+            pose.set_grips(0.2, 0.2);
             // Upward torso bones: +X pitches forward (+Z); the head
             // counter-rotates back so the gaze stays roughly level.
             pose.set_rotation(BoneRole::Hips, torso_pitch(0.08 * p));
@@ -326,6 +496,10 @@ pub(crate) fn pose_at_progress(exercise: ExerciseId, progress: f32) -> Canonical
             pose.set_rotation(BoneRole::RightThigh, Quat::from_rotation_x(0.45 * p));
             pose.set_rotation(BoneRole::RightShin, Quat::from_rotation_x(0.34 * p));
             pose.set_rotation(BoneRole::RightFoot, Quat::from_rotation_x(-0.50 * p));
+            // The rear heel lifts (absolute foot tilt is +0.29p); the toe
+            // counter-bends dorsally (-0.29p) so the forefoot stays level on
+            // the floor instead of pointing down.
+            pose.set_rotation(BoneRole::RightToe, Quat::from_rotation_x(-0.29 * p));
             // Arms hang at the sides and counter-balance the stride slightly.
             let upper = Quat::from_rotation_x(-0.12 - 0.05 * p);
             let fore = Quat::from_rotation_x(-0.25 * p);
@@ -337,6 +511,7 @@ pub(crate) fn pose_at_progress(exercise: ExerciseId, progress: f32) -> Canonical
             }
         }
         _ => {
+            pose.set_grips(1.0, 1.0);
             // Goblet squat and the default fallback: torso hinges forward and
             // counter-tilts the head; thighs swing forward, knees fold; both
             // arms hold the weight in front of the chest.
@@ -375,8 +550,32 @@ mod tests {
         let pose = CanonicalPose::rest();
         assert!(pose.is_numerically_valid());
         assert_eq!(pose.hip_drop, 0.0);
+        assert_eq!(pose.left_grip, 0.0);
+        assert_eq!(pose.right_grip, 0.0);
         for role in BoneRole::ALL {
-            assert_eq!(pose.rotation(role), Quat::IDENTITY);
+            if role.is_finger() {
+                // Grip 0.0 is a relaxed slight curl, never NaN and never
+                // hyperextended backwards.
+                let rotation = pose.rotation(role);
+                assert!(is_valid_rotation(rotation));
+                let direction = rotation * bevy::prelude::Vec3::NEG_Y;
+                assert!(direction.z > 0.0, "{role:?} relaxed finger curls palm-ward");
+            } else {
+                assert_eq!(pose.rotation(role), Quat::IDENTITY);
+            }
+        }
+    }
+
+    #[test]
+    fn role_slots_match_topological_enum_order() {
+        for (index, role) in BoneRole::ALL.into_iter().enumerate() {
+            assert_eq!(role_index(role), index);
+            if let Some(parent) = canonical_parent(role) {
+                assert!(
+                    role_index(parent) < index,
+                    "{role:?} must come after its parent {parent:?}"
+                );
+            }
         }
     }
 
@@ -478,6 +677,9 @@ mod tests {
         let start = pose_at_progress(ExerciseId::LateralRaise, 0.0);
         let peak = pose_at_progress(ExerciseId::LateralRaise, 1.0);
         for role in BoneRole::ALL {
+            if role.is_finger() {
+                continue;
+            }
             assert_eq!(start.rotation(role), Quat::IDENTITY);
         }
         let left = peak.rotation(BoneRole::LeftUpperArm).to_scaled_axis().z;
@@ -499,5 +701,175 @@ mod tests {
         for role in [BoneRole::LeftThigh, BoneRole::RightThigh, BoneRole::Hips] {
             assert_eq!(peak.rotation(role), Quat::IDENTITY);
         }
+    }
+
+    #[test]
+    fn press_and_lateral_raise_lift_shoulders_within_the_safe_limit() {
+        for exercise in [ExerciseId::StandingPress, ExerciseId::LateralRaise] {
+            let start = pose_at_progress(exercise, 0.0);
+            assert_eq!(start.rotation(BoneRole::LeftShoulder), Quat::IDENTITY);
+            assert_eq!(start.rotation(BoneRole::RightShoulder), Quat::IDENTITY);
+            let mut previous = 0.0_f32;
+            for step in 0..=20 {
+                let progress = step as f32 / 20.0;
+                let pose = pose_at_progress(exercise, progress);
+                let left = pose.rotation(BoneRole::LeftShoulder).to_scaled_axis().z;
+                let right = pose.rotation(BoneRole::RightShoulder).to_scaled_axis().z;
+                assert!(
+                    (0.0..=MAX_SHOULDER_LIFT + 1e-5).contains(&left),
+                    "{exercise:?} left {left}"
+                );
+                assert!(
+                    (-MAX_SHOULDER_LIFT - 1e-5..=0.0).contains(&right),
+                    "{exercise:?} right {right}"
+                );
+                assert!((left + right).abs() < 1e-5, "{exercise:?} shoulders mirror");
+                assert!(left + 1e-5 >= previous);
+                previous = left;
+            }
+            let peak = pose_at_progress(exercise, 1.0);
+            let left = peak.rotation(BoneRole::LeftShoulder).to_scaled_axis().z;
+            assert!(
+                left > MAX_SHOULDER_LIFT * 0.9,
+                "{exercise:?} peak shoulder lift {left} should share the load"
+            );
+            assert!(left <= MAX_SHOULDER_LIFT + 1e-5);
+        }
+        for exercise in [
+            ExerciseId::BicepsCurl,
+            ExerciseId::GobletSquat,
+            ExerciseId::ReverseLunge,
+        ] {
+            for step in 0..=20 {
+                let pose = pose_at_progress(exercise, step as f32 / 20.0);
+                assert_eq!(pose.rotation(BoneRole::LeftShoulder), Quat::IDENTITY);
+                assert_eq!(pose.rotation(BoneRole::RightShoulder), Quat::IDENTITY);
+            }
+        }
+        assert_eq!(shoulder_lift(5.0), MAX_SHOULDER_LIFT);
+        assert_eq!(shoulder_lift(-1.0), 0.0);
+    }
+
+    #[test]
+    fn grip_one_curls_all_five_fingers_toward_the_palm_without_reverse_bend_or_nan() {
+        let relaxed = CanonicalPose::rest();
+        let mut closed = CanonicalPose::rest();
+        closed.set_grips(1.0, 1.0);
+        assert!(closed.is_numerically_valid());
+        let mut count = 0;
+        for role in BoneRole::ALL {
+            if !role.is_finger() {
+                continue;
+            }
+            count += 1;
+            let rotation = closed.rotation(role);
+            assert!(is_valid_rotation(rotation), "{role:?} finite unit");
+            let direction = rotation * bevy::prelude::Vec3::NEG_Y;
+            assert!(
+                direction.z > 0.0,
+                "{role:?} curls toward palm +Z: {direction}"
+            );
+            assert!(
+                direction.y < 0.0,
+                "{role:?} does not flip backwards: {direction}"
+            );
+            assert!(
+                rotation.to_scaled_axis().length() <= 1.65,
+                "{role:?} joint angle stays within a plausible bend"
+            );
+            let relaxed_direction = relaxed.rotation(role) * bevy::prelude::Vec3::NEG_Y;
+            assert!(
+                direction.z > relaxed_direction.z + 0.1,
+                "{role:?} closed grip curls further than relaxed"
+            );
+            if !matches!(role, BoneRole::LeftThumb1 | BoneRole::RightThumb1) {
+                assert!(
+                    rotation.to_scaled_axis().x < 0.0,
+                    "{role:?} flexes in the palm-ward direction"
+                );
+            }
+        }
+        assert_eq!(count, 30);
+        // Thumb opposition moves each thumb toward the palm centre, never
+        // hyperextending away from the palm.
+        let left_thumb = closed.rotation(BoneRole::LeftThumb1) * bevy::prelude::Vec3::NEG_Y;
+        let right_thumb = closed.rotation(BoneRole::RightThumb1) * bevy::prelude::Vec3::NEG_Y;
+        assert!(left_thumb.x < 0.0 && left_thumb.z > 0.0, "{left_thumb}");
+        assert!(right_thumb.x > 0.0 && right_thumb.z > 0.0, "{right_thumb}");
+
+        // Invalid grip input is sanitised rather than producing NaN.
+        let mut broken = CanonicalPose::rest();
+        broken.left_grip = f32::NAN;
+        broken.right_grip = f32::INFINITY;
+        assert!(!broken.is_numerically_valid());
+        for role in BoneRole::ALL {
+            let rotation = broken.rotation(role);
+            assert!(rotation.is_finite());
+            assert!((rotation.length_squared() - 1.0).abs() < 1e-4);
+        }
+    }
+
+    #[test]
+    fn procedural_actions_pick_sensible_hand_grips() {
+        for exercise in [
+            ExerciseId::GobletSquat,
+            ExerciseId::BicepsCurl,
+            ExerciseId::StandingPress,
+        ] {
+            let pose = pose_at_progress(exercise, 0.5);
+            assert!(pose.left_grip >= 0.8, "{exercise:?} holds a weight");
+            assert!(pose.right_grip >= 0.8, "{exercise:?} holds a weight");
+        }
+        let raise = pose_at_progress(ExerciseId::LateralRaise, 0.5);
+        assert!(raise.left_grip >= 0.8 && raise.right_grip >= 0.8);
+        let lunge = pose_at_progress(ExerciseId::ReverseLunge, 0.5);
+        assert!(lunge.left_grip > 0.0 && lunge.left_grip <= 0.4);
+        assert!(lunge.right_grip > 0.0 && lunge.right_grip <= 0.4);
+    }
+
+    #[test]
+    fn reverse_lunge_bends_rear_toe_flat_while_standing_actions_keep_toes_neutral() {
+        for exercise in [
+            ExerciseId::GobletSquat,
+            ExerciseId::BicepsCurl,
+            ExerciseId::StandingPress,
+            ExerciseId::LateralRaise,
+        ] {
+            for step in 0..=20 {
+                let pose = pose_at_progress(exercise, step as f32 / 20.0);
+                assert_eq!(pose.rotation(BoneRole::LeftToe), Quat::IDENTITY);
+                assert_eq!(pose.rotation(BoneRole::RightToe), Quat::IDENTITY);
+            }
+        }
+        let rest = pose_at_progress(ExerciseId::ReverseLunge, 0.0);
+        assert_eq!(rest.rotation(BoneRole::LeftToe), Quat::IDENTITY);
+        assert_eq!(rest.rotation(BoneRole::RightToe), Quat::IDENTITY);
+        for step in 1..=20 {
+            let progress = step as f32 / 20.0;
+            let pose = pose_at_progress(ExerciseId::ReverseLunge, progress);
+            assert_eq!(pose.rotation(BoneRole::LeftToe), Quat::IDENTITY);
+            let toe_angle = pose.rotation(BoneRole::RightToe).to_scaled_axis().x;
+            assert!(toe_angle < 0.0, "rear toe dorsiflexes: {toe_angle}");
+        }
+        let peak = pose_at_progress(ExerciseId::ReverseLunge, 1.0);
+        let thigh = peak.rotation(BoneRole::RightThigh);
+        let shin = peak.rotation(BoneRole::RightShin);
+        let foot = peak.rotation(BoneRole::RightFoot);
+        let toe = peak.rotation(BoneRole::RightToe);
+        let foot_only = (thigh * shin * foot).to_scaled_axis().x;
+        let with_toe = (thigh * shin * foot * toe).to_scaled_axis().x;
+        assert!(
+            foot_only > 0.2,
+            "rear heel lifts (toe-down tilt {foot_only})"
+        );
+        assert!(
+            with_toe.abs() < 1e-3,
+            "rear toe counter-bends back to flat on the floor: {with_toe}"
+        );
+        assert!(
+            toe.to_scaled_axis().x < -0.25,
+            "rear toe is visibly folded, not stiff: {}",
+            toe.to_scaled_axis().x
+        );
     }
 }

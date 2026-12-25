@@ -27,7 +27,7 @@ pub use glb::{ValidatedAvatar, validate_glb};
 pub use loader::{
     AvatarLoadOutcome, AvatarLoadStatus, AvatarLoader, DEFAULT_MAX_AVATAR_BYTES, GlbAvatarLoader,
 };
-pub use skeleton::{BoneRole, REQUIRED_BONES, SkeletonProfile, classify_bone};
+pub use skeleton::{BoneRole, CORE_BONES, REQUIRED_BONES, SkeletonProfile, classify_bone};
 
 #[cfg(test)]
 mod test_support {

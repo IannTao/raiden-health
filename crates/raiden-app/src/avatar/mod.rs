@@ -15,6 +15,8 @@ pub mod rig;
 pub mod springbone;
 
 #[cfg(test)]
+mod detail_bones_tests;
+#[cfg(test)]
 mod retarget_tests;
 #[cfg(test)]
 mod skin_tests;

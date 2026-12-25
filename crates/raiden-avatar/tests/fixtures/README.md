@@ -55,3 +55,23 @@ the offline spring-bone acceptance tests (L1/L2 of #87).
 Used by `raiden-app` unit tests (`avatar::springbone_tests`) to assert automatic
 classification and dynamic secondary-bone rotation during the squat and lateral
 raise cycles.
+
+# Synthetic optional detail-bones fixture (#88)
+
+`synthetic-detail-bones.glb` is a test-only, CC0-1.0 synthetic humanoid used by
+the offline optional-detail acceptance tests (L1/L2 of #88).
+
+- Generated deterministically by the repository's own CC0 example:
+  `cargo run -p raiden-avatar --example generate_detail_bones_fixture`.
+- 17 core Mixamo-named humanoid bones plus two shoulder bones
+  (`Left/RightShoulder`), five three-phalange fingers per hand
+  (`Left/RightHand{Thumb,Index,Middle,Ring,Pinky}{1,2,3}`) and two toes
+  (`Left/RightToeBase`), plus one two-joint hair chain (`Hair_Front_1..2`) and
+  a single empty mesh. Total recognised skeletal roles: 51.
+- Contains no third-party model, texture, animation or screenshot; no
+  third-party character data was copied or traced.
+- Licensed CC0-1.0, same as the source placeholder.
+
+Used by `raiden-app` unit tests (`avatar::detail_bones_tests`) to assert binding
+of the optional bones, finger grip switching, overhead shoulder lift and the
+reverse-lunge rear toe counter-bend, and by `raiden-avatar` loader tests.
