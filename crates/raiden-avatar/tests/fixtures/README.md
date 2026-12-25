@@ -36,3 +36,22 @@ used by the offline skinning acceptance test (L2 of #86).
 Used by `raiden-app` unit tests (`avatar::skin_tests`) to assert that the
 retargeted forearm/hand bone chain actually drives weighted skinned vertices
 by more than 0.15 m in the curl, lateral raise and standing press.
+
+# Synthetic spring-bone fixture (#87)
+
+`synthetic-springbone.glb` is a test-only, CC0-1.0 synthetic humanoid used by
+the offline spring-bone acceptance tests (L1/L2 of #87).
+
+- Generated deterministically by the repository's own CC0 example:
+  `cargo run -p raiden-avatar --example generate_springbone_fixture`.
+- 17 core humanoid bones plus one four-joint hair chain under `Head`
+  (`Hair_Back_1..4`), one four-joint skirt chain under `Hips`
+  (`Skirt_Left_1..4`) and one three-joint sleeve chain under
+  `LeftUpperArm` (`Sleeve_Left_1..3`), plus a single empty mesh.
+- Contains no third-party model, texture, animation or screenshot; no
+  third-party character data was copied or traced.
+- Licensed CC0-1.0, same as the source placeholder.
+
+Used by `raiden-app` unit tests (`avatar::springbone_tests`) to assert automatic
+classification and dynamic secondary-bone rotation during the squat and lateral
+raise cycles.

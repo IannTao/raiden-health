@@ -13,6 +13,7 @@ use serde_json::{Value, json};
 
 use crate::AvatarError;
 use crate::skeleton::{BoneRole, SkeletonProfile, classify_bone_match, rigify_spine_segment};
+use crate::springbone::{SpringChainSpec, detect_spring_chains};
 
 const GLB_MAGIC: &[u8; 4] = b"glTF";
 const JSON_CHUNK_TYPE: u32 = 0x4E4F_534A;
@@ -25,6 +26,7 @@ const CHUNK_HEADER_LEN: usize = 8;
 pub struct ValidatedAvatar {
     bytes: Vec<u8>,
     skeleton: SkeletonProfile,
+    spring_chains: Vec<SpringChainSpec>,
     mesh_count: usize,
     rest_min_y_bits: u32,
 }
@@ -43,6 +45,11 @@ impl ValidatedAvatar {
     /// Canonical roles recovered from the node hierarchy.
     pub fn skeleton(&self) -> &SkeletonProfile {
         &self.skeleton
+    }
+
+    /// Secondary hair/skirt/cloth chains discovered outside the 17 core bones.
+    pub fn spring_chains(&self) -> &[SpringChainSpec] {
+        &self.spring_chains
     }
 
     /// Number of glTF meshes in the file.
@@ -985,12 +992,14 @@ pub fn validate_glb(bytes: &[u8]) -> Result<ValidatedAvatar, AvatarError> {
     }
 
     let rest_min_y = compute_rest_min_y(&json, parsed.bin, &skin_audit.repair_nodes);
+    let spring_chains = detect_spring_chains(nodes);
     let prepared =
         prepare_for_bevy(parsed, &skin_audit.repair_nodes).unwrap_or_else(|| bytes.to_vec());
 
     Ok(ValidatedAvatar {
         bytes: prepared,
         skeleton,
+        spring_chains,
         mesh_count: meshes.len(),
         rest_min_y_bits: rest_min_y.to_bits(),
     })

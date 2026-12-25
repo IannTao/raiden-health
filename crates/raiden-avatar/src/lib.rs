@@ -18,6 +18,7 @@ mod glb;
 mod loader;
 mod skeleton;
 
+pub mod springbone;
 pub mod synthetic;
 
 pub use builtin::{DEFAULT_AVATAR_CREDIT, DEFAULT_AVATAR_FILE_NAME, DEFAULT_AVATAR_GLB};

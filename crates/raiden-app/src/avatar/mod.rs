@@ -12,11 +12,14 @@ pub mod npr;
 pub mod picker;
 pub mod pose;
 pub mod rig;
+pub mod springbone;
 
 #[cfg(test)]
 mod retarget_tests;
 #[cfg(test)]
 mod skin_tests;
+#[cfg(test)]
+mod springbone_tests;
 
 use std::path::{Path, PathBuf};
 
@@ -37,7 +40,9 @@ pub use camera::{CameraPreset, OrbitCamera};
 use demo::{DemoOutcome, DemoProgram, DemoTimeline, cycle_seconds};
 pub use picker::AvatarPicker;
 use picker::PickerEvent;
+use raiden_avatar::springbone::SpringChainSpec;
 use rig::AvatarRig;
+pub use springbone::SpringBoneMetrics;
 
 /// Bevy wrapper around the pure demonstration clock.
 #[derive(Resource, Debug, Default)]
@@ -284,6 +289,7 @@ pub struct ActiveAvatar {
     pub handle: Handle<WorldAsset>,
     pub root: Entity,
     pub skeleton: SkeletonProfile,
+    pub spring_chains: Vec<SpringChainSpec>,
     pub kind: AvatarKind,
     pub name: String,
     cache_file: String,
@@ -393,6 +399,7 @@ impl Plugin for AvatarPlugin {
             .init_resource::<AvatarRequests>()
             .init_resource::<AvatarPicker>()
             .init_resource::<AvatarRig>()
+            .init_resource::<SpringBoneMetrics>()
             .init_resource::<FpsMeter>()
             .init_resource::<DemoClock>()
             .init_resource::<DemoProgramState>()
@@ -508,9 +515,11 @@ fn begin_avatar_stage(
     mut requests: ResMut<AvatarRequests>,
     mut orbit: ResMut<OrbitCamera>,
     mut rig: ResMut<AvatarRig>,
+    mut metrics: ResMut<SpringBoneMetrics>,
 ) {
     *orbit = OrbitCamera::default();
     rig.reset();
+    *metrics = SpringBoneMetrics::default();
 
     state.active = None;
     state.loading = false;
@@ -575,11 +584,15 @@ fn spawn_detail_stage(
 fn end_demonstration(
     mut commands: Commands,
     mut state: ResMut<AvatarState>,
+    mut rig: ResMut<AvatarRig>,
+    mut metrics: ResMut<SpringBoneMetrics>,
     cameras_2d: Query<Entity, With<Camera2d>>,
 ) {
     state.active = None;
     state.loading = false;
     state.notice = None;
+    rig.reset();
+    *metrics = SpringBoneMetrics::default();
     camera::restore_2d_camera(&mut commands, &cameras_2d);
 }
 
@@ -806,6 +819,7 @@ fn activate(
         handle,
         root,
         skeleton: outcome.avatar.skeleton().clone(),
+        spring_chains: outcome.avatar.spring_chains().to_vec(),
         kind,
         name,
         cache_file: file_name,
@@ -824,6 +838,8 @@ fn watch_scene_load(
     mut state: ResMut<AvatarState>,
     mut requests: ResMut<AvatarRequests>,
     mut choice: ResMut<AvatarChoice>,
+    mut rig: ResMut<AvatarRig>,
+    mut metrics: ResMut<SpringBoneMetrics>,
 ) {
     let Some(active) = &state.active else {
         return;
@@ -852,6 +868,8 @@ fn watch_scene_load(
                 ));
             }
             commands.entity(root).despawn();
+            rig.reset();
+            *metrics = SpringBoneMetrics::default();
             state.active = None;
             state.loading = false;
         }
@@ -867,21 +885,37 @@ fn bind_rig(
     let Some(active) = &state.active else {
         return;
     };
-    let bound = rig.bind(&active.skeleton, &names);
+    let bound = rig.bind(&active.skeleton, &active.spring_chains, &names);
     if bound > 0 && rig.is_complete() {
-        info!("示范角色骨骼已就绪：已绑定 {} 个关节", rig.bound_count());
+        if rig.spring_chain_count() > 0 {
+            info!(
+                "示范角色骨骼已就绪：已绑定 {} 个关节，识别 {} 条次级弹簧链（{} 关节）",
+                rig.bound_count(),
+                rig.spring_chain_count(),
+                rig.spring_joint_count()
+            );
+        } else {
+            info!("示范角色骨骼已就绪：已绑定 {} 个关节", rig.bound_count());
+        }
     }
 }
 
+#[allow(
+    clippy::too_many_arguments,
+    reason = "Bevy animation system needs rig, clock, frame time, metrics and active exercise resources"
+)]
 fn animate_rig(
-    rig: Res<AvatarRig>,
+    mut rig: ResMut<AvatarRig>,
     timeline: Res<DemoClock>,
+    time: Res<Time>,
+    mut metrics: ResMut<SpringBoneMetrics>,
     screen: Res<State<Screen>>,
     detail: Res<ExerciseDetailState>,
     workout: Res<WorkoutState>,
     mut transforms: Query<&mut Transform>,
 ) {
     if rig.bound_count() == 0 {
+        metrics.record(0.0, rig.spring_chain_count(), rig.spring_joint_count());
         return;
     }
     let exercise = if *screen.get() == Screen::ExerciseDetail {
@@ -889,7 +923,14 @@ fn animate_rig(
     } else {
         workout.exercise_id()
     };
-    rig.animate_for(exercise, timeline.0.elapsed(), &mut transforms);
+    let playing = timeline.0.is_playing();
+    let dt = time.delta_secs() * timeline.0.rate();
+    rig.animate_for(exercise, timeline.0.elapsed(), dt, playing, &mut transforms);
+    metrics.record(
+        rig.last_spring_update_ms(),
+        rig.spring_chain_count(),
+        rig.spring_joint_count(),
+    );
 }
 
 fn tick_demo(

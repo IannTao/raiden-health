@@ -20,12 +20,15 @@ use bevy::gltf::GltfAssetLabel;
 use bevy::prelude::*;
 use bevy::world_serialization::{WorldAsset, WorldAssetRoot};
 use bevy_hoyo_npr::{AnimeCameraPreset, AnimeQualityPreset};
+use raiden_avatar::springbone::SpringChainSpec;
 use raiden_avatar::{AvatarLoadOutcome, AvatarLoadStatus, AvatarLoader};
 
 use crate::avatar::npr::{STAGE_FILL_LUX, STAGE_KEY_LUX};
 use crate::avatar::pose::ProceduralPoseTrack;
 use crate::avatar::rig::AvatarRig;
-use crate::avatar::{AvatarChoice, AvatarState, FpsMeter, fallback_notice, resolve_current_avatar};
+use crate::avatar::{
+    AvatarChoice, AvatarState, FpsMeter, SpringBoneMetrics, fallback_notice, resolve_current_avatar,
+};
 use crate::companion::{CompanionClose, CompanionRuntime};
 use crate::pose::PoseRuntime;
 use crate::screens::Screen;
@@ -82,6 +85,7 @@ pub struct CompanionNoticeText;
 #[derive(Resource, Debug, Default)]
 struct CompanionAvatar {
     skeleton: Option<raiden_avatar::SkeletonProfile>,
+    spring_chains: Vec<SpringChainSpec>,
     loaded: bool,
     /// Persisted path that produced the current scene (`None` = built-in).
     selected: Option<PathBuf>,
@@ -159,7 +163,11 @@ fn spawn_companion_stage(
     mut avatar_state: ResMut<AvatarState>,
     mut avatar: ResMut<CompanionAvatar>,
     mut notice: ResMut<CompanionAvatarNotice>,
+    mut rig: ResMut<CompanionRig>,
+    mut metrics: ResMut<SpringBoneMetrics>,
 ) {
+    rig.reset();
+    *metrics = SpringBoneMetrics::default();
     // A compact stage: two shadowless lights, a floor pad and a ring. Same
     // visual language as the demonstration, a fraction of the geometry.
     commands.spawn((
@@ -318,6 +326,7 @@ fn mount_companion_outcome(
         DespawnOnExit(Screen::WorkoutPreview),
     ));
     avatar.skeleton = Some(outcome.avatar.skeleton().clone());
+    avatar.spring_chains = outcome.avatar.spring_chains().to_vec();
     avatar.external = external;
     avatar.name = match &outcome.status {
         AvatarLoadStatus::External { name } => name.clone(),
@@ -347,6 +356,8 @@ fn reload_companion_avatar(
     mut state: ResMut<AvatarState>,
     mut avatar: ResMut<CompanionAvatar>,
     mut notice: ResMut<CompanionAvatarNotice>,
+    mut rig: ResMut<CompanionRig>,
+    mut metrics: ResMut<SpringBoneMetrics>,
     roots: Query<Entity, With<CompanionAvatarRoot>>,
 ) {
     if !session.is_changed() || avatar.selected == session.selected_avatar() {
@@ -355,6 +366,8 @@ fn reload_companion_avatar(
     for entity in &roots {
         commands.entity(entity).despawn();
     }
+    rig.reset();
+    *metrics = SpringBoneMetrics::default();
     *avatar = CompanionAvatar::default();
     spawn_companion_avatar(
         &mut commands,
@@ -384,6 +397,8 @@ fn watch_companion_avatar(
     mut state: ResMut<AvatarState>,
     mut avatar: ResMut<CompanionAvatar>,
     mut notice: ResMut<CompanionAvatarNotice>,
+    mut rig: ResMut<CompanionRig>,
+    mut metrics: ResMut<SpringBoneMetrics>,
     roots: Query<Entity, With<CompanionAvatarRoot>>,
 ) {
     let Some(handle) = avatar.handle.clone() else {
@@ -408,6 +423,8 @@ fn watch_companion_avatar(
     for entity in &roots {
         commands.entity(entity).despawn();
     }
+    rig.reset();
+    *metrics = SpringBoneMetrics::default();
     *avatar = CompanionAvatar::default();
     notice.0 = Some(message);
     let outcome = state.loader.load_builtin();
@@ -425,10 +442,12 @@ fn teardown_companion(
     mut avatar: ResMut<CompanionAvatar>,
     mut notice: ResMut<CompanionAvatarNotice>,
     mut runtime: ResMut<CompanionRuntime>,
+    mut metrics: ResMut<SpringBoneMetrics>,
 ) {
     rig.reset();
     *avatar = CompanionAvatar::default();
     *notice = CompanionAvatarNotice::default();
+    *metrics = SpringBoneMetrics::default();
     runtime.reset_guard_accumulator();
 }
 
@@ -443,11 +462,20 @@ fn bind_companion_rig(
     if rig.0.is_complete() {
         return;
     }
-    if rig.0.bind(skeleton, &names) > 0 && rig.0.is_complete() {
-        info!(
-            "伴练小窗角色骨骼已就绪：已绑定 {} 个关节",
-            rig.0.bound_count()
-        );
+    if rig.0.bind(skeleton, &avatar.spring_chains, &names) > 0 && rig.0.is_complete() {
+        if rig.0.spring_chain_count() > 0 {
+            info!(
+                "伴练小窗角色骨骼已就绪：已绑定 {} 个关节，识别 {} 条次级弹簧链（{} 关节）",
+                rig.0.bound_count(),
+                rig.0.spring_chain_count(),
+                rig.0.spring_joint_count()
+            );
+        } else {
+            info!(
+                "伴练小窗角色骨骼已就绪：已绑定 {} 个关节",
+                rig.0.bound_count()
+            );
+        }
     }
 }
 
@@ -455,8 +483,9 @@ fn tick_companion(
     time: Res<Time>,
     state: Res<WorkoutState>,
     avatar: Res<CompanionAvatar>,
-    rig: Res<CompanionRig>,
+    mut rig: ResMut<CompanionRig>,
     mut runtime: ResMut<CompanionRuntime>,
+    mut metrics: ResMut<SpringBoneMetrics>,
     mut transforms: Query<&mut Transform>,
 ) {
     let paused = state.is_paused();
@@ -472,8 +501,18 @@ fn tick_companion(
         let tempo = runtime.window().tempo();
         let track =
             ProceduralPoseTrack::with_cycle_seconds(state.exercise_id(), tempo.cycle_seconds());
-        rig.0
-            .animate_track(&track, tempo.phase_seconds(), &mut transforms);
+        rig.0.animate_track(
+            &track,
+            tempo.phase_seconds(),
+            time.delta_secs(),
+            true,
+            &mut transforms,
+        );
+        metrics.record(
+            rig.0.last_spring_update_ms(),
+            rig.0.spring_chain_count(),
+            rig.0.spring_joint_count(),
+        );
     }
 }
 
