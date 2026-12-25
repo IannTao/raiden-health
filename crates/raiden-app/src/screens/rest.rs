@@ -11,6 +11,7 @@ use bevy::ui_widgets::observe;
 use crate::screens::Screen;
 use crate::voice::{self, VoiceRuntime};
 use crate::workout::{self, Interrupt, WorkoutState, interrupt_training};
+use crate::workout_layout;
 use crate::{demo_only, scroll, theme, ui};
 use raiden_exercise::SetSummary;
 
@@ -81,7 +82,7 @@ fn setup(mut commands: Commands, state: Res<WorkoutState>) {
         .with_children(|root| {
             root.spawn(Node {
                 width: percent(100),
-                max_width: px(900),
+                max_width: px(1080),
                 height: percent(100),
                 min_height: px(0),
                 flex_direction: FlexDirection::Column,
@@ -106,7 +107,7 @@ fn setup(mut commands: Commands, state: Res<WorkoutState>) {
                 page.spawn(ui::paragraph(
                     "组间休息时可以喝水、调整站姿。倒计时结束会自动进入下一组站位准备；\
                      也可以提前开始。训练全程按 Space 暂停、按 Esc 结束训练。",
-                    13.0,
+                    workout_layout::REST_FOOTNOTE_FONT,
                     theme::TEXT_MUTED,
                 ));
             });
@@ -131,22 +132,30 @@ fn header(companion: bool) -> impl Bundle {
                 },
                 children![
                     (
-                        ui::text("RAIDEN HEALTH · 组间休息", 13.0, theme::ACCENT),
+                        ui::text(
+                            "RAIDEN HEALTH · 组间休息",
+                            workout_layout::REST_FOOTNOTE_FONT,
+                            theme::ACCENT,
+                        ),
                         RestSetText
                     ),
-                    ui::text("上一组已完成 · 休息一下", 30.0, theme::TEXT_PRIMARY),
+                    ui::text(
+                        "上一组已完成 · 休息一下",
+                        workout_layout::REST_TITLE_FONT,
+                        theme::TEXT_PRIMARY,
+                    ),
                     (ui::text(
                         if companion {
                             demo_only::DEMO_ONLY_BADGE
                         } else {
                             ""
                         },
-                        13.0,
+                        workout_layout::HUD_BADGE_FONT,
                         theme::ACCENT,
                     ),),
                 ],
             ),
-            voice::mute_button(),
+            voice::mute_button_large(),
         ],
     )
 }
@@ -173,15 +182,23 @@ fn spawn_countdown(
             BorderColor::all(theme::SURFACE_BORDER),
         ))
         .with_children(|panel| {
-            panel.spawn(ui::text("下一组准备倒计时", 15.0, theme::TEXT_MUTED));
+            panel.spawn(ui::text(
+                "下一组准备倒计时",
+                workout_layout::REST_SECTION_FONT,
+                theme::TEXT_MUTED,
+            ));
             panel.spawn((
-                ui::text("01:00", 64.0, theme::TEXT_PRIMARY),
+                ui::text(
+                    "01:00",
+                    workout_layout::REST_COUNTDOWN_FONT,
+                    theme::TEXT_PRIMARY,
+                ),
                 RestCountdownText,
             ));
             panel.spawn((
                 Node {
                     width: percent(100),
-                    height: px(10),
+                    height: px(16),
                     border_radius: BorderRadius::all(px(99)),
                     overflow: Overflow::clip(),
                     ..default()
@@ -204,7 +221,7 @@ fn spawn_countdown(
                 } else {
                     "倒计时结束会自动进入下一组的站位自检；如果还想多休息一会儿，可以点「+15 秒」。"
                 },
-                14.0,
+                workout_layout::REST_BODY_FONT,
                 theme::TEXT_MUTED,
             ));
             panel.spawn(ui::divider());
@@ -230,10 +247,10 @@ fn spawn_countdown(
                                 } else {
                                     TARGET_ADJUST_TITLE
                                 },
-                                15.0,
+                                workout_layout::REST_BODY_FONT,
                                 theme::TEXT_MUTED
                             ),
-                            (ui::text("", 26.0, theme::ACCENT), RestTargetText),
+                            (ui::text("", 32.0, theme::ACCENT), RestTargetText),
                         ],
                     ),
                     (
@@ -245,13 +262,23 @@ fn spawn_countdown(
                         },
                         children![
                             (
-                                ui::stepper_button("-", ui::ButtonPalette::secondary()),
+                                ui::stepper_button_sized(
+                                    "-",
+                                    ui::ButtonPalette::secondary(),
+                                    workout_layout::REST_STEPPER_SIZE,
+                                    workout_layout::REST_STEPPER_FONT,
+                                ),
                                 observe(|_: On<PointerClick>, mut state: ResMut<WorkoutState>| {
                                     state.adjust_next_target(-1);
                                 },),
                             ),
                             (
-                                ui::stepper_button("+", ui::ButtonPalette::secondary()),
+                                ui::stepper_button_sized(
+                                    "+",
+                                    ui::ButtonPalette::secondary(),
+                                    workout_layout::REST_STEPPER_SIZE,
+                                    workout_layout::REST_STEPPER_FONT,
+                                ),
                                 observe(|_: On<PointerClick>, mut state: ResMut<WorkoutState>| {
                                     state.adjust_next_target(1);
                                 },),
@@ -262,33 +289,41 @@ fn spawn_countdown(
             ));
             panel.spawn(ui::paragraph(
                 format!("{TARGET_ADJUST_SAVED_HINT}可调范围 {target_min}–{target_max} 次。"),
-                13.0,
+                workout_layout::REST_FOOTNOTE_FONT,
                 theme::TEXT_FAINT,
             ));
             panel.spawn(ui::divider());
             panel.spawn((
-                ui::button("+15 秒", 17.0, ui::ButtonPalette::secondary(), percent(100)),
+                ui::button_sized(
+                    "+15 秒",
+                    workout_layout::HUD_BUTTON_FONT,
+                    ui::ButtonPalette::secondary(),
+                    percent(100),
+                    workout_layout::HUD_BUTTON_HEIGHT,
+                ),
                 observe(|_: On<PointerClick>, mut state: ResMut<WorkoutState>| {
                     state.extend_rest();
                 }),
             ));
             panel.spawn((
-                ui::button(
+                ui::button_sized(
                     "提前开始下一组",
-                    17.0,
+                    workout_layout::HUD_PRIMARY_BUTTON_FONT,
                     ui::ButtonPalette::primary(),
                     percent(100),
+                    workout_layout::HUD_PRIMARY_BUTTON_HEIGHT,
                 ),
                 observe(|_: On<PointerClick>, mut state: ResMut<WorkoutState>| {
                     state.skip_rest();
                 }),
             ));
             panel.spawn((
-                ui::button_marked(
+                ui::button_marked_sized(
                     "暂停",
-                    16.0,
+                    workout_layout::HUD_BUTTON_FONT,
                     ui::ButtonPalette::secondary(),
                     percent(100),
+                    workout_layout::HUD_BUTTON_HEIGHT,
                     RestPauseButtonLabel,
                 ),
                 observe(
@@ -301,11 +336,12 @@ fn spawn_countdown(
                 ),
             ));
             panel.spawn((
-                ui::button(
+                ui::button_sized(
                     "结束训练",
-                    16.0,
-                    ui::ButtonPalette::secondary(),
+                    workout_layout::HUD_BUTTON_FONT,
+                    ui::ButtonPalette::danger(),
                     percent(100),
+                    workout_layout::HUD_BUTTON_HEIGHT,
                 ),
                 observe(
                     |_: On<PointerClick>,
@@ -342,17 +378,21 @@ fn spawn_summary(
         ))
         .with_children(|panel| {
             if companion {
-                panel.spawn(ui::text("上一组完成情况", 15.0, theme::ACCENT));
-                panel.spawn((ui::text("", 18.0, theme::TEXT_MUTED), RestSummaryText));
+                panel.spawn(ui::text(
+                    "上一组完成情况",
+                    workout_layout::REST_SECTION_FONT,
+                    theme::ACCENT,
+                ));
+                panel.spawn((ui::text("", 22.0, theme::TEXT_MUTED), RestSummaryText));
                 panel.spawn(ui::divider());
                 panel.spawn(ui::paragraph(
                     demo_only::DEMO_ONLY_REST_NOTE,
-                    15.0,
+                    workout_layout::REST_BODY_FONT,
                     theme::TEXT_PRIMARY,
                 ));
                 panel.spawn(ui::paragraph(
                     "以上只是上一组的完成记录，不替代专业指导；如有疼痛或不适请立即停止。",
-                    13.0,
+                    workout_layout::REST_FOOTNOTE_FONT,
                     theme::TEXT_MUTED,
                 ));
                 scroll::spawn_scrollbar(panel);
@@ -360,27 +400,34 @@ fn spawn_summary(
             }
             // Card titles come from the exercise spec's metric names.
             let spec = exercise.spec();
-            panel.spawn(ui::text("上一组三项总结", 15.0, theme::ACCENT));
-            panel.spawn((ui::text("", 18.0, theme::TEXT_MUTED), RestSummaryText));
-            panel.spawn(ui::divider());
-            panel.spawn(ui::text(spec.metrics[0].name, 14.0, theme::ACCENT));
+            panel.spawn(ui::text(
+                "上一组三项总结",
+                workout_layout::REST_SECTION_FONT,
+                theme::ACCENT,
+            ));
             panel.spawn((
-                ui::paragraph("", 15.0, theme::TEXT_PRIMARY),
+                ui::text("", workout_layout::REST_SUMMARY_FONT, theme::TEXT_MUTED),
+                RestSummaryText,
+            ));
+            panel.spawn(ui::divider());
+            panel.spawn(ui::text(spec.metrics[0].name, 18.0, theme::ACCENT));
+            panel.spawn((
+                ui::paragraph("", workout_layout::REST_BODY_FONT, theme::TEXT_PRIMARY),
                 RestAdviceText(0),
             ));
-            panel.spawn(ui::text(spec.metrics[1].name, 14.0, theme::ACCENT));
+            panel.spawn(ui::text(spec.metrics[1].name, 18.0, theme::ACCENT));
             panel.spawn((
-                ui::paragraph("", 15.0, theme::TEXT_PRIMARY),
+                ui::paragraph("", workout_layout::REST_BODY_FONT, theme::TEXT_PRIMARY),
                 RestAdviceText(1),
             ));
-            panel.spawn(ui::text(spec.metrics[2].name, 14.0, theme::ACCENT));
+            panel.spawn(ui::text(spec.metrics[2].name, 18.0, theme::ACCENT));
             panel.spawn((
-                ui::paragraph("", 15.0, theme::TEXT_PRIMARY),
+                ui::paragraph("", workout_layout::REST_BODY_FONT, theme::TEXT_PRIMARY),
                 RestAdviceText(2),
             ));
             panel.spawn(ui::paragraph(
                 "以上只是上一组动作的温和提醒，不替代专业指导；如有疼痛或不适请立即停止。",
-                13.0,
+                workout_layout::REST_FOOTNOTE_FONT,
                 theme::TEXT_MUTED,
             ));
             scroll::spawn_scrollbar(panel);
@@ -408,26 +455,37 @@ fn spawn_pause_overlay(parent: &mut ChildSpawnerCommands<'_>) {
             overlay
                 .spawn((
                     Node {
-                        width: px(420),
+                        width: percent(88),
+                        max_width: px(540),
                         flex_direction: FlexDirection::Column,
-                        row_gap: px(14),
-                        padding: UiRect::all(px(28)),
+                        row_gap: px(16),
+                        padding: UiRect::all(px(32)),
                         border: UiRect::all(px(1)),
-                        border_radius: BorderRadius::all(px(20)),
+                        border_radius: BorderRadius::all(px(22)),
                         ..default()
                     },
                     BackgroundColor(theme::SURFACE),
                     BorderColor::all(theme::SURFACE_BORDER),
                 ))
                 .with_children(|card| {
-                    card.spawn(ui::text("训练已暂停", 32.0, theme::TEXT_PRIMARY));
+                    card.spawn(ui::text(
+                        "训练已暂停",
+                        workout_layout::HUD_PAUSE_TITLE_FONT,
+                        theme::TEXT_PRIMARY,
+                    ));
                     card.spawn(ui::paragraph(
                         "组间倒计时已停住，继续后从剩余秒数接着数。",
-                        15.0,
+                        workout_layout::HUD_PAUSE_BODY_FONT,
                         theme::TEXT_MUTED,
                     ));
                     card.spawn((
-                        ui::button("继续休息", 17.0, ui::ButtonPalette::primary(), percent(100)),
+                        ui::button_sized(
+                            "继续休息",
+                            workout_layout::HUD_BUTTON_FONT,
+                            ui::ButtonPalette::primary(),
+                            percent(100),
+                            workout_layout::HUD_EMERGENCY_BUTTON_HEIGHT,
+                        ),
                         observe(
                             |_: On<PointerClick>,
                              mut state: ResMut<WorkoutState>,
@@ -443,11 +501,12 @@ fn spawn_pause_overlay(parent: &mut ChildSpawnerCommands<'_>) {
                         ),
                     ));
                     card.spawn((
-                        ui::button(
+                        ui::button_sized(
                             "结束训练",
-                            17.0,
-                            ui::ButtonPalette::secondary(),
+                            workout_layout::HUD_BUTTON_FONT,
+                            ui::ButtonPalette::danger(),
                             percent(100),
+                            workout_layout::HUD_BUTTON_HEIGHT,
                         ),
                         observe(
                             |_: On<PointerClick>,

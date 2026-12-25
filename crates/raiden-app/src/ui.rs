@@ -38,6 +38,19 @@ impl ButtonPalette {
             text: theme::TEXT_PRIMARY,
         }
     }
+
+    /// Emergency / end-training palette: dark amber surface with a clear red
+    /// outline and label so the stop control stands apart from secondary
+    /// buttons from 2–3 m away.
+    pub const fn danger() -> Self {
+        Self {
+            normal: theme::WARNING_SURFACE,
+            hovered: Color::srgb(0.19, 0.121, 0.082),
+            pressed: Color::srgb(0.24, 0.145, 0.102),
+            border: theme::DANGER,
+            text: theme::DANGER,
+        }
+    }
 }
 
 /// A text bundle using the shared Chinese font stack.
@@ -82,12 +95,41 @@ pub fn flex_paragraph(content: impl Into<String>, size: f32, color: Color) -> im
     )
 }
 
-/// A standard button with one child text node.
-pub fn button(
+/// A centered wrapping paragraph for far-field cue banners.
+pub fn centered_paragraph(content: impl Into<String>, size: f32, color: Color) -> impl Bundle {
+    (
+        text(content, size, color),
+        TextLayout::new(Justify::Center, LineBreak::AnyCharacter),
+        Node {
+            width: percent(100),
+            ..default()
+        },
+    )
+}
+
+/// Height of a standard workspace button.
+pub const STANDARD_BUTTON_HEIGHT: f32 = 52.0;
+
+/// A standard button with an explicit height for the far-field workout HUD.
+pub fn button_sized(
     label: impl Into<String>,
     font_size: f32,
     palette: ButtonPalette,
     width: Val,
+    height: f32,
+) -> impl Bundle {
+    button_sized_padding(label, font_size, palette, width, height, 18.0)
+}
+
+/// A button with an explicit height and horizontal padding. Compact padding
+/// keeps four-character labels on one line inside narrow companion cards.
+pub fn button_sized_padding(
+    label: impl Into<String>,
+    font_size: f32,
+    palette: ButtonPalette,
+    width: Val,
+    height: f32,
+    horizontal_padding: f32,
 ) -> impl Bundle {
     (
         Button,
@@ -95,12 +137,12 @@ pub fn button(
         Hovered::default(),
         Node {
             width,
-            height: px(52),
+            height: px(height),
             justify_content: JustifyContent::Center,
             align_items: AlignItems::Center,
             border: UiRect::all(px(1)),
             border_radius: BorderRadius::all(px(12)),
-            padding: UiRect::horizontal(px(18)),
+            padding: UiRect::horizontal(px(horizontal_padding)),
             flex_shrink: 0.0,
             ..default()
         },
@@ -108,6 +150,60 @@ pub fn button(
         BorderColor::all(palette.border),
         palette,
         children![text(label, font_size, palette.text)],
+    )
+}
+
+/// A standard button with one child text node.
+pub fn button(
+    label: impl Into<String>,
+    font_size: f32,
+    palette: ButtonPalette,
+    width: Val,
+) -> impl Bundle {
+    button_sized(label, font_size, palette, width, STANDARD_BUTTON_HEIGHT)
+}
+
+/// A button whose label carries a marker component, with an explicit height.
+pub fn button_marked_sized<M: Component>(
+    label: impl Into<String>,
+    font_size: f32,
+    palette: ButtonPalette,
+    width: Val,
+    height: f32,
+    marker: M,
+) -> impl Bundle {
+    button_marked_sized_padding(label, font_size, palette, width, height, 18.0, marker)
+}
+
+/// A marker-label button with explicit height and horizontal padding.
+pub fn button_marked_sized_padding<M: Component>(
+    label: impl Into<String>,
+    font_size: f32,
+    palette: ButtonPalette,
+    width: Val,
+    height: f32,
+    horizontal_padding: f32,
+    marker: M,
+) -> impl Bundle {
+    (
+        Button,
+        Pickable::default(),
+        Hovered::default(),
+        Node {
+            width,
+            height: px(height),
+            justify_content: JustifyContent::Center,
+            align_items: AlignItems::Center,
+            border: UiRect::all(px(1)),
+            border_radius: BorderRadius::all(px(12)),
+            padding: UiRect::horizontal(px(horizontal_padding)),
+            flex_shrink: 0.0,
+            ..default()
+        },
+        BackgroundColor(palette.normal),
+        BorderColor::all(palette.border),
+        palette,
+        children![(text(label, font_size, palette.text), marker)],
     )
 }
 
@@ -120,37 +216,30 @@ pub fn button_marked<M: Component>(
     width: Val,
     marker: M,
 ) -> impl Bundle {
-    (
-        Button,
-        Pickable::default(),
-        Hovered::default(),
-        Node {
-            width,
-            height: px(52),
-            justify_content: JustifyContent::Center,
-            align_items: AlignItems::Center,
-            border: UiRect::all(px(1)),
-            border_radius: BorderRadius::all(px(12)),
-            padding: UiRect::horizontal(px(18)),
-            flex_shrink: 0.0,
-            ..default()
-        },
-        BackgroundColor(palette.normal),
-        BorderColor::all(palette.border),
+    button_marked_sized(
+        label,
+        font_size,
         palette,
-        children![(text(label, font_size, palette.text), marker)],
+        width,
+        STANDARD_BUTTON_HEIGHT,
+        marker,
     )
 }
 
-/// A compact square button used by the numeric steppers.
-pub fn stepper_button(label: &'static str, palette: ButtonPalette) -> impl Bundle {
+/// A numeric stepper button sized for the far-field workout HUD.
+pub fn stepper_button_sized(
+    label: &'static str,
+    palette: ButtonPalette,
+    size: f32,
+    font_size: f32,
+) -> impl Bundle {
     (
         Button,
         Pickable::default(),
         Hovered::default(),
         Node {
-            width: px(42),
-            height: px(42),
+            width: px(size),
+            height: px(size),
             justify_content: JustifyContent::Center,
             align_items: AlignItems::Center,
             border: UiRect::all(px(1)),
@@ -161,8 +250,13 @@ pub fn stepper_button(label: &'static str, palette: ButtonPalette) -> impl Bundl
         BackgroundColor(palette.normal),
         BorderColor::all(palette.border),
         palette,
-        children![text(label, 20.0, palette.text)],
+        children![text(label, font_size, palette.text)],
     )
+}
+
+/// A compact square button used by the numeric steppers.
+pub fn stepper_button(label: &'static str, palette: ButtonPalette) -> impl Bundle {
+    stepper_button_sized(label, palette, 42.0, 20.0)
 }
 
 /// A one-pixel horizontal separator.

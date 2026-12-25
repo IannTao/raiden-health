@@ -34,5 +34,6 @@ pub mod timing;
 mod ui;
 mod voice;
 mod workout;
+mod workout_layout;
 
 pub use app::run;

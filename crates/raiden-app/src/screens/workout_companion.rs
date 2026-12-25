@@ -31,6 +31,7 @@ use crate::pose::PoseRuntime;
 use crate::screens::Screen;
 use crate::session::{AppSession, SaveStatus, SessionStoreResource, persist};
 use crate::workout::WorkoutState;
+use crate::workout_layout::{self as layout, CompanionSize, CompanionSizeMode};
 use crate::{theme, ui};
 
 /// Camera that renders only inside the companion card.
@@ -74,6 +75,15 @@ pub struct CompanionStatusText;
 #[derive(Component)]
 pub struct CompanionToggleLabel;
 
+/// Companion size toggle label (standard / enlarged).
+#[derive(Component)]
+pub struct CompanionSizeButtonLabel;
+
+/// The card that hosts the 3D viewport; its `min_height` is updated by the
+/// responsive workout layout.
+#[derive(Component)]
+pub struct CompanionCard;
+
 /// The one-time "closed for performance" notice.
 #[derive(Component)]
 pub struct CompanionNoticeText;
@@ -109,6 +119,7 @@ pub fn plugin(app: &mut App) {
         .init_resource::<CompanionRig>()
         .init_resource::<CompanionAvatar>()
         .init_resource::<CompanionAvatarNotice>()
+        .init_resource::<CompanionSizeMode>()
         .add_systems(OnEnter(Screen::WorkoutPreview), spawn_companion_stage)
         .add_systems(OnExit(Screen::WorkoutPreview), teardown_companion)
         .add_systems(
@@ -122,6 +133,7 @@ pub fn plugin(app: &mut App) {
                 guard_companion,
                 sync_camera_viewport,
                 sync_companion_text,
+                sync_companion_size_label,
             )
                 .chain()
                 .run_if(in_state(Screen::WorkoutPreview)),
@@ -228,7 +240,9 @@ fn spawn_companion_stage(
             ..Default::default()
         },
         AnimeQualityPreset::PcHigh,
-        // Chest-height framing; the small window shows the whole body.
+        // Chest-height framing; the larger viewport shows the whole body with
+        // room for the raised-arm exercises, and the multiplied viewport
+        // resolution keeps the demonstration readable from 2–3 m away.
         Transform::from_xyz(0.0, 1.05, 3.0).looking_at(Vec3::new(0.0, 0.95, 0.0), Vec3::Y),
         CompanionCamera,
         DespawnOnExit(Screen::WorkoutPreview),
@@ -545,7 +559,7 @@ fn sync_companion_text(
         Query<(&mut Text, &mut Node), With<CompanionPlaceholder>>,
         Query<&mut Text, With<CompanionStatusText>>,
         Query<&mut Text, With<CompanionToggleLabel>>,
-        Query<(&mut Text, &mut TextColor), With<CompanionNoticeText>>,
+        Query<(&mut Text, &mut TextColor, &mut Node), With<CompanionNoticeText>>,
     )>,
 ) {
     let window = runtime.window();
@@ -599,7 +613,7 @@ fn sync_companion_text(
         .as_deref()
         .or_else(|| window.notice())
         .unwrap_or("");
-    for (mut text, mut color) in &mut texts.p3() {
+    for (mut text, mut color, mut node) in &mut texts.p3() {
         if text.as_str() != notice {
             **text = notice.to_string();
         }
@@ -608,26 +622,51 @@ fn sync_companion_text(
         } else {
             theme::WARNING
         };
+        node.display = if notice.is_empty() {
+            Display::None
+        } else {
+            Display::Flex
+        };
     }
 }
 
-/// The bordered card that hosts the 3D viewport and the toggle, reused by the
-/// workout layout so the render side and the UI side agree on the rectangle.
+/// Updates the size toggle label from the shared companion size mode.
+fn sync_companion_size_label(
+    mode: Res<CompanionSizeMode>,
+    mut labels: Query<&mut Text, With<CompanionSizeButtonLabel>>,
+) {
+    let label = match mode.0 {
+        CompanionSize::Standard => "放大伴练",
+        CompanionSize::Expanded => "还原尺寸",
+    };
+    for mut text in &mut labels {
+        if text.as_str() != label {
+            **text = label.to_string();
+        }
+    }
+}
+
+/// The bordered card that hosts the 3D viewport and the controls, reused by
+/// the workout layout so the render side and the UI side agree on the
+/// rectangle. The viewport fills almost the whole card so the default window
+/// is much larger than the compact pre-#85 card; the responsive layout system
+/// raises `min_height` when the user switches to the enlarged mode.
 pub fn companion_card() -> impl Bundle {
     (
         Node {
             width: percent(100),
             flex_grow: 1.0,
-            min_height: px(230),
+            min_height: px(layout::companion_card_min_height(CompanionSize::Standard)),
             flex_direction: FlexDirection::Column,
-            row_gap: px(8),
-            padding: UiRect::all(px(12)),
+            row_gap: px(6),
+            padding: UiRect::all(px(6)),
             border: UiRect::all(px(1)),
-            border_radius: BorderRadius::all(px(18)),
+            border_radius: BorderRadius::all(px(20)),
             ..default()
         },
         BackgroundColor(theme::SURFACE),
         BorderColor::all(theme::SURFACE_BORDER),
+        CompanionCard,
         children![
             (
                 Node {
@@ -635,18 +674,31 @@ pub fn companion_card() -> impl Bundle {
                     justify_content: JustifyContent::SpaceBetween,
                     align_items: AlignItems::Center,
                     column_gap: px(8),
+                    flex_wrap: FlexWrap::Wrap,
                     ..default()
                 },
                 children![
-                    ui::text("3D 节奏伴练", 18.0, theme::TEXT_PRIMARY),
-                    companion_toggle_button(),
+                    ui::text(
+                        "3D 节奏伴练",
+                        layout::COMPANION_TITLE_FONT,
+                        theme::TEXT_PRIMARY,
+                    ),
+                    (
+                        Node {
+                            flex_direction: FlexDirection::Row,
+                            align_items: AlignItems::Center,
+                            column_gap: px(8),
+                            ..default()
+                        },
+                        children![companion_size_button(), companion_toggle_button()],
+                    ),
                 ],
             ),
             (
                 Node {
                     width: percent(100),
                     flex_grow: 1.0,
-                    min_height: px(150),
+                    min_height: px(layout::COMPANION_MIN_VIEWPORT_HEIGHT),
                     position_type: PositionType::Relative,
                     padding: UiRect::all(px(4)),
                     border_radius: BorderRadius::all(px(14)),
@@ -675,25 +727,57 @@ pub fn companion_card() -> impl Bundle {
                             ..default()
                         },
                         children![(
-                            ui::text("伴练小窗已关闭", 17.0, theme::TEXT_MUTED),
+                            ui::text(
+                                "伴练小窗已关闭",
+                                layout::COMPANION_PLACEHOLDER_FONT,
+                                theme::TEXT_MUTED,
+                            ),
                             CompanionPlaceholder,
                         )],
                     ),
                 ],
             ),
-            (ui::text("", 13.0, theme::TEXT_MUTED), CompanionStatusText),
-            (ui::paragraph("", 13.0, theme::WARNING), CompanionNoticeText),
+            (
+                ui::text("", layout::COMPANION_STATUS_FONT, theme::TEXT_MUTED),
+                CompanionStatusText,
+            ),
+            (
+                ui::paragraph("", layout::COMPANION_NOTICE_FONT, theme::WARNING),
+                CompanionNoticeText,
+            ),
         ],
+    )
+}
+
+fn companion_size_button() -> impl Bundle {
+    (
+        ui::button_marked_sized_padding(
+            "放大伴练",
+            layout::COMPANION_CONTROL_FONT,
+            ui::ButtonPalette::secondary(),
+            px(layout::COMPANION_CONTROL_WIDTH),
+            layout::COMPANION_CONTROL_HEIGHT,
+            10.0,
+            CompanionSizeButtonLabel,
+        ),
+        bevy::ui_widgets::observe(
+            |_: On<bevy::picking::events::PointerClick>, mut mode: ResMut<CompanionSizeMode>| {
+                mode.0 = mode.0.toggled();
+                info!("伴练窗口尺寸已切换：{:?}", mode.0);
+            },
+        ),
     )
 }
 
 fn companion_toggle_button() -> impl Bundle {
     (
-        ui::button_marked(
+        ui::button_marked_sized_padding(
             "关闭小窗",
-            14.0,
+            layout::COMPANION_CONTROL_FONT,
             ui::ButtonPalette::secondary(),
-            px(112),
+            px(layout::COMPANION_CONTROL_WIDTH),
+            layout::COMPANION_CONTROL_HEIGHT,
+            10.0,
             CompanionToggleLabel,
         ),
         bevy::ui_widgets::observe(
@@ -730,6 +814,8 @@ mod tests {
     fn the_companion_copy_stays_gentle_and_non_medical() {
         let copy = [
             "3D 节奏伴练",
+            "放大伴练",
+            "还原尺寸",
             "关闭小窗",
             "开启小窗",
             "伴练小窗已关闭",

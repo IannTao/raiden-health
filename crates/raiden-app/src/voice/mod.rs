@@ -652,12 +652,27 @@ fn sync_voice_status(
 /// The new state is written through the same `persist` path as every other
 /// setting, so the global mute survives a restart (#37).
 pub fn mute_button() -> impl Bundle {
+    mute_button_sized(14.0, px(112), 52.0)
+}
+
+/// Far-field mute button for the immersive workout flow (#85): larger label and
+/// touch target while sharing the exact same persistence/observer path.
+pub fn mute_button_large() -> impl Bundle {
+    mute_button_sized(
+        crate::workout_layout::HUD_MUTE_FONT,
+        px(crate::workout_layout::HUD_MUTE_WIDTH),
+        crate::workout_layout::HUD_MUTE_HEIGHT,
+    )
+}
+
+fn mute_button_sized(font_size: f32, width: Val, height: f32) -> impl Bundle {
     (
-        ui::button_marked(
+        ui::button_marked_sized(
             "声音：开",
-            14.0,
+            font_size,
             ui::ButtonPalette::secondary(),
-            px(112),
+            width,
+            height,
             MuteButtonLabel,
         ),
         observe(

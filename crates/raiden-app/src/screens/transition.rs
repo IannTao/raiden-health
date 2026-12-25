@@ -13,6 +13,7 @@ use bevy::ui_widgets::observe;
 use crate::screens::Screen;
 use crate::voice::{self, VoiceRuntime};
 use crate::workout::{self, Interrupt, WorkoutState, interrupt_training};
+use crate::workout_layout;
 use crate::{demo_only, scroll, theme, ui};
 
 /// Heading of the transition page.
@@ -87,7 +88,7 @@ fn setup(mut commands: Commands, state: Res<WorkoutState>) {
         .with_children(|root| {
             root.spawn(Node {
                 width: percent(100),
-                max_width: px(920),
+                max_width: px(1080),
                 height: percent(100),
                 min_height: px(0),
                 flex_direction: FlexDirection::Column,
@@ -109,7 +110,11 @@ fn setup(mut commands: Commands, state: Res<WorkoutState>) {
                     spawn_countdown(row);
                     spawn_next_preview(row, &state, spec.name_zh, spec.camera_position.label_zh());
                 });
-                page.spawn(ui::paragraph(TRANSITION_SAFETY, 13.0, theme::TEXT_MUTED));
+                page.spawn(ui::paragraph(
+                    TRANSITION_SAFETY,
+                    workout_layout::REST_FOOTNOTE_FONT,
+                    theme::TEXT_MUTED,
+                ));
             });
         });
 }
@@ -130,20 +135,28 @@ fn header(companion: bool) -> impl Bundle {
                     ..default()
                 },
                 children![
-                    ui::text(TRANSITION_HEADER, 13.0, theme::ACCENT),
-                    ui::text("上一个动作已完成 · 下一项准备", 30.0, theme::TEXT_PRIMARY),
+                    ui::text(
+                        TRANSITION_HEADER,
+                        workout_layout::REST_FOOTNOTE_FONT,
+                        theme::ACCENT,
+                    ),
+                    ui::text(
+                        "上一个动作已完成 · 下一项准备",
+                        workout_layout::REST_TITLE_FONT,
+                        theme::TEXT_PRIMARY,
+                    ),
                     (ui::text(
                         if companion {
                             demo_only::DEMO_ONLY_BADGE
                         } else {
                             ""
                         },
-                        13.0,
+                        workout_layout::HUD_BADGE_FONT,
                         theme::ACCENT,
                     ),),
                 ],
             ),
-            voice::mute_button(),
+            voice::mute_button_large(),
         ],
     )
 }
@@ -167,17 +180,21 @@ fn spawn_countdown(parent: &mut ChildSpawnerCommands<'_>) {
         .with_children(|panel| {
             panel.spawn(ui::text(
                 TRANSITION_COUNTDOWN_TITLE,
-                15.0,
+                workout_layout::REST_SECTION_FONT,
                 theme::TEXT_MUTED,
             ));
             panel.spawn((
-                ui::text("01:30", 64.0, theme::TEXT_PRIMARY),
+                ui::text(
+                    "01:30",
+                    workout_layout::REST_COUNTDOWN_FONT,
+                    theme::TEXT_PRIMARY,
+                ),
                 TransitionCountdownText,
             ));
             panel.spawn((
                 Node {
                     width: percent(100),
-                    height: px(10),
+                    height: px(16),
                     border_radius: BorderRadius::all(px(99)),
                     overflow: Overflow::clip(),
                     ..default()
@@ -194,47 +211,55 @@ fn spawn_countdown(parent: &mut ChildSpawnerCommands<'_>) {
                     TransitionProgressFill,
                 )],
             ));
-            panel.spawn(ui::paragraph(TRANSITION_HINT, 14.0, theme::TEXT_MUTED));
+            panel.spawn(ui::paragraph(
+                TRANSITION_HINT,
+                workout_layout::REST_BODY_FONT,
+                theme::TEXT_MUTED,
+            ));
             panel.spawn(ui::divider());
             panel.spawn((
-                ui::button(
+                ui::button_sized(
                     EXTEND_LABEL,
-                    17.0,
+                    workout_layout::HUD_BUTTON_FONT,
                     ui::ButtonPalette::secondary(),
                     percent(100),
+                    workout_layout::HUD_BUTTON_HEIGHT,
                 ),
                 observe(|_: On<PointerClick>, mut state: ResMut<WorkoutState>| {
                     state.extend_rest();
                 }),
             ));
             panel.spawn((
-                ui::button(
+                ui::button_sized(
                     START_NEXT_LABEL,
-                    17.0,
+                    workout_layout::HUD_PRIMARY_BUTTON_FONT,
                     ui::ButtonPalette::primary(),
                     percent(100),
+                    workout_layout::HUD_PRIMARY_BUTTON_HEIGHT,
                 ),
                 observe(|_: On<PointerClick>, mut state: ResMut<WorkoutState>| {
                     state.skip_rest();
                 }),
             ));
             panel.spawn((
-                ui::button(
+                ui::button_sized(
                     SKIP_NEXT_LABEL,
-                    16.0,
+                    workout_layout::HUD_BUTTON_FONT,
                     ui::ButtonPalette::secondary(),
                     percent(100),
+                    workout_layout::HUD_BUTTON_HEIGHT,
                 ),
                 observe(|_: On<PointerClick>, mut state: ResMut<WorkoutState>| {
                     state.skip_exercise();
                 }),
             ));
             panel.spawn((
-                ui::button_marked(
+                ui::button_marked_sized(
                     PAUSE_LABEL,
-                    16.0,
+                    workout_layout::HUD_BUTTON_FONT,
                     ui::ButtonPalette::secondary(),
                     percent(100),
+                    workout_layout::HUD_BUTTON_HEIGHT,
                     TransitionPauseLabel,
                 ),
                 observe(
@@ -247,11 +272,12 @@ fn spawn_countdown(parent: &mut ChildSpawnerCommands<'_>) {
                 ),
             ));
             panel.spawn((
-                ui::button(
+                ui::button_sized(
                     END_LABEL,
-                    16.0,
-                    ui::ButtonPalette::secondary(),
+                    workout_layout::HUD_BUTTON_FONT,
+                    ui::ButtonPalette::danger(),
                     percent(100),
+                    workout_layout::HUD_BUTTON_HEIGHT,
                 ),
                 observe(
                     |_: On<PointerClick>,
@@ -303,23 +329,35 @@ fn spawn_next_preview(
             BorderColor::all(theme::SURFACE_BORDER),
         ))
         .with_children(|panel| {
-            panel.spawn(ui::text(NEXT_EXERCISE_TITLE, 15.0, theme::ACCENT));
+            panel.spawn(ui::text(
+                NEXT_EXERCISE_TITLE,
+                workout_layout::REST_SECTION_FONT,
+                theme::ACCENT,
+            ));
             panel.spawn((
-                ui::text(next_name, 30.0, theme::TEXT_PRIMARY),
+                ui::text(
+                    next_name,
+                    workout_layout::REST_TITLE_FONT,
+                    theme::TEXT_PRIMARY,
+                ),
                 TransitionNextText,
             ));
             panel.spawn(ui::paragraph(
                 format!(
                     "{CAMERA_HINT}{camera_label}。站到镜头前 2–3 米处，让人形参考框包住头顶到脚踝。"
                 ),
-                15.0,
+                workout_layout::REST_BODY_FONT,
                 theme::TEXT_PRIMARY,
             ));
-            panel.spawn(ui::paragraph(sets_line, 15.0, theme::TEXT_MUTED));
+            panel.spawn(ui::paragraph(
+                sets_line,
+                workout_layout::REST_BODY_FONT,
+                theme::TEXT_MUTED,
+            ));
             panel.spawn(ui::divider());
             panel.spawn(ui::paragraph(
                 "倒计时结束后会先播放这个动作的开场示范，再做一次站位自检，然后才开始第一组。",
-                14.0,
+                workout_layout::REST_FOOTNOTE_FONT,
                 theme::TEXT_MUTED,
             ));
             scroll::spawn_scrollbar(panel);
