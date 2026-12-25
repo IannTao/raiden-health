@@ -740,7 +740,7 @@ fn bind_preview_rig(
     if rig.0.is_complete() {
         return;
     }
-    if rig.0.bind(skeleton, &names) > 0 && rig.0.is_complete() {
+    if rig.0.bind(skeleton, &[], &names) > 0 && rig.0.is_complete() {
         info!("预览角色骨骼已就绪：已绑定 {} 个关节", rig.0.bound_count());
     }
 }
@@ -756,7 +756,7 @@ impl PoseTrack for RestPoseTrack {
 fn animate_preview(
     time: Res<Time>,
     mut state: ResMut<AvatarPreviewState>,
-    rig: Res<AvatarPreviewRig>,
+    mut rig: ResMut<AvatarPreviewRig>,
     mut transforms: Query<&mut Transform>,
 ) {
     if !state.active || !state.visible || rig.0.bound_count() == 0 {
@@ -772,10 +772,22 @@ fn animate_preview(
                 ExerciseId::GobletSquat,
                 PREVIEW_CYCLE_SECONDS,
             );
-            rig.0.animate_track(&track, state.phase, &mut transforms);
+            rig.0.animate_track(
+                &track,
+                state.phase,
+                time.delta_secs(),
+                state.visible,
+                &mut transforms,
+            );
         }
         PreviewAction::Rest => {
-            rig.0.animate_track(&RestPoseTrack, 0.0, &mut transforms);
+            rig.0.animate_track(
+                &RestPoseTrack,
+                0.0,
+                time.delta_secs(),
+                false,
+                &mut transforms,
+            );
         }
     }
 }
