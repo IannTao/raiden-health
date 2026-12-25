@@ -51,6 +51,7 @@ bevy = { version = "0.20.1", default-features = false, features = [
 raiden-domain = { path = "crates/raiden-domain" }
 raiden-store = { path = "crates/raiden-store" }
 raiden-avatar = { path = "crates/raiden-avatar" }
+tracing = "0.1"
 raiden-voice = { path = "crates/raiden-voice" }
 raiden-pose = { path = "crates/raiden-pose" }
 raiden-exercise = { path = "crates/raiden-exercise" }

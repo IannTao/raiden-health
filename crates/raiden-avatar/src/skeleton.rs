@@ -302,6 +302,30 @@ fn mmd_side_role(side: Side, rest: &str) -> Option<(BoneRole, u8)> {
     Some((if left { left_role } else { right_role }, priority))
 }
 
+/// Rigify deform spine segment index (`DEF-spine` -> 0, `DEF-spine.001` -> 1,
+/// ..., `DEF-spine.006` -> 6). Returns `None` for non-`DEF-` names or names
+/// outside the `DEF-spine[.NNN]` pattern.
+///
+/// Used as a structural tie-breaker when several spine segments map to the
+/// same canonical role: the upper (smaller-index) segment carries the
+/// rotation and its descendants follow for free, which keeps bending and the
+/// head pivot at the natural body joint instead of skipping a segment by
+/// direct weight.
+pub(crate) fn rigify_spine_segment(raw: &str) -> Option<u32> {
+    let (is_def, name) = normalized_name(raw);
+    if !is_def {
+        return None;
+    }
+    let rest = name.strip_prefix("spine")?;
+    if rest.is_empty() {
+        return Some(0);
+    }
+    if !rest.chars().all(|character| character.is_ascii_digit()) {
+        return None;
+    }
+    rest.parse::<u32>().ok()
+}
+
 /// Rigify deform spine segments:
 /// `DEF-spine` (hips), `.001`/`.002` (spine), `.003` (chest),
 /// `.004` (neck), `.005`/`.006` (head).

@@ -111,6 +111,80 @@ pub fn glb_with_zero_initialized_accessor() -> Vec<u8> {
     glb_from_json_and_bin(&document, &[0u8; 12])
 }
 
+/// A minimal Rigify-style skinned GLB whose mesh node carries
+/// `JOINTS_0`/`WEIGHTS_0` but omits `node.skin`.
+///
+/// The mesh node also keeps a +90° X rotation like real Rigify exports; once
+/// the copy handed to Bevy is bound to skin 0, the skinned rest bounds remain
+/// the local `POSITION` bounds (`rest_min_y = -0.25`).
+pub fn glb_with_missing_skin() -> Vec<u8> {
+    let bones = [
+        "DEF-spine",
+        "DEF-spine.001",
+        "DEF-spine.002",
+        "DEF-spine.003",
+        "DEF-spine.004",
+        "DEF-spine.005",
+        "DEF-spine.006",
+        "DEF-thigh.L",
+        "DEF-shin.L",
+        "DEF-thigh.R",
+        "DEF-shin.R",
+    ];
+    let half_sqrt_two = std::f32::consts::FRAC_1_SQRT_2;
+    let mut nodes = vec![json!({
+        "name": "Body",
+        "mesh": 0,
+        "rotation": [half_sqrt_two, 0.0, 0.0, half_sqrt_two]
+    })];
+    nodes.extend(bones.iter().map(|name| json!({ "name": name })));
+    let joints: Vec<Value> = (0..4u64).map(|slot| json!(1 + slot)).collect();
+
+    let mut bin = Vec::new();
+    for value in [0.0f32, -0.25, 0.0] {
+        bin.extend_from_slice(&value.to_le_bytes());
+    }
+    for joint in [0u16, 0, 0, 0] {
+        bin.extend_from_slice(&joint.to_le_bytes());
+    }
+    for weight in [1.0f32, 0.0, 0.0, 0.0] {
+        bin.extend_from_slice(&weight.to_le_bytes());
+    }
+
+    let document = json!({
+        "asset": { "version": "2.0", "generator": "raiden-avatar missing-skin fixture" },
+        "scene": 0,
+        "scenes": [{ "name": "Fixture", "nodes": [0] }],
+        "nodes": nodes,
+        "skins": [{ "name": "Rig", "joints": joints }],
+        "meshes": [{
+            "name": "Body",
+            "primitives": [{
+                "attributes": { "POSITION": 0, "JOINTS_0": 1, "WEIGHTS_0": 2 }
+            }]
+        }],
+        "buffers": [{ "byteLength": 36 }],
+        "bufferViews": [
+            { "buffer": 0, "byteOffset": 0, "byteLength": 12 },
+            { "buffer": 0, "byteOffset": 12, "byteLength": 8 },
+            { "buffer": 0, "byteOffset": 20, "byteLength": 16 }
+        ],
+        "accessors": [
+            {
+                "bufferView": 0,
+                "componentType": 5126,
+                "count": 1,
+                "type": "VEC3",
+                "min": [0.0, -0.25, 0.0],
+                "max": [0.0, -0.25, 0.0]
+            },
+            { "bufferView": 1, "componentType": 5123, "count": 1, "type": "VEC4" },
+            { "bufferView": 2, "componentType": 5126, "count": 1, "type": "VEC4" }
+        ]
+    });
+    glb_from_json_and_bin(&document, &bin)
+}
+
 /// Packs a JSON document and an optional BIN chunk into a GLB container.
 pub fn glb_from_json_and_bin(document: &Value, bin: &[u8]) -> Vec<u8> {
     let mut json_bytes = serde_json::to_vec(document).expect("fixture JSON");

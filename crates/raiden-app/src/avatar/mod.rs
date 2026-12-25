@@ -356,6 +356,33 @@ impl FpsMeter {
 #[derive(Component)]
 struct DemoStage;
 
+/// Root height used by the built-in placeholder avatar (kept unchanged).
+pub(crate) const PLACEHOLDER_ROOT_Y: f32 = -0.11;
+/// Demonstration floor slab thickness and centre height.
+const DEMO_FLOOR_THICKNESS: f32 = 0.06;
+const DEMO_FLOOR_CENTER_Y: f32 = -0.06;
+/// Top face of the demonstration stage floor slab.
+pub(crate) const DEMO_FLOOR_TOP_Y: f32 = DEMO_FLOOR_CENTER_Y + DEMO_FLOOR_THICKNESS / 2.0;
+/// Demonstration pad height and centre height.
+const DEMO_PAD_HEIGHT: f32 = 0.02;
+const DEMO_PAD_CENTER_Y: f32 = 0.005;
+/// Top face of the demonstration pad where the character stands.
+pub(crate) const DEMO_PAD_TOP_Y: f32 = DEMO_PAD_CENTER_Y + DEMO_PAD_HEIGHT / 2.0;
+const _: () = assert!(DEMO_PAD_TOP_Y >= DEMO_FLOOR_TOP_Y);
+
+/// Vertical root offset for a spawned avatar.
+///
+/// The built-in placeholder keeps its calibrated `-0.11` offset. External
+/// models use their rest-pose lowest point (`rest_min_y`) so their soles land
+/// on the stage pad instead of sinking into it or floating above it.
+pub(crate) fn avatar_root_y(external: bool, rest_min_y: f32, pad_top_y: f32) -> f32 {
+    if external && rest_min_y.is_finite() {
+        pad_top_y - rest_min_y
+    } else {
+        PLACEHOLDER_ROOT_Y
+    }
+}
+
 pub struct AvatarPlugin;
 
 impl Plugin for AvatarPlugin {
@@ -585,7 +612,7 @@ fn spawn_stage(
         DespawnOnExit(screen),
     ));
 
-    let floor = meshes.add(Cuboid::new(14.0, 0.06, 14.0));
+    let floor = meshes.add(Cuboid::new(14.0, DEMO_FLOOR_THICKNESS, 14.0));
     let floor_material = materials.add(StandardMaterial {
         base_color: Color::srgb(0.075, 0.09, 0.11),
         perceptual_roughness: 0.96,
@@ -594,14 +621,14 @@ fn spawn_stage(
     commands.spawn((
         Mesh3d(floor),
         MeshMaterial3d(floor_material),
-        Transform::from_xyz(0.0, -0.06, 0.0),
+        Transform::from_xyz(0.0, DEMO_FLOOR_CENTER_Y, 0.0),
         DemoStage,
         DespawnOnExit(screen),
     ));
 
     // A subtle ring under the character anchors the silhouette without a
     // texture or shadow map.
-    let pad = meshes.add(Cylinder::new(0.85, 0.02));
+    let pad = meshes.add(Cylinder::new(0.85, DEMO_PAD_HEIGHT));
     let pad_material = materials.add(StandardMaterial {
         base_color: Color::srgb(0.12, 0.24, 0.19),
         perceptual_roughness: 0.75,
@@ -610,7 +637,7 @@ fn spawn_stage(
     commands.spawn((
         Mesh3d(pad),
         MeshMaterial3d(pad_material),
-        Transform::from_xyz(0.0, 0.005, 0.0),
+        Transform::from_xyz(0.0, DEMO_PAD_CENTER_Y, 0.0),
         DemoStage,
         DespawnOnExit(screen),
     ));
@@ -762,10 +789,15 @@ fn activate(
         AvatarLoadStatus::Builtin => "内置占位角色".to_string(),
     };
 
+    let root_y = avatar_root_y(
+        kind == AvatarKind::External,
+        outcome.avatar.rest_min_y(),
+        DEMO_PAD_TOP_Y,
+    );
     let root = commands
         .spawn((
             WorldAssetRoot(handle.clone()),
-            Transform::from_xyz(0.0, -0.11, 0.0),
+            Transform::from_xyz(0.0, root_y, 0.0),
             Visibility::default(),
             DespawnOnExit(screen),
         ))
@@ -831,7 +863,7 @@ fn watch_scene_load(
 fn bind_rig(
     state: Res<AvatarState>,
     mut rig: ResMut<AvatarRig>,
-    names: Query<(Entity, &Name, &Transform)>,
+    names: Query<(Entity, Option<&Name>, &Transform, Option<&ChildOf>)>,
 ) {
     let Some(active) = &state.active else {
         return;
@@ -946,6 +978,26 @@ fn persist_avatar_choice(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn external_avatars_stand_on_the_demo_pad_not_in_the_floor() {
+        assert!((DEMO_FLOOR_TOP_Y + 0.03).abs() < 1e-6);
+        assert!((DEMO_PAD_TOP_Y - 0.015).abs() < 1e-6);
+        for rest_min_y in [-0.0294_f32, 0.0047] {
+            let root_y = avatar_root_y(true, rest_min_y, DEMO_PAD_TOP_Y);
+            let sole_y = root_y + rest_min_y;
+            assert!((sole_y - DEMO_PAD_TOP_Y).abs() < 1e-5);
+            assert!(sole_y > DEMO_FLOOR_TOP_Y);
+        }
+        assert_eq!(
+            avatar_root_y(false, -0.0294, DEMO_PAD_TOP_Y),
+            PLACEHOLDER_ROOT_Y
+        );
+        assert_eq!(
+            avatar_root_y(true, f32::NAN, DEMO_PAD_TOP_Y),
+            PLACEHOLDER_ROOT_Y
+        );
+    }
 
     #[test]
     fn fps_sampling_smooths_towards_the_instant_rate() {

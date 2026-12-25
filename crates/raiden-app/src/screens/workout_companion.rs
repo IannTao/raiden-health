@@ -40,6 +40,19 @@ pub struct CompanionCamera;
 #[derive(Component)]
 pub(crate) struct CompanionStage;
 
+/// Companion floor slab thickness and centre height.
+const COMPANION_FLOOR_THICKNESS: f32 = 0.04;
+const COMPANION_FLOOR_CENTER_Y: f32 = -0.06;
+/// Top face of the companion floor slab.
+pub(crate) const COMPANION_FLOOR_TOP_Y: f32 =
+    COMPANION_FLOOR_CENTER_Y + COMPANION_FLOOR_THICKNESS / 2.0;
+/// Companion pad height and centre height.
+const COMPANION_PAD_HEIGHT: f32 = 0.02;
+const COMPANION_PAD_CENTER_Y: f32 = 0.0;
+/// Top face of the companion pad where the character stands.
+pub(crate) const COMPANION_PAD_TOP_Y: f32 = COMPANION_PAD_CENTER_Y + COMPANION_PAD_HEIGHT / 2.0;
+const _: () = assert!(COMPANION_PAD_TOP_Y >= COMPANION_FLOOR_TOP_Y);
+
 /// The avatar scene root of the companion.
 #[derive(Component)]
 struct CompanionAvatarRoot;
@@ -177,9 +190,9 @@ fn spawn_companion_stage(
         ..default()
     });
     commands.spawn((
-        Mesh3d(meshes.add(Cuboid::new(6.0, 0.04, 6.0))),
+        Mesh3d(meshes.add(Cuboid::new(6.0, COMPANION_FLOOR_THICKNESS, 6.0))),
         MeshMaterial3d(floor_material),
-        Transform::from_xyz(0.0, -0.06, 0.0),
+        Transform::from_xyz(0.0, COMPANION_FLOOR_CENTER_Y, 0.0),
         CompanionStage,
         DespawnOnExit(Screen::WorkoutPreview),
     ));
@@ -189,9 +202,9 @@ fn spawn_companion_stage(
         ..default()
     });
     commands.spawn((
-        Mesh3d(meshes.add(Cylinder::new(0.7, 0.02))),
+        Mesh3d(meshes.add(Cylinder::new(0.7, COMPANION_PAD_HEIGHT))),
         MeshMaterial3d(pad_material),
-        Transform::from_xyz(0.0, 0.0, 0.0),
+        Transform::from_xyz(0.0, COMPANION_PAD_CENTER_Y, 0.0),
         CompanionStage,
         DespawnOnExit(Screen::WorkoutPreview),
     ));
@@ -292,21 +305,21 @@ fn mount_companion_outcome(
             return;
         }
     };
+    let external = matches!(outcome.status, AvatarLoadStatus::External { .. });
+    let root_y =
+        crate::avatar::avatar_root_y(external, outcome.avatar.rest_min_y(), COMPANION_PAD_TOP_Y);
     let handle: Handle<WorldAsset> =
         asset_server.load(GltfAssetLabel::Scene(0).from_asset(file_name));
     commands.spawn((
         WorldAssetRoot(handle.clone()),
-        Transform::from_xyz(0.0, -0.11, 0.0),
+        Transform::from_xyz(0.0, root_y, 0.0),
         Visibility::default(),
         CompanionAvatarRoot,
         DespawnOnExit(Screen::WorkoutPreview),
     ));
     avatar.skeleton = Some(outcome.avatar.skeleton().clone());
-    avatar.pose_arms = matches!(
-        outcome.status,
-        AvatarLoadStatus::Builtin | AvatarLoadStatus::Fallback { .. }
-    );
-    avatar.external = matches!(outcome.status, AvatarLoadStatus::External { .. });
+    avatar.pose_arms = !external;
+    avatar.external = external;
     avatar.name = match &outcome.status {
         AvatarLoadStatus::External { name } => name.clone(),
         AvatarLoadStatus::Fallback { requested, .. } => requested
@@ -423,7 +436,7 @@ fn teardown_companion(
 fn bind_companion_rig(
     avatar: Res<CompanionAvatar>,
     mut rig: ResMut<CompanionRig>,
-    names: Query<(Entity, &Name, &Transform)>,
+    names: Query<(Entity, Option<&Name>, &Transform, Option<&ChildOf>)>,
 ) {
     let Some(skeleton) = &avatar.skeleton else {
         return;
@@ -698,6 +711,24 @@ fn companion_toggle_button() -> impl Bundle {
 #[cfg(test)]
 mod tests {
     use crate::companion::COMPANION_CLOSED_NOTICE;
+
+    use super::{COMPANION_FLOOR_TOP_Y, COMPANION_PAD_TOP_Y};
+
+    #[test]
+    fn external_avatars_stand_on_the_companion_pad_not_in_the_floor() {
+        assert!((COMPANION_FLOOR_TOP_Y + 0.04).abs() < 1e-6);
+        assert!((COMPANION_PAD_TOP_Y - 0.01).abs() < 1e-6);
+        for rest_min_y in [-0.0294_f32, 0.0047] {
+            let root_y = crate::avatar::avatar_root_y(true, rest_min_y, COMPANION_PAD_TOP_Y);
+            let sole_y = root_y + rest_min_y;
+            assert!((sole_y - COMPANION_PAD_TOP_Y).abs() < 1e-5);
+            assert!(sole_y > COMPANION_FLOOR_TOP_Y);
+        }
+        assert_eq!(
+            crate::avatar::avatar_root_y(false, -0.0294, COMPANION_PAD_TOP_Y),
+            crate::avatar::PLACEHOLDER_ROOT_Y
+        );
+    }
 
     #[test]
     fn the_companion_copy_stays_gentle_and_non_medical() {
