@@ -894,6 +894,14 @@ fn apply_window_mode(
     mut last: Local<Option<bool>>,
 ) {
     let desired = desired_fullscreen(&session, *screen.get());
+    if *screen.get() == Screen::Demonstration {
+        // The demonstration page owns its window mode (#84): it records the
+        // pre-entry mode and restores it on exit. Only remember the persisted
+        // preference so leaving the page does not immediately override the
+        // restored mode.
+        *last = Some(desired);
+        return;
+    }
     if *last == Some(desired) {
         return;
     }

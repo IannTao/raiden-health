@@ -2,6 +2,7 @@ use bevy::prelude::*;
 
 mod demonstration;
 pub(crate) mod exercise_detail;
+pub(crate) mod fullscreen;
 mod history;
 mod home;
 mod onboarding;
@@ -218,6 +219,7 @@ pub fn plugin(app: &mut App) {
     settings_camera::plugin(app);
     settings_data::plugin(app);
     settings_voice::plugin(app);
+    fullscreen::plugin(app);
     demonstration::plugin(app);
     exercise_detail::plugin(app);
     station_check::plugin(app);

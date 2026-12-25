@@ -16,6 +16,7 @@ use crate::avatar::{
     demo::{DemoOutcome, DemoProgram, SLOW_MOTION_RATE},
 };
 use crate::screens::Screen;
+use crate::screens::fullscreen::DemoFullscreenState;
 use crate::session::AppSession;
 use crate::voice::{self, VoiceRuntime};
 use crate::workout::{WorkoutLaunch, WorkoutState};
@@ -23,11 +24,15 @@ use crate::{theme, ui};
 use raiden_history::RecordMode;
 use raiden_voice::StopReason;
 
-const PANEL: Color = Color::srgba(0.043, 0.055, 0.071, 0.86);
-const PANEL_BORDER: Color = Color::srgba(0.29, 0.34, 0.40, 0.7);
+/// Translucent overlay panels so the 3D stage stays visible while keeping the
+/// controls and Chinese subtitles readable over it.
+const PANEL: Color = Color::srgba(0.043, 0.055, 0.071, 0.58);
+const PANEL_BORDER: Color = Color::srgba(0.29, 0.34, 0.40, 0.45);
+const SUBTITLE_PANEL: Color = Color::srgba(0.102, 0.122, 0.149, 0.80);
 
 /// Hint shown while nothing else needs to be said.
-const HINT_VIEW_CONTROLS: &str = "鼠标左键拖动旋转视角 · 滚轮缩放 · 「视角复位」回到默认正面。";
+const HINT_VIEW_CONTROLS: &str =
+    "鼠标左键拖动旋转视角 · 滚轮缩放 · 「视角复位」回到默认正面 · F11 切换全屏/窗口。";
 const LABEL_PLAY: &str = "播放";
 const LABEL_PAUSE: &str = "暂停";
 const LABEL_SLOW: &str = "0.75x 慢放";
@@ -37,6 +42,8 @@ const LABEL_REPLAY_FULL: &str = "完整重看";
 const LABEL_SKIP: &str = "跳过示范";
 const LABEL_PICK_LOCAL: &str = "选择本地 .glb";
 const LABEL_BUILTIN: &str = "恢复默认角色";
+const LABEL_FULLSCREEN: &str = "全屏";
+const LABEL_EXIT_FULLSCREEN: &str = "退出全屏";
 const SUBTITLE_EMPTY: &str = "字幕会在这里同步显示正在播报的讲解。";
 
 #[derive(Component)]
@@ -72,6 +79,9 @@ struct DemoRateLabel;
 #[derive(Component)]
 struct PresetButton(CameraPreset);
 
+#[derive(Component)]
+struct DemoFullscreenLabel;
+
 pub fn plugin(app: &mut App) {
     app.add_systems(OnEnter(Screen::Demonstration), setup.after(DemoEntrySet))
         .add_systems(
@@ -87,6 +97,7 @@ pub fn plugin(app: &mut App) {
                 sync_rate_label,
                 sync_strategy_text,
                 sync_preset_borders,
+                sync_fullscreen_label,
                 skip_with_keyboard,
             )
                 .run_if(in_state(Screen::Demonstration)),
@@ -136,8 +147,8 @@ fn setup(
                 height: percent(100),
                 flex_direction: FlexDirection::Column,
                 justify_content: JustifyContent::SpaceBetween,
-                padding: UiRect::all(px(20)),
-                row_gap: px(14),
+                padding: UiRect::axes(px(16), px(12)),
+                row_gap: px(10),
                 ..default()
             },
             DespawnOnExit(Screen::Demonstration),
@@ -180,10 +191,10 @@ fn top_bar(
         Node {
             width: percent(100),
             flex_direction: FlexDirection::Column,
-            row_gap: px(10),
-            padding: UiRect::axes(px(20), px(12)),
+            row_gap: px(8),
+            padding: UiRect::axes(px(16), px(10)),
             border: UiRect::all(px(1)),
-            border_radius: BorderRadius::all(px(16)),
+            border_radius: BorderRadius::all(px(14)),
             ..default()
         },
         BackgroundColor(PANEL),
@@ -195,23 +206,28 @@ fn top_bar(
                     justify_content: JustifyContent::SpaceBetween,
                     align_items: AlignItems::Center,
                     column_gap: px(16),
+                    flex_wrap: FlexWrap::Wrap,
+                    row_gap: px(6),
                     ..default()
                 },
                 children![
                     (
                         Node {
-                            flex_direction: FlexDirection::Column,
-                            row_gap: px(3),
+                            flex_direction: FlexDirection::Row,
+                            align_items: AlignItems::Center,
+                            column_gap: px(12),
+                            flex_wrap: FlexWrap::Wrap,
+                            row_gap: px(4),
                             ..default()
                         },
                         children![
                             ui::text("RAIDEN HEALTH · 开场示范", 12.0, theme::ACCENT),
-                            ui::text(exercise_name, 26.0, theme::TEXT_PRIMARY),
+                            ui::text(exercise_name, 24.0, theme::TEXT_PRIMARY),
                             (
                                 ui::text(strategy_label(program), 13.0, theme::TEXT_MUTED),
                                 DemoStrategyText,
                             ),
-                            (ui::text(
+                            ui::text(
                                 if companion {
                                     crate::demo_only::DEMO_ONLY_BADGE
                                 } else {
@@ -219,19 +235,19 @@ fn top_bar(
                                 },
                                 13.0,
                                 theme::ACCENT,
-                            ),),
+                            ),
                         ],
                     ),
                     (
                         Node {
-                            flex_direction: FlexDirection::Column,
-                            align_items: AlignItems::End,
-                            row_gap: px(3),
+                            flex_direction: FlexDirection::Row,
+                            align_items: AlignItems::Center,
+                            column_gap: px(12),
                             ..default()
                         },
                         children![
                             (
-                                ui::text(state.avatar_label(), 13.0, theme::TEXT_MUTED),
+                                ui::text(state.avatar_label(), 12.0, theme::TEXT_MUTED),
                                 DemoTopAvatarText
                             ),
                             (
@@ -249,7 +265,7 @@ fn top_bar(
             (
                 Node {
                     width: percent(100),
-                    height: px(5),
+                    height: px(4),
                     border_radius: BorderRadius::all(px(999)),
                     overflow: Overflow::clip(),
                     ..default()
@@ -275,10 +291,10 @@ fn bottom_bar() -> impl Bundle {
         Node {
             width: percent(100),
             flex_direction: FlexDirection::Column,
-            row_gap: px(10),
-            padding: UiRect::axes(px(20), px(14)),
+            row_gap: px(8),
+            padding: UiRect::axes(px(16), px(10)),
             border: UiRect::all(px(1)),
-            border_radius: BorderRadius::all(px(16)),
+            border_radius: BorderRadius::all(px(14)),
             ..default()
         },
         BackgroundColor(PANEL),
@@ -288,33 +304,17 @@ fn bottom_bar() -> impl Bundle {
             (
                 Node {
                     width: percent(100),
-                    min_height: px(52),
+                    min_height: px(42),
                     justify_content: JustifyContent::Center,
                     align_items: AlignItems::Center,
-                    padding: UiRect::axes(px(16), px(8)),
-                    border_radius: BorderRadius::all(px(12)),
+                    padding: UiRect::axes(px(14), px(6)),
+                    border_radius: BorderRadius::all(px(10)),
                     ..default()
                 },
-                BackgroundColor(theme::SURFACE_ALT),
+                BackgroundColor(SUBTITLE_PANEL),
                 children![(
-                    ui::text(SUBTITLE_EMPTY, 20.0, theme::TEXT_PRIMARY),
+                    ui::text(SUBTITLE_EMPTY, 19.0, theme::TEXT_PRIMARY),
                     DemoSubtitleText,
-                )],
-            ),
-            (
-                Node {
-                    width: percent(100),
-                    flex_direction: FlexDirection::Row,
-                    justify_content: JustifyContent::SpaceBetween,
-                    align_items: AlignItems::Center,
-                    column_gap: px(12),
-                    flex_wrap: FlexWrap::Wrap,
-                    row_gap: px(8),
-                    ..default()
-                },
-                children![(
-                    ui::text(HINT_VIEW_CONTROLS, 13.0, theme::TEXT_FAINT),
-                    DemoStatusText,
                 )],
             ),
             (
@@ -356,26 +356,49 @@ fn bottom_bar() -> impl Bundle {
                         ..default()
                     },),
                     voice::mute_button(),
+                    fullscreen_button(),
                     skip_button(),
                 ],
             ),
             (
                 Node {
                     width: percent(100),
+                    flex_direction: FlexDirection::Row,
                     justify_content: JustifyContent::SpaceBetween,
                     align_items: AlignItems::Center,
+                    column_gap: px(12),
+                    flex_wrap: FlexWrap::Wrap,
+                    row_gap: px(4),
                     ..default()
                 },
                 children![
-                    (ui::text("", 13.0, theme::TEXT_MUTED), DemoAvatarText),
-                    voice::status_text(),
-                    (ui::text("", 12.0, theme::TEXT_FAINT), DemoFpsText),
+                    (
+                        Node {
+                            flex_grow: 1.0,
+                            min_width: px(200),
+                            ..default()
+                        },
+                        children![(
+                            ui::text(HINT_VIEW_CONTROLS, 12.0, theme::TEXT_MUTED),
+                            DemoStatusText,
+                        )],
+                    ),
+                    (
+                        Node {
+                            flex_direction: FlexDirection::Row,
+                            align_items: AlignItems::Center,
+                            column_gap: px(12),
+                            flex_wrap: FlexWrap::Wrap,
+                            row_gap: px(2),
+                            ..default()
+                        },
+                        children![
+                            (ui::text("", 11.0, theme::TEXT_FAINT), DemoAvatarText),
+                            voice::status_text(),
+                            (ui::text("", 11.0, theme::TEXT_FAINT), DemoFpsText),
+                        ],
+                    ),
                 ],
-            ),
-            ui::text(
-                format!("内置素材：{}", raiden_avatar::DEFAULT_AVATAR_CREDIT),
-                12.0,
-                theme::TEXT_FAINT,
             ),
         ],
     )
@@ -501,6 +524,23 @@ fn restore_button() -> impl Bundle {
         observe(
             |_: On<PointerClick>, mut requests: ResMut<AvatarRequests>| {
                 avatar::request_builtin_avatar(&mut requests);
+            },
+        ),
+    )
+}
+
+fn fullscreen_button() -> impl Bundle {
+    (
+        ui::button_marked(
+            LABEL_EXIT_FULLSCREEN,
+            15.0,
+            ui::ButtonPalette::secondary(),
+            px(128),
+            DemoFullscreenLabel,
+        ),
+        observe(
+            |_: On<PointerClick>, mut fullscreen: ResMut<DemoFullscreenState>| {
+                fullscreen.toggle();
             },
         ),
     )
@@ -730,6 +770,22 @@ fn sync_preset_borders(
     }
 }
 
+fn sync_fullscreen_label(
+    fullscreen: Res<DemoFullscreenState>,
+    mut labels: Query<&mut Text, With<DemoFullscreenLabel>>,
+) {
+    let label = if fullscreen.is_fullscreen() {
+        LABEL_EXIT_FULLSCREEN
+    } else {
+        LABEL_FULLSCREEN
+    };
+    for mut text in &mut labels {
+        if text.as_str() != label {
+            **text = label.to_string();
+        }
+    }
+}
+
 fn skip_with_keyboard(
     keys: Res<ButtonInput<KeyCode>>,
     mut status: ResMut<DemoStatus>,
@@ -771,6 +827,8 @@ mod tests {
             LABEL_SKIP,
             LABEL_PICK_LOCAL,
             LABEL_BUILTIN,
+            LABEL_FULLSCREEN,
+            LABEL_EXIT_FULLSCREEN,
             SUBTITLE_EMPTY,
             "正面视角",
             "侧面视角",
@@ -785,6 +843,14 @@ mod tests {
             }
             assert!(!line.trim().is_empty());
         }
+        assert!(
+            HINT_VIEW_CONTROLS.contains("F11"),
+            "the overlay hint must advertise the F11 fullscreen shortcut"
+        );
+        assert!(
+            PANEL.to_srgba().alpha < 1.0 && SUBTITLE_PANEL.to_srgba().alpha < 1.0,
+            "the overlay panels stay translucent so the 3D stage remains visible"
+        );
     }
 
     #[test]
