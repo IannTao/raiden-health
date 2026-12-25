@@ -16,3 +16,23 @@ Hoyo NPR textures (`ILM`, `Ramp`, `FaceSDF`, etc.).
 
 Used by `raiden-app` unit tests (`avatar::npr::tests`) and the short GUI smoke
 recorded in `docs/validation/hoyo-npr/`.
+
+# Synthetic MMD-style arm-skinning fixture
+
+`synthetic-mmd-arms.glb` is a test-only, CC0-1.0 synthetic MMD-style humanoid
+used by the offline skinning acceptance test (L2 of #86).
+
+- Generated deterministically by the repository's own CC0 example:
+  `cargo run -p raiden-avatar --example generate_mmd_arms_fixture`.
+- 17 MMD-named deform bones (`腰`, `上半身`, `上半身2`, `首`, `頭`, `腕.*`,
+  `ひじ.*`, `手首.*`, `足D.*`, `ひざD.*`, `足首D.*`) in an A-pose with
+  deliberately non-aligned local bone roll, plus a tiny 8-vertex mesh whose
+  forearm/hand vertices carry `JOINTS_0`/`WEIGHTS_0` to `ひじ.*`/`手首.*` and
+  inverse bind matrices.
+- Contains no third-party model, texture, animation or screenshot; no
+  third-party character data was copied or traced.
+- Licensed CC0-1.0, same as the source placeholder.
+
+Used by `raiden-app` unit tests (`avatar::skin_tests`) to assert that the
+retargeted forearm/hand bone chain actually drives weighted skinned vertices
+by more than 0.15 m in the curl, lateral raise and standing press.

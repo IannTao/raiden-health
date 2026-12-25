@@ -10,7 +10,13 @@ pub mod camera;
 pub mod demo;
 pub mod npr;
 pub mod picker;
+pub mod pose;
 pub mod rig;
+
+#[cfg(test)]
+mod retarget_tests;
+#[cfg(test)]
+mod skin_tests;
 
 use std::path::{Path, PathBuf};
 
@@ -318,13 +324,6 @@ impl AvatarState {
             Some(active) => format!("本地角色 · {}", active.name),
             None => "正在准备示范角色…".to_string(),
         }
-    }
-
-    /// Whether the procedural arm hold should be applied.
-    pub fn pose_arms(&self) -> bool {
-        self.active
-            .as_ref()
-            .is_none_or(|active| active.kind.is_builtin())
     }
 }
 
@@ -875,7 +874,6 @@ fn bind_rig(
 }
 
 fn animate_rig(
-    state: Res<AvatarState>,
     rig: Res<AvatarRig>,
     timeline: Res<DemoClock>,
     screen: Res<State<Screen>>,
@@ -891,12 +889,7 @@ fn animate_rig(
     } else {
         workout.exercise_id()
     };
-    rig.animate_for(
-        exercise,
-        timeline.0.elapsed(),
-        state.pose_arms(),
-        &mut transforms,
-    );
+    rig.animate_for(exercise, timeline.0.elapsed(), &mut transforms);
 }
 
 fn tick_demo(

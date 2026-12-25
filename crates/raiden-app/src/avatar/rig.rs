@@ -1,9 +1,17 @@
-//! Procedural squat animation for whichever humanoid is active.
+//! Canonical humanoid retargeting for whichever humanoid is active.
 //!
 //! The built-in asset deliberately ships without a baked animation clip. The
-//! same joint curves drive the placeholder and any external humanoid whose
-//! bone names map onto `BoneRole`s. Local transforms are reset from the bind
-//! pose every frame, so nothing accumulates and an avatar swap is clean.
+//! five exercise curves live in [`crate::avatar::pose`] as canonical-space
+//! poses. At bind time this module calibrates each bound bone's rest world
+//! direction and local frame from the scene hierarchy, so the same canonical
+//! pose drives vertical-arm placeholders, MMD A-poses with arbitrary bone roll
+//! and Mixamo/Rigify T-poses alike.
+//!
+//! Every frame the driver consumes a [`PoseTrack`], computes the canonical
+//! absolute orientation of each bone, converts it to a world-space delta from
+//! that bone's rest pose, and finally writes the local rotation Bevy expects.
+//! Local transforms are reset from the bind pose first, so nothing accumulates
+//! and an avatar swap is clean.
 
 use std::collections::{BTreeMap, HashMap};
 
@@ -12,14 +20,27 @@ use bevy::prelude::*;
 use raiden_avatar::{BoneRole, SkeletonProfile};
 use raiden_exercise::ExerciseId;
 
-use crate::avatar::demo::cycle_seconds;
+use crate::avatar::pose::{
+    CanonicalPose, PoseTrack, ProceduralPoseTrack, ROLE_COUNT, canonical_direction,
+    canonical_parent, normalize_or_identity, role_index,
+};
 
-/// One bound joint plus the transform it had when the scene spawned.
+/// One bound joint plus the rest pose data captured at bind time.
 #[derive(Debug, Clone, Copy)]
 struct BoneState {
     entity: Entity,
     translation: Vec3,
     rotation: Quat,
+    /// World rotation of this bone in the rest pose.
+    rest_world_rotation: Quat,
+    /// Shortest-arc rotation from the canonical bone direction to the actual
+    /// rest bone direction (world space).
+    alignment: Quat,
+    /// World rotation of the actual parent node in the rest pose.
+    parent_world_rotation: Quat,
+    /// Nearest ancestor that is also one of the bound roles (through any
+    /// unanimated intermediate nodes such as MMD `腕捩`/`手捩` twist bones).
+    nearest_bound_ancestor: Option<BoneRole>,
 }
 
 /// Where the procedural hip drop is applied.
@@ -44,15 +65,85 @@ struct HipDropTarget {
 #[derive(Resource, Debug, Default)]
 pub struct AvatarRig {
     bones: BTreeMap<BoneRole, BoneState>,
-    arms_posed: bool,
     hip_drop_target: Option<HipDropTarget>,
+}
+
+/// Rest-pose world transforms recomputed while (re)binding bones.
+struct RestWorld<'a> {
+    parents: &'a HashMap<Entity, Entity>,
+    rotations: &'a HashMap<Entity, Quat>,
+    translations: &'a HashMap<Entity, Vec3>,
+    cache: HashMap<Entity, (Vec3, Quat)>,
+}
+
+impl<'a> RestWorld<'a> {
+    fn new(
+        parents: &'a HashMap<Entity, Entity>,
+        rotations: &'a HashMap<Entity, Quat>,
+        translations: &'a HashMap<Entity, Vec3>,
+    ) -> Self {
+        Self {
+            parents,
+            rotations,
+            translations,
+            cache: HashMap::new(),
+        }
+    }
+
+    /// World position and rotation of `root` in the rest pose.
+    fn pose_of(&mut self, root: Entity) -> (Vec3, Quat) {
+        if let Some(&cached) = self.cache.get(&root) {
+            return cached;
+        }
+        let mut path = Vec::new();
+        let mut current = root;
+        let mut guard = 0;
+        while !self.cache.contains_key(&current) {
+            path.push(current);
+            guard += 1;
+            if guard > 512 {
+                break;
+            }
+            match self.parents.get(&current).copied() {
+                Some(parent) if parent != current => current = parent,
+                _ => break,
+            }
+        }
+        let (mut position, mut rotation) = self
+            .cache
+            .get(&current)
+            .copied()
+            .unwrap_or((Vec3::ZERO, Quat::IDENTITY));
+        for &node in path.iter().rev() {
+            if node == current && self.cache.contains_key(&node) {
+                continue;
+            }
+            let local_translation = self.translations.get(&node).copied().unwrap_or(Vec3::ZERO);
+            let local_rotation =
+                normalize_or_identity(self.rotations.get(&node).copied().unwrap_or(Quat::IDENTITY));
+            position += rotation * local_translation;
+            rotation = normalize_or_identity(rotation * local_rotation);
+            self.cache.insert(node, (position, rotation));
+        }
+        self.cache
+            .get(&root)
+            .copied()
+            .unwrap_or((Vec3::ZERO, Quat::IDENTITY))
+    }
+
+    fn position(&mut self, entity: Entity) -> Vec3 {
+        self.pose_of(entity).0
+    }
+
+    fn rotation(&mut self, entity: Entity) -> Quat {
+        self.pose_of(entity).1
+    }
 }
 
 impl AvatarRig {
     /// Clears bindings when a new scene is requested.
     pub fn reset(&mut self) {
         self.bones.clear();
-        self.arms_posed = false;
         self.hip_drop_target = None;
     }
 
@@ -87,8 +178,18 @@ impl AvatarRig {
             rotations.insert(entity, transform.rotation);
             translations.insert(entity, transform.translation);
             if let Some(parent) = parent {
-                parents.insert(entity, parent.parent());
+                let parent = parent.parent();
+                if parent != entity {
+                    parents.insert(entity, parent);
+                }
             }
+        }
+        // Bound bones may already be posed by an earlier frame. Their rest
+        // locals were captured once and are the source of truth for rest-pose
+        // calibration, never the currently animated transforms.
+        for state in self.bones.values() {
+            rotations.insert(state.entity, state.rotation);
+            translations.insert(state.entity, state.translation);
         }
 
         let mut bound = 0;
@@ -112,10 +213,18 @@ impl AvatarRig {
                 BoneState {
                     entity,
                     translation,
-                    rotation,
+                    rotation: normalize_or_identity(rotation),
+                    rest_world_rotation: Quat::IDENTITY,
+                    alignment: Quat::IDENTITY,
+                    parent_world_rotation: Quat::IDENTITY,
+                    nearest_bound_ancestor: None,
                 },
             );
             bound += 1;
+        }
+
+        if bound > 0 || self.hip_drop_target.is_none() {
+            self.calibrate(skeleton, &named, &parents, &rotations, &translations);
         }
 
         if self.hip_drop_target.is_none() && self.is_complete() {
@@ -125,67 +234,258 @@ impl AvatarRig {
         bound
     }
 
-    /// Applies one frame of the curve for `exercise`, with an explicit
-    /// repetition length.
+    /// Derives each bound bone's rest world rotation, alignment and parent
+    /// relation from the hierarchy. Safe to call again when late nodes bind,
+    /// because `rotations`/`translations` carry captured rest locals for every
+    /// already-bound bone.
+    fn calibrate(
+        &mut self,
+        skeleton: &SkeletonProfile,
+        named: &HashMap<&str, Entity>,
+        parents: &HashMap<Entity, Entity>,
+        rotations: &HashMap<Entity, Quat>,
+        translations: &HashMap<Entity, Vec3>,
+    ) {
+        let role_entities: BTreeMap<BoneRole, Entity> = BoneRole::ALL
+            .into_iter()
+            .filter_map(|role| {
+                let name = skeleton.node_name(role)?;
+                let entity = named.get(name).copied()?;
+                Some((role, entity))
+            })
+            .collect();
+        let bound_entities: HashMap<Entity, BoneRole> = self
+            .bones
+            .iter()
+            .map(|(role, state)| (state.entity, *role))
+            .collect();
+
+        let mut world = RestWorld::new(parents, rotations, translations);
+        let mut alignments: BTreeMap<BoneRole, Quat> = BTreeMap::new();
+        for role in BoneRole::ALL {
+            let Some(&entity) = role_entities.get(&role) else {
+                continue;
+            };
+            let alignment =
+                compute_alignment(role, entity, &role_entities, &mut world, &alignments);
+            alignments.insert(role, normalize_or_identity(alignment));
+        }
+
+        for (role, state) in self.bones.iter_mut() {
+            let entity = state.entity;
+            let rest_world_rotation = world.rotation(entity);
+            let parent_entity = parents.get(&entity).copied();
+            let parent_world_rotation = parent_entity
+                .map(|parent| world.rotation(parent))
+                .unwrap_or(Quat::IDENTITY);
+            let nearest_bound_ancestor = parent_entity
+                .and_then(|parent| nearest_bound_ancestor(parent, parents, &bound_entities));
+            state.rest_world_rotation = normalize_or_identity(rest_world_rotation);
+            state.alignment = alignments
+                .get(role)
+                .copied()
+                .map(normalize_or_identity)
+                .unwrap_or(Quat::IDENTITY);
+            state.parent_world_rotation = normalize_or_identity(parent_world_rotation);
+            state.nearest_bound_ancestor = nearest_bound_ancestor;
+        }
+    }
+
+    /// Applies one frame sampled from `track`.
     ///
-    /// The goblet squat keeps its hip-drop curve. The biceps curl keeps the
-    /// legs and torso at their bind pose and rotates only the forearms around
-    /// the elbows, so the upper arm stays pinned to the torso side for the
-    /// whole loop. The reverse lunge keeps one leg planted in front while the
-    /// other trails behind and the hips drop straight down.
-    pub fn animate_exercise(
+    /// This is the only animation entry point the screens use: the driver
+    /// consumes a [`PoseTrack`] and never knows whether the frames come from
+    /// procedural curves or an offline clip.
+    pub fn animate_track(
+        &self,
+        track: &dyn PoseTrack,
+        elapsed: f32,
+        transforms: &mut Query<&mut Transform>,
+    ) {
+        let pose = track.sample(elapsed);
+        self.apply_pose(&pose, transforms);
+    }
+
+    /// Applies one frame with the exercise's own procedural track.
+    pub fn animate_for(
         &self,
         exercise: ExerciseId,
         elapsed: f32,
-        cycle_seconds: f32,
-        pose_arms: bool,
         transforms: &mut Query<&mut Transform>,
     ) {
-        let cycle = cycle_seconds.max(0.1);
-        let phase = (elapsed.max(0.0) % cycle) / cycle;
-        let raw = 0.5 - 0.5 * (std::f32::consts::TAU * phase).cos();
-        let progress = raw * raw * (3.0 - 2.0 * raw);
+        let track = ProceduralPoseTrack::new(exercise);
+        self.animate_track(&track, elapsed, transforms);
+    }
+
+    /// Retargets one canonical pose onto the bound skeleton.
+    fn apply_pose(&self, pose: &CanonicalPose, transforms: &mut Query<&mut Transform>) {
+        debug_assert!(
+            pose.is_numerically_valid(),
+            "pose tracks must emit finite unit quaternions"
+        );
+        // Canonical absolute orientation of every role in world space. Local
+        // canonical rotations are composed through the canonical parent chain;
+        // roles missing from the active skeleton keep identity so their bound
+        // descendants still inherit the nearest present ancestor's rotation.
+        let mut absolute = [Quat::IDENTITY; ROLE_COUNT];
+        for role in BoneRole::ALL {
+            let local = if self.bones.contains_key(&role) {
+                normalize_or_identity(pose.rotation(role))
+            } else {
+                Quat::IDENTITY
+            };
+            let parent_rotation = canonical_parent(role)
+                .map(|parent| absolute[role_index(parent)])
+                .unwrap_or(Quat::IDENTITY);
+            absolute[role_index(role)] = normalize_or_identity(parent_rotation * local);
+        }
+
+        // World-space rotation delta from the actual rest pose to the canonical
+        // target. `alignment` maps the canonical rest direction to the actual
+        // rest direction, so multiplying by its inverse cancels the rest pose
+        // (including T/A-pose and arbitrary local bone roll).
+        let mut world_delta = [Quat::IDENTITY; ROLE_COUNT];
+        for (role, state) in &self.bones {
+            let canonical = absolute[role_index(*role)];
+            let alignment_inverse = normalize_or_identity(state.alignment).conjugate();
+            world_delta[role_index(*role)] = normalize_or_identity(canonical * alignment_inverse);
+        }
+
+        let hip_drop = if pose.hip_drop.is_finite() {
+            pose.hip_drop
+        } else {
+            0.0
+        };
 
         for (role, state) in &self.bones {
             let Ok(mut transform) = transforms.get_mut(state.entity) else {
                 continue;
             };
             transform.translation = state.translation;
-            transform.rotation = state.rotation;
 
-            if exercise == ExerciseId::LateralRaise {
-                if let Some((pitch, roll)) = lateral_raise_rotation(*role, progress, pose_arms) {
-                    transform.rotation *=
-                        Quat::from_rotation_x(pitch) * Quat::from_rotation_z(roll);
-                }
-            } else if let Some(angle) = joint_angle(exercise, *role, progress, pose_arms) {
-                transform.rotation *= Quat::from_rotation_x(angle);
-            }
+            let parent_target_world = match state.nearest_bound_ancestor {
+                Some(parent_role) => normalize_or_identity(
+                    world_delta[role_index(parent_role)]
+                        * normalize_or_identity(state.parent_world_rotation),
+                ),
+                None => normalize_or_identity(state.parent_world_rotation),
+            };
+            let target_world = normalize_or_identity(
+                world_delta[role_index(*role)] * normalize_or_identity(state.rest_world_rotation),
+            );
+            let local = normalize_or_identity(parent_target_world.conjugate() * target_world);
+            transform.rotation = local;
         }
+
         if let Some(target) = self.hip_drop_target
             && let Ok(mut transform) = transforms.get_mut(target.entity)
         {
-            transform.translation = target.base_translation
-                + target.local_drop_direction * (hip_drop(exercise) * progress);
+            transform.translation =
+                target.base_translation + target.local_drop_direction * hip_drop;
         }
     }
+}
 
-    /// Applies one frame with the exercise's own demo cycle length.
-    pub fn animate_for(
-        &self,
-        exercise: ExerciseId,
-        elapsed: f32,
-        pose_arms: bool,
-        transforms: &mut Query<&mut Transform>,
-    ) {
-        self.animate_exercise(
-            exercise,
-            elapsed,
-            cycle_seconds(exercise),
-            pose_arms,
-            transforms,
-        );
+/// Child roles used to infer a bone's actual rest direction from joint world
+/// positions. Terminal roles (hand, head, foot) inherit their parent's
+/// alignment instead.
+fn segment_child_candidates(role: BoneRole) -> &'static [BoneRole] {
+    match role {
+        BoneRole::Hips => &[
+            BoneRole::Spine,
+            BoneRole::Chest,
+            BoneRole::Neck,
+            BoneRole::Head,
+        ],
+        BoneRole::Spine => &[BoneRole::Chest, BoneRole::Neck, BoneRole::Head],
+        BoneRole::Chest => &[BoneRole::Neck, BoneRole::Head],
+        BoneRole::Neck => &[BoneRole::Head],
+        BoneRole::LeftUpperArm => &[BoneRole::LeftForeArm],
+        BoneRole::LeftForeArm => &[BoneRole::LeftHand],
+        BoneRole::RightUpperArm => &[BoneRole::RightForeArm],
+        BoneRole::RightForeArm => &[BoneRole::RightHand],
+        BoneRole::LeftThigh => &[BoneRole::LeftShin],
+        BoneRole::LeftShin => &[BoneRole::LeftFoot],
+        BoneRole::RightThigh => &[BoneRole::RightShin],
+        BoneRole::RightShin => &[BoneRole::RightFoot],
+        BoneRole::Head
+        | BoneRole::LeftHand
+        | BoneRole::RightHand
+        | BoneRole::LeftFoot
+        | BoneRole::RightFoot => &[],
     }
+}
+
+/// Computes the shortest-arc alignment from the canonical rest direction of
+/// `role` to its actual rest direction in the active skeleton.
+fn compute_alignment(
+    role: BoneRole,
+    entity: Entity,
+    role_entities: &BTreeMap<BoneRole, Entity>,
+    world: &mut RestWorld<'_>,
+    alignments: &BTreeMap<BoneRole, Quat>,
+) -> Quat {
+    let canonical = canonical_direction(role).vector();
+    let origin = world.position(entity);
+    for &child_role in segment_child_candidates(role) {
+        let Some(&child_entity) = role_entities.get(&child_role) else {
+            continue;
+        };
+        if child_entity == entity {
+            continue;
+        }
+        let delta = world.position(child_entity) - origin;
+        if delta.length_squared() > 1e-8 {
+            return rotation_between(canonical, delta.normalize());
+        }
+    }
+    let mut parent = canonical_parent(role);
+    while let Some(parent_role) = parent {
+        if let Some(&alignment) = alignments.get(&parent_role) {
+            return alignment;
+        }
+        parent = canonical_parent(parent_role);
+    }
+    Quat::IDENTITY
+}
+
+/// Shortest-arc rotation taking unit vector `from` onto unit vector `to`.
+fn rotation_between(from: Vec3, to: Vec3) -> Quat {
+    let from = from.normalize();
+    let to = to.normalize();
+    let dot = from.dot(to).clamp(-1.0, 1.0);
+    if dot > 1.0 - 1e-6 {
+        Quat::IDENTITY
+    } else if dot < -1.0 + 1e-6 {
+        let axis = if from.x.abs() < 0.9 {
+            from.cross(Vec3::X)
+        } else {
+            from.cross(Vec3::Y)
+        };
+        Quat::from_axis_angle(axis.normalize(), std::f32::consts::PI)
+    } else {
+        let axis = from.cross(to);
+        Quat::from_axis_angle(axis.normalize(), dot.acos())
+    }
+}
+
+/// Nearest ancestor of `node` (including `node` itself) that is a bound role.
+fn nearest_bound_ancestor(
+    mut node: Entity,
+    parents: &HashMap<Entity, Entity>,
+    bound: &HashMap<Entity, BoneRole>,
+) -> Option<BoneRole> {
+    for _ in 0..512 {
+        if let Some(role) = bound.get(&node) {
+            return Some(*role);
+        }
+        let parent = parents.get(&node).copied()?;
+        if parent == node {
+            return None;
+        }
+        node = parent;
+    }
+    None
 }
 
 /// Whether `ancestor` is `node` or one of its parents.
@@ -244,7 +544,7 @@ fn parent_world_rotation(
     }
     let mut world = Quat::IDENTITY;
     for rotation in chain.iter().rev() {
-        world *= *rotation;
+        world = normalize_or_identity(world * normalize_or_identity(*rotation));
     }
     world
 }
@@ -283,140 +583,6 @@ fn compute_hip_drop_target(
     })
 }
 
-/// How far the hips drop at the bottom of one repetition, in metres.
-///
-/// The squat drops 0.36 m. The reverse lunge only drops 0.22 m: the front leg
-/// bends less than a full squat, and this value keeps the front ankle at its
-/// standing height while the rear leg trails behind. The curl and the press
-/// keep the hips at the bind pose.
-fn hip_drop(exercise: ExerciseId) -> f32 {
-    match exercise {
-        ExerciseId::BicepsCurl | ExerciseId::StandingPress | ExerciseId::LateralRaise => 0.0,
-        ExerciseId::ReverseLunge => 0.22,
-        _ => 0.36,
-    }
-}
-
-/// One frame of the lateral-raise loop, as a pitch (forward) and roll
-/// (outward) rotation in radians.
-///
-/// `progress` runs from the arms hanging at the sides (`0.0`) to upper arms at
-/// shoulder height (`1.0`). The left arm rolls towards +X and the right arm
-/// towards -X, so the pair abducts in the coronal plane exactly like a dumbbell
-/// lateral raise; the elbows stay almost straight. Legs, hips and torso keep
-/// their bind pose.
-fn lateral_raise_rotation(role: BoneRole, progress: f32, pose_arms: bool) -> Option<(f32, f32)> {
-    if !pose_arms {
-        return None;
-    }
-    let lift = std::f32::consts::FRAC_PI_2 * progress;
-    match role {
-        BoneRole::LeftUpperArm => Some((0.0, lift)),
-        BoneRole::RightUpperArm => Some((0.0, -lift)),
-        BoneRole::LeftForeArm => Some((0.0, 0.08 * progress)),
-        BoneRole::RightForeArm => Some((0.0, -0.08 * progress)),
-        _ => None,
-    }
-}
-
-/// Joint rotation (radians) for one progress value in `0.0..=1.0`.
-///
-/// Rotation is local-X. For downward-pointing bones (thighs/shins) a negative
-/// angle pitches them forward (+Z); for upward-pointing torso bones
-/// (`Hips`/`Spine`/`Chest`/`Head`) a positive angle pitches the top forward
-/// (+Z) and a negative angle leans backward (-Z). The thigh/shin pair was
-/// chosen so the ankle stays near the floor at the bottom: hip drop 0.36 m,
-/// thigh -75.6 deg, shin +105 deg, foot -27 deg.
-///
-/// For the biceps curl, `progress` runs from extended arms (`0.0`) to the
-/// contracted top (`1.0`): the upper arms stay at the bind pose at the torso
-/// sides and only the forearms rotate around the elbows.
-///
-/// For the standing press, `progress` runs from the start position (`0.0`,
-/// upper arms forward, forearms folded up) to overhead (`1.0`, both arms
-/// extended straight up). The legs and torso stay at the bind pose.
-///
-/// For the reverse lunge, `progress` runs from standing (`0.0`) to the bottom
-/// of the lunge (`1.0`): the left leg stays in front (thigh forward, shin
-/// nearly vertical), the right leg trails behind, the torso hinges forward
-/// slightly and the head counter-rotates back to keep the gaze level while
-/// the arms hold the dumbbells at the sides.
-///
-/// The torso curves assume the common humanoid rig layout where `Hips`,
-/// `Spine`, `Chest` and `Head` point up along +Y with local X aligned to the
-/// world +X (verified against the built-in placeholder, the MMD export
-/// `yixuan_clean.glb`, and the Rigify export `raiden_clean.fixed.glb`).
-fn joint_angle(
-    exercise: ExerciseId,
-    role: BoneRole,
-    progress: f32,
-    pose_arms: bool,
-) -> Option<f32> {
-    if exercise == ExerciseId::LateralRaise {
-        // The raise drives the arms with a roll around Z, not this pitch curve.
-        return None;
-    }
-    if exercise == ExerciseId::BicepsCurl {
-        return match role {
-            BoneRole::LeftUpperArm | BoneRole::RightUpperArm if pose_arms => Some(0.0),
-            BoneRole::LeftForeArm | BoneRole::RightForeArm if pose_arms => {
-                // 0 → straight down, 1 → forearm folded up towards the shoulder.
-                Some(-2.25 * progress)
-            }
-            _ => None,
-        };
-    }
-    if exercise == ExerciseId::StandingPress {
-        return match role {
-            BoneRole::LeftUpperArm | BoneRole::RightUpperArm if pose_arms => {
-                // 0 → upper arm forward, 1 → upper arm overhead.
-                Some(-1.57 - 1.57 * progress)
-            }
-            BoneRole::LeftForeArm | BoneRole::RightForeArm if pose_arms => {
-                // 0 → forearm folded up, 1 → forearm in line overhead.
-                Some(1.57 * (1.0 - progress))
-            }
-            _ => None,
-        };
-    }
-    if exercise == ExerciseId::ReverseLunge {
-        return match role {
-            // Upward torso bones: +X pitches forward (+Z); the head
-            // counter-rotates back so the gaze stays roughly level.
-            BoneRole::Hips => Some(0.08 * progress),
-            BoneRole::Spine => Some(0.06 * progress),
-            BoneRole::Chest => Some(0.02 * progress),
-            BoneRole::Head => Some(-0.10 * progress),
-            // Front (left) leg: thigh forward, shin back under the shoulder.
-            BoneRole::LeftThigh => Some(-0.90 * progress),
-            BoneRole::LeftShin => Some(1.00 * progress),
-            BoneRole::LeftFoot => Some(-0.15 * progress),
-            // Rear (right) leg: the thigh trails back and the knee folds.
-            BoneRole::RightThigh => Some(0.45 * progress),
-            BoneRole::RightShin => Some(0.34 * progress),
-            BoneRole::RightFoot => Some(-0.50 * progress),
-            BoneRole::LeftUpperArm | BoneRole::RightUpperArm if pose_arms => {
-                Some(-0.12 - 0.05 * progress)
-            }
-            BoneRole::LeftForeArm | BoneRole::RightForeArm if pose_arms => Some(-0.25 * progress),
-            _ => None,
-        };
-    }
-    let angle = match role {
-        BoneRole::Hips => 0.10 * progress,
-        BoneRole::Spine => 0.12 * progress,
-        BoneRole::Chest => 0.04 * progress,
-        BoneRole::Head => -0.16 * progress,
-        BoneRole::LeftThigh | BoneRole::RightThigh => -1.32 * progress,
-        BoneRole::LeftShin | BoneRole::RightShin => 1.83 * progress,
-        BoneRole::LeftFoot | BoneRole::RightFoot => -0.47 * progress,
-        BoneRole::LeftUpperArm | BoneRole::RightUpperArm if pose_arms => -0.95 - 0.09 * progress,
-        BoneRole::LeftForeArm | BoneRole::RightForeArm if pose_arms => -1.52 - 0.08 * progress,
-        _ => return None,
-    };
-    Some(angle)
-}
-
 #[cfg(test)]
 mod tests {
     use std::f32::consts::FRAC_PI_2;
@@ -425,174 +591,15 @@ mod tests {
 
     use super::*;
 
-    #[test]
-    fn joints_rest_at_zero_depth() {
-        assert_eq!(
-            joint_angle(ExerciseId::GobletSquat, BoneRole::LeftThigh, 0.0, true),
-            Some(0.0)
-        );
-        assert_eq!(
-            joint_angle(ExerciseId::GobletSquat, BoneRole::LeftShin, 0.0, true),
-            Some(0.0)
-        );
-        assert_eq!(
-            joint_angle(ExerciseId::GobletSquat, BoneRole::Hips, 0.0, true),
-            Some(0.0)
-        );
-    }
-
-    #[test]
-    fn knees_bend_and_arms_hold_only_when_requested() {
-        let thigh = joint_angle(ExerciseId::GobletSquat, BoneRole::LeftThigh, 1.0, true).unwrap();
-        let shin = joint_angle(ExerciseId::GobletSquat, BoneRole::LeftShin, 1.0, true).unwrap();
-        assert!(thigh < 0.0);
-        assert!(shin > 0.0);
-        assert!(joint_angle(ExerciseId::GobletSquat, BoneRole::LeftUpperArm, 1.0, true).is_some());
-        assert_eq!(
-            joint_angle(ExerciseId::GobletSquat, BoneRole::LeftUpperArm, 1.0, false),
-            None
-        );
-    }
-
-    #[test]
-    fn the_curl_keeps_the_upper_arm_fixed_and_flexes_the_forearm() {
-        assert_eq!(
-            joint_angle(ExerciseId::BicepsCurl, BoneRole::LeftUpperArm, 1.0, true),
-            Some(0.0)
-        );
-        assert_eq!(
-            joint_angle(ExerciseId::BicepsCurl, BoneRole::LeftForeArm, 0.0, true),
-            Some(0.0)
-        );
-        assert!(
-            joint_angle(ExerciseId::BicepsCurl, BoneRole::LeftForeArm, 1.0, true).unwrap() < -2.0
-        );
-        assert_eq!(
-            joint_angle(ExerciseId::BicepsCurl, BoneRole::LeftThigh, 1.0, true),
-            None
-        );
-    }
-
-    #[test]
-    fn the_standing_press_raises_both_arms_and_leaves_the_legs_alone() {
-        let bottom_upper =
-            joint_angle(ExerciseId::StandingPress, BoneRole::LeftUpperArm, 0.0, true).unwrap();
-        let top_upper =
-            joint_angle(ExerciseId::StandingPress, BoneRole::LeftUpperArm, 1.0, true).unwrap();
-        assert!(top_upper < bottom_upper, "the upper arm keeps rising");
-        let bottom_fore =
-            joint_angle(ExerciseId::StandingPress, BoneRole::LeftForeArm, 0.0, true).unwrap();
-        let top_fore =
-            joint_angle(ExerciseId::StandingPress, BoneRole::RightForeArm, 1.0, true).unwrap();
-        assert!(bottom_fore > top_fore, "the elbow straightens overhead");
-        assert!((top_fore - 0.0).abs() < 1e-6);
-        assert_eq!(
-            joint_angle(ExerciseId::StandingPress, BoneRole::LeftThigh, 1.0, true),
-            None
-        );
-        assert_eq!(
-            joint_angle(ExerciseId::StandingPress, BoneRole::Hips, 1.0, true),
-            None
-        );
-        assert_eq!(
-            joint_angle(
-                ExerciseId::StandingPress,
-                BoneRole::LeftUpperArm,
-                1.0,
-                false
-            ),
-            None
-        );
-    }
-
-    #[test]
-    fn the_reverse_lunge_keeps_one_leg_in_front_and_both_feet_near_the_floor() {
-        let thigh = joint_angle(ExerciseId::ReverseLunge, BoneRole::LeftThigh, 1.0, true).unwrap();
-        let shin = joint_angle(ExerciseId::ReverseLunge, BoneRole::LeftShin, 1.0, true).unwrap();
-        let rear_thigh =
-            joint_angle(ExerciseId::ReverseLunge, BoneRole::RightThigh, 1.0, true).unwrap();
-        let rear_shin =
-            joint_angle(ExerciseId::ReverseLunge, BoneRole::RightShin, 1.0, true).unwrap();
-        assert!(thigh < 0.0, "the front thigh swings forward");
-        assert!(shin > 0.0, "the front shin comes back under the knee");
-        assert!(rear_thigh > 0.0, "the trailing thigh swings back");
-        assert!(rear_shin > 0.0, "the trailing knee folds");
-        assert!(thigh.abs() < rear_thigh.abs() + 2.0);
-        assert_eq!(
-            joint_angle(ExerciseId::ReverseLunge, BoneRole::LeftThigh, 0.0, true),
-            Some(0.0)
-        );
-        assert_eq!(hip_drop(ExerciseId::ReverseLunge), 0.22);
-        assert_eq!(hip_drop(ExerciseId::GobletSquat), 0.36);
-        assert_eq!(hip_drop(ExerciseId::BicepsCurl), 0.0);
-        assert_eq!(hip_drop(ExerciseId::StandingPress), 0.0);
-
-        // Forward kinematics: hips at 1.0, thigh 0.42 m, shin 0.40 m. Both
-        // ankles must stay near their standing height (0.12 m) at the bottom,
-        // so the placeholder never sinks into the floor.
-        let hip = 1.0 - hip_drop(ExerciseId::ReverseLunge);
-        let ankle = |thigh: f32, shin: f32| hip - 0.42 * thigh.cos() - 0.40 * (thigh + shin).cos();
-        assert!((ankle(thigh, shin) - 0.12).abs() < 0.03);
-        assert!((ankle(rear_thigh, rear_shin) - 0.12).abs() < 0.03);
-        assert_eq!(
-            joint_angle(ExerciseId::ReverseLunge, BoneRole::LeftThigh, 1.0, false),
-            Some(-0.90),
-            "the legs keep their curve whether or not the arms are posed"
-        );
-    }
-
-    #[test]
-    fn the_lateral_raise_abducts_both_arms_and_leaves_the_legs_alone() {
-        assert_eq!(
-            lateral_raise_rotation(BoneRole::LeftUpperArm, 0.0, true),
-            Some((0.0, 0.0))
-        );
-        let left =
-            lateral_raise_rotation(BoneRole::LeftUpperArm, 1.0, true).expect("left upper arm");
-        let right =
-            lateral_raise_rotation(BoneRole::RightUpperArm, 1.0, true).expect("right upper arm");
-        assert!((left.1 - std::f32::consts::FRAC_PI_2).abs() < 1e-6);
-        assert!((right.1 + std::f32::consts::FRAC_PI_2).abs() < 1e-6);
-        assert_eq!(lateral_raise_rotation(BoneRole::LeftThigh, 1.0, true), None);
-        assert_eq!(lateral_raise_rotation(BoneRole::Hips, 1.0, true), None);
-        assert_eq!(
-            lateral_raise_rotation(BoneRole::LeftUpperArm, 1.0, false),
-            None
-        );
-        assert_eq!(hip_drop(ExerciseId::LateralRaise), 0.0);
-        assert_eq!(
-            joint_angle(ExerciseId::LateralRaise, BoneRole::LeftUpperArm, 1.0, true),
-            None,
-            "the raise never reuses the squat arm pitch"
-        );
-    }
-
-    #[test]
-    fn torso_hinges_forward_and_head_counter_tilts_in_both_leg_exercises() {
-        for exercise in [ExerciseId::GobletSquat, ExerciseId::ReverseLunge] {
-            let hips = joint_angle(exercise, BoneRole::Hips, 1.0, false).unwrap();
-            let spine = joint_angle(exercise, BoneRole::Spine, 1.0, false).unwrap();
-            let chest = joint_angle(exercise, BoneRole::Chest, 1.0, false).unwrap();
-            let head = joint_angle(exercise, BoneRole::Head, 1.0, false).unwrap();
-            assert!(hips > 0.0, "{exercise:?} hip hinge should lean forward");
-            assert!(spine > 0.0, "{exercise:?} spine should lean forward");
-            assert!(chest > 0.0, "{exercise:?} chest should lean forward");
-            assert!(
-                head < 0.0,
-                "{exercise:?} head should counter-tilt back to keep the gaze level"
-            );
-            assert!(
-                hips + spine + chest + head > 0.0,
-                "{exercise:?} net torso/head still pitches slightly forward"
-            );
-        }
-        // Leg convention stays: thigh negative swings forward, shin positive
-        // folds the knee back.
-        for exercise in [ExerciseId::GobletSquat, ExerciseId::ReverseLunge] {
-            let thigh = joint_angle(exercise, BoneRole::LeftThigh, 1.0, false).unwrap();
-            let shin = joint_angle(exercise, BoneRole::LeftShin, 1.0, false).unwrap();
-            assert!(thigh < 0.0, "{exercise:?} thigh forward");
-            assert!(shin > 0.0, "{exercise:?} knee folds");
+    fn dummy_bone(entity: Entity) -> BoneState {
+        BoneState {
+            entity,
+            translation: Vec3::ZERO,
+            rotation: Quat::IDENTITY,
+            rest_world_rotation: Quat::IDENTITY,
+            alignment: Quat::IDENTITY,
+            parent_world_rotation: Quat::IDENTITY,
+            nearest_bound_ancestor: None,
         }
     }
 
@@ -632,16 +639,7 @@ mod tests {
             (BoneRole::RightUpperArm, right_arm),
         ]
         .into_iter()
-        .map(|(role, entity)| {
-            (
-                role,
-                BoneState {
-                    entity,
-                    translation: Vec3::ZERO,
-                    rotation: Quat::IDENTITY,
-                },
-            )
-        })
+        .map(|(role, entity)| (role, dummy_bone(entity)))
         .collect();
 
         let target = compute_hip_drop_target(&bones, &parents, &rotations, &translations)
@@ -695,16 +693,7 @@ mod tests {
             (BoneRole::RightUpperArm, right_arm),
         ]
         .into_iter()
-        .map(|(role, entity)| {
-            (
-                role,
-                BoneState {
-                    entity,
-                    translation: Vec3::ZERO,
-                    rotation: Quat::IDENTITY,
-                },
-            )
-        })
+        .map(|(role, entity)| (role, dummy_bone(entity)))
         .collect();
 
         assert!(!is_ancestor(hips, left_thigh, &parents));
@@ -718,26 +707,27 @@ mod tests {
     }
 
     #[test]
-    fn animate_exercise_offsets_the_drop_target_from_its_bind_translation() {
+    fn animate_track_offsets_the_drop_target_from_its_bind_translation() {
         let mut world = World::new();
         let target = world.spawn(Transform::from_xyz(1.0, 2.0, 3.0)).id();
         let mut state = SystemState::<Query<&mut Transform>>::new(&mut world);
-        let mut rig = AvatarRig {
+        let rig = AvatarRig {
             bones: BTreeMap::new(),
-            arms_posed: false,
             hip_drop_target: Some(HipDropTarget {
                 entity: target,
                 base_translation: Vec3::new(1.0, 2.0, 3.0),
                 local_drop_direction: Vec3::NEG_Y,
             }),
         };
+        let track = ProceduralPoseTrack::new(ExerciseId::GobletSquat);
         {
             let mut transforms = state.get_mut(&mut world).expect("query");
-            rig.animate_exercise(ExerciseId::GobletSquat, 2.0, 4.0, false, &mut transforms);
+            rig.animate_track(&track, track.cycle_seconds() * 0.5, &mut transforms);
         }
         let transform = world.get::<Transform>(target).expect("target transform");
         assert!((transform.translation - Vec3::new(1.0, 2.0 - 0.36, 3.0)).length() < 1e-5);
 
+        let mut rig = rig;
         rig.reset();
         assert!(rig.hip_drop_target.is_none());
     }
