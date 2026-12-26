@@ -15,6 +15,7 @@ use bevy::window::PrimaryWindow;
 
 use super::workout_companion;
 use crate::beat::BeatSoundRuntime;
+use crate::custom_exercises::CustomExercises;
 use crate::demo_only;
 use crate::hud::WorkoutHud;
 use crate::pose::{CameraState, PoseRuntime, PreviewFrame};
@@ -133,6 +134,7 @@ fn setup(
     mut images: ResMut<Assets<Image>>,
     session: Res<AppSession>,
     state: Res<WorkoutState>,
+    custom: Res<CustomExercises>,
     mut next_screen: ResMut<NextState<Screen>>,
 ) {
     if !session.can_start_workout() {
@@ -169,7 +171,8 @@ fn setup(
                 ..default()
             })
             .with_children(|page| {
-                page.spawn(header(state.exercise_id()));
+                let exercise_name = custom.name_zh(state.exercise_id());
+                page.spawn(header(exercise_name.clone()));
                 page.spawn(Node {
                     width: percent(100),
                     flex_grow: 1.0,
@@ -229,6 +232,10 @@ fn rep_rule_copy(exercise: raiden_exercise::ExerciseId) -> &'static str {
              2 秒，计数会暂停并给出一次站位引导；回到画面后自动继续，被打断的半程不补算。\
              每组结束后自动进入组间休息。"
         }
+        raiden_exercise::ExerciseId::Custom(_) => {
+            "自定义动作目前以无识别伴练模式运行：每完成一次点一次「完成一次」，做完这一组点\
+             「完成本组（Enter）」。只记录完成组数、完成次数与训练时长。"
+        }
         _ => {
             "下蹲过最低点后站回直立算 1 次。肩、髋、膝、踝任意一处离开画面超过 \
              2 秒，计数会暂停并给出一次站位引导；回到画面后自动继续。每组结束后\
@@ -242,11 +249,12 @@ fn counting_status(exercise: raiden_exercise::ExerciseId) -> &'static str {
     match exercise {
         raiden_exercise::ExerciseId::BicepsCurl => "计数中 · 手臂伸直准备弯举",
         raiden_exercise::ExerciseId::LateralRaise => "计数中 · 手臂垂在身体两侧",
+        raiden_exercise::ExerciseId::Custom(_) => "无识别伴练 · 按自己的节奏完成",
         _ => "计数中 · 站稳后下蹲",
     }
 }
 
-fn header(exercise: raiden_exercise::ExerciseId) -> impl Bundle {
+fn header(exercise_name: String) -> impl Bundle {
     (
         Node {
             width: percent(100),
@@ -275,7 +283,7 @@ fn header(exercise: raiden_exercise::ExerciseId) -> impl Bundle {
                     ),
                     (
                         ui::text(
-                            format!("{} · 本组进行中", exercise.spec().name_zh),
+                            format!("{exercise_name} · 本组进行中"),
                             workout_layout::HUD_TITLE_FONT,
                             theme::TEXT_PRIMARY,
                         ),
@@ -1187,7 +1195,11 @@ fn sync_live(
     let guidance_text = if state.is_paused() {
         "按 Space 或「继续训练」恢复；暂停期间的动作不会补算。".to_string()
     } else if state.is_demo_only() {
-        demo_only::DEMO_ONLY_TRAINING_HINT.to_string()
+        if state.exercise_id().is_custom() {
+            crate::exercise_catalog::CUSTOM_DEMO_ONLY_NOTICE.to_string()
+        } else {
+            demo_only::DEMO_ONLY_TRAINING_HINT.to_string()
+        }
     } else if let CameraState::Failed(error) = &runtime.status().camera {
         demo_only::fault_guidance(error)
     } else {
@@ -1278,10 +1290,11 @@ fn sync_overlays(state: Res<WorkoutState>, mut pause: Query<&mut Node, With<Paus
 
 fn sync_header(
     state: Res<WorkoutState>,
+    custom: Res<CustomExercises>,
     mut titles: Query<&mut Text, (With<WorkoutHeaderTitle>, Without<HeaderSetText>)>,
     mut sets: Query<&mut Text, (With<HeaderSetText>, Without<WorkoutHeaderTitle>)>,
 ) {
-    let name = state.exercise_id().spec().name_zh;
+    let name = custom.name_zh(state.exercise_id());
     let label = if state.is_complete() {
         format!("{name} · 训练完成")
     } else if state.is_paused() {

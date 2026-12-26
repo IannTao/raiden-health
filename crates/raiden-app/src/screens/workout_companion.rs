@@ -30,6 +30,7 @@ use crate::avatar::{
     AvatarChoice, AvatarState, FpsMeter, SpringBoneMetrics, fallback_notice, resolve_current_avatar,
 };
 use crate::companion::{CompanionClose, CompanionRuntime};
+use crate::custom_exercises::CustomExercises;
 use crate::pose::PoseRuntime;
 use crate::screens::Screen;
 use crate::session::{AppSession, SaveStatus, SessionStoreResource, persist};
@@ -151,12 +152,13 @@ pub fn plugin(app: &mut App) {
 fn prepare_companion(
     session: Res<AppSession>,
     state: Res<WorkoutState>,
+    custom: Res<CustomExercises>,
     mut runtime: ResMut<CompanionRuntime>,
 ) {
     runtime.begin_session(
         state.session_serial(),
         session.companion_window(),
-        state.exercise_id().spec().tempo_seconds,
+        custom.tempo_seconds(state.exercise_id()),
     );
 }
 
@@ -493,9 +495,14 @@ fn bind_companion_rig(
     }
 }
 
+#[allow(
+    clippy::too_many_arguments,
+    reason = "Bevy companion tick reads pose/custom/time resources plus the companion rig"
+)]
 fn tick_companion(
     time: Res<Time>,
     state: Res<WorkoutState>,
+    custom: Res<CustomExercises>,
     avatar: Res<CompanionAvatar>,
     mut rig: ResMut<CompanionRig>,
     mut runtime: ResMut<CompanionRuntime>,
@@ -513,15 +520,33 @@ fn tick_companion(
         && rig.0.bound_count() > 0
     {
         let tempo = runtime.window().tempo();
-        let track =
-            ProceduralPoseTrack::with_cycle_seconds(state.exercise_id(), tempo.cycle_seconds());
-        rig.0.animate_track(
-            &track,
-            tempo.phase_seconds(),
-            time.delta_secs(),
-            true,
-            &mut transforms,
-        );
+        let exercise = state.exercise_id();
+        if let Some(clip_track) = custom.clip_track(exercise) {
+            // Keep the companion's one-beat-per-cycle clock aligned with the
+            // clip's own cycle length even if the metadata tempo is rounded.
+            let rate = if clip_track.cycle_seconds() > f32::EPSILON {
+                clip_track.cycle_seconds() / tempo.cycle_seconds().max(f32::EPSILON)
+            } else {
+                1.0
+            };
+            let track = clip_track.with_playback_rate(rate);
+            rig.0.animate_track(
+                &track,
+                tempo.phase_seconds(),
+                time.delta_secs(),
+                true,
+                &mut transforms,
+            );
+        } else {
+            let track = ProceduralPoseTrack::with_cycle_seconds(exercise, tempo.cycle_seconds());
+            rig.0.animate_track(
+                &track,
+                tempo.phase_seconds(),
+                time.delta_secs(),
+                true,
+                &mut transforms,
+            );
+        }
         metrics.record(
             rig.0.last_spring_update_ms(),
             rig.0.spring_chain_count(),

@@ -16,6 +16,7 @@ use std::sync::mpsc::{self, Receiver, TryRecvError};
 
 use bevy::prelude::*;
 use chrono::{FixedOffset, NaiveDate};
+use raiden_exercise::ExerciseId;
 use raiden_history::{RecordMode, TrainingRecord};
 
 use crate::history_view::{HistoryFilter, TimeRange, feel_label, format_timestamp, mode_label};
@@ -104,7 +105,10 @@ fn range_slug(filter: &HistoryFilter) -> String {
 
 /// Default file name: today's date plus the active filter scope.
 pub fn default_file_name(format: ExportFormat, today: NaiveDate, filter: &HistoryFilter) -> String {
-    let exercise = filter.exercise.map_or("all", |exercise| exercise.as_str());
+    let exercise = filter.exercise.map_or_else(
+        || "all".to_string(),
+        |exercise| exercise.as_str().to_string(),
+    );
     format!(
         "raiden-history-{}-{}-{}.{}",
         today.format("%Y-%m-%d"),
@@ -117,7 +121,32 @@ pub fn default_file_name(format: ExportFormat, today: NaiveDate, filter: &Histor
 /// Renders the filtered records as CSV (UTF-8 with a BOM for spreadsheet
 /// apps). Metric values are percentages with one decimal; `demo_only` rows
 /// leave the three metric values empty.
+#[allow(
+    dead_code,
+    reason = "built-in-only CSV export retained as the pure public API covered by tests"
+)]
 pub fn export_csv(records: &[&TrainingRecord], offset: FixedOffset) -> String {
+    export_csv_inner(records, offset, None)
+}
+
+/// CSV export with resolved display names for local custom exercises.
+#[allow(
+    dead_code,
+    reason = "named CSV entry point kept for direct callers and future export UI"
+)]
+pub fn export_csv_with_names(
+    records: &[&TrainingRecord],
+    offset: FixedOffset,
+    names: &std::collections::BTreeMap<ExerciseId, String>,
+) -> String {
+    export_csv_inner(records, offset, Some(names))
+}
+
+fn export_csv_inner(
+    records: &[&TrainingRecord],
+    offset: FixedOffset,
+    names: Option<&std::collections::BTreeMap<ExerciseId, String>>,
+) -> String {
     let mut output = String::new();
     output.push('\u{feff}');
     output.push_str(&join_csv_row(CSV_HEADER.iter().copied()));
@@ -128,7 +157,7 @@ pub fn export_csv(records: &[&TrainingRecord], offset: FixedOffset) -> String {
         let assessed = record.mode() == RecordMode::Assessed;
         let mut row: Vec<String> = vec![
             format_timestamp(record.finished_at_unix_seconds(), offset),
-            spec.name_zh.to_string(),
+            exercise_name(record, names),
             record.exercise_id().as_str().to_string(),
             mode_label(record.mode()).to_string(),
             record
@@ -185,14 +214,27 @@ fn escape_csv_cell(cell: &str) -> String {
 /// Renders the filtered records as JSON. Each record carries its per-set
 /// metrics; `demo_only` records use `null` for every metric instead of the
 /// stored zero placeholders.
+#[allow(
+    dead_code,
+    reason = "built-in-only JSON export retained as the pure public API covered by tests"
+)]
 pub fn export_json(
     records: &[&TrainingRecord],
     offset: FixedOffset,
     generated_at_unix_seconds: i64,
 ) -> String {
+    export_json_inner(records, offset, generated_at_unix_seconds, None)
+}
+
+fn export_json_inner(
+    records: &[&TrainingRecord],
+    offset: FixedOffset,
+    generated_at_unix_seconds: i64,
+    names: Option<&std::collections::BTreeMap<ExerciseId, String>>,
+) -> String {
     let rows: Vec<serde_json::Value> = records
         .iter()
-        .map(|record| record_json(record, offset))
+        .map(|record| record_json(record, offset, names))
         .collect();
     let document = serde_json::json!({
         "app": "raiden-health",
@@ -206,7 +248,21 @@ pub fn export_json(
     text
 }
 
-fn record_json(record: &TrainingRecord, offset: FixedOffset) -> serde_json::Value {
+fn exercise_name(
+    record: &TrainingRecord,
+    names: Option<&std::collections::BTreeMap<ExerciseId, String>>,
+) -> String {
+    names
+        .and_then(|names| names.get(&record.exercise_id()))
+        .cloned()
+        .unwrap_or_else(|| record.exercise_id().spec().name_zh.to_string())
+}
+
+fn record_json(
+    record: &TrainingRecord,
+    offset: FixedOffset,
+    names: Option<&std::collections::BTreeMap<ExerciseId, String>>,
+) -> serde_json::Value {
     let spec = record.exercise_id().spec();
     let assessed = record.mode() == RecordMode::Assessed;
     let sets: Vec<serde_json::Value> = record
@@ -251,7 +307,7 @@ fn record_json(record: &TrainingRecord, offset: FixedOffset) -> serde_json::Valu
         "date_time": format_timestamp(record.finished_at_unix_seconds(), offset),
         "started_at_unix_seconds": record.started_at_unix_seconds(),
         "finished_at_unix_seconds": record.finished_at_unix_seconds(),
-        "exercise": spec.name_zh,
+        "exercise": exercise_name(record, names),
         "exercise_id": record.exercise_id().as_str(),
         "mode": record.mode().as_str(),
         "mode_label": mode_label(record.mode()),
@@ -272,15 +328,46 @@ fn record_json(record: &TrainingRecord, offset: FixedOffset) -> serde_json::Valu
 }
 
 /// Renders one format; `generated_at_unix_seconds` only stamps JSON.
+#[allow(
+    dead_code,
+    reason = "built-in-only export entry point retained for compatibility tests"
+)]
 pub fn export_contents(
     format: ExportFormat,
     records: &[&TrainingRecord],
     offset: FixedOffset,
     generated_at_unix_seconds: i64,
 ) -> String {
+    export_contents_inner(format, records, offset, generated_at_unix_seconds, None)
+}
+
+/// Renders one export format with resolved display names for custom actions.
+pub fn export_contents_with_names(
+    format: ExportFormat,
+    records: &[&TrainingRecord],
+    offset: FixedOffset,
+    generated_at_unix_seconds: i64,
+    names: &std::collections::BTreeMap<ExerciseId, String>,
+) -> String {
+    export_contents_inner(
+        format,
+        records,
+        offset,
+        generated_at_unix_seconds,
+        Some(names),
+    )
+}
+
+fn export_contents_inner(
+    format: ExportFormat,
+    records: &[&TrainingRecord],
+    offset: FixedOffset,
+    generated_at_unix_seconds: i64,
+    names: Option<&std::collections::BTreeMap<ExerciseId, String>>,
+) -> String {
     match format {
-        ExportFormat::Csv => export_csv(records, offset),
-        ExportFormat::Json => export_json(records, offset, generated_at_unix_seconds),
+        ExportFormat::Csv => export_csv_inner(records, offset, names),
+        ExportFormat::Json => export_json_inner(records, offset, generated_at_unix_seconds, names),
     }
 }
 

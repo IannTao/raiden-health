@@ -18,7 +18,8 @@ use bevy::ui_widgets::{Button, TextInput, observe};
 use raiden_exercise::ExerciseId;
 use raiden_plan::{DayCardStatus, MAX_EXERCISES_PER_DAY, Plan, PlanDay, PlanExercise, PlanLibrary};
 
-use crate::exercise_catalog::{self, ActionCard};
+use crate::custom_exercises::CustomExercises;
+use crate::exercise_catalog::{self, ActionCard, CustomActionCard};
 use crate::history::TrainingHistoryResource;
 use crate::home_data;
 use crate::plan_state::{PlanLaunch, PlanLibraryResource, persist_plans};
@@ -31,8 +32,7 @@ use crate::workout::WorkoutLaunch;
 use crate::{theme, ui};
 
 /// Header of the second-level action list.
-pub const ACTIONS_INTRO: &str =
-    "V1 共有五个动作。现在可以先了解动作要点，再决定要不要开始；还没有开放的动作会明确标注。";
+pub const ACTIONS_INTRO: &str = "内置五个动作现在都可以先了解要点再开始跟练；本机导入的自定义动作也会显示在这里，并以无识别伴练模式运行。";
 /// Label of the first second-level tab.
 pub const TAB_MY_PLAN: &str = "我的计划";
 /// Label of the second second-level tab.
@@ -143,6 +143,7 @@ struct PlanEditor {
 struct PlanPageState {
     today: String,
     pending_confirm: Option<PendingConfirm>,
+    pending_custom_delete: Option<ExerciseId>,
     notice: Option<PlanNotice>,
     editor: Option<PlanEditor>,
 }
@@ -166,6 +167,8 @@ enum PlanAction {
     TogglePause(String),
     RestToday(String),
     StartDay(usize),
+    DeleteCustom(ExerciseId),
+    CancelCustomDelete,
     CancelConfirm,
     DismissNotice,
 }
@@ -239,6 +242,7 @@ fn setup(
     session: Res<AppSession>,
     history: Res<TrainingHistoryResource>,
     mut plans: ResMut<PlanLibraryResource>,
+    custom: Res<CustomExercises>,
     store: Res<SessionStoreResource>,
     mut page_state: ResMut<PlanPageState>,
     mut dirty: ResMut<PlanPageRebuild>,
@@ -255,11 +259,12 @@ fn setup(
     *page_state = PlanPageState {
         today,
         pending_confirm: None,
+        pending_custom_delete: None,
         notice: None,
         editor: None,
     };
     dirty.0 = false;
-    let root = spawn_plan_page(&mut commands, &page_state, &plans.0, &history.0);
+    let root = spawn_plan_page(&mut commands, &page_state, &plans.0, &history.0, &custom);
     commands.entity(root).insert(PlanPageRoot);
 }
 
@@ -273,6 +278,7 @@ fn rebuild_if_dirty(
     mut state: ResMut<PlanPageState>,
     plans: Res<PlanLibraryResource>,
     history: Res<TrainingHistoryResource>,
+    custom: Res<CustomExercises>,
     session: Res<AppSession>,
     roots: Query<Entity, With<PlanPageRoot>>,
     mut next_screen: ResMut<NextState<Screen>>,
@@ -289,7 +295,7 @@ fn rebuild_if_dirty(
         commands.entity(root).despawn();
     }
     state.today = plan_view::today_string(home_data::local_today().0);
-    let root = spawn_plan_page(&mut commands, &state, &plans.0, &history.0);
+    let root = spawn_plan_page(&mut commands, &state, &plans.0, &history.0, &custom);
     commands.entity(root).insert(PlanPageRoot);
 }
 
@@ -298,15 +304,21 @@ fn spawn_plan_page(
     state: &PlanPageState,
     library: &PlanLibrary,
     history: &raiden_history::TrainingHistory,
+    custom: &CustomExercises,
 ) -> Entity {
     let cards = exercise_catalog::action_cards(history);
+    let custom_cards = exercise_catalog::custom_action_cards(history, custom);
     shell::spawn_page(commands, NavSection::Plan, Screen::Plan, |page| {
         page.spawn(header());
         page.spawn(tab_bar(PlanTab::MyPlan));
         page.spawn(my_plan_panel(state, library))
-            .with_children(|panel| spawn_my_plan_content(panel, state, library));
-        page.spawn(actions_panel())
-            .with_children(|panel| spawn_card_grid(panel, &cards));
+            .with_children(|panel| spawn_my_plan_content(panel, state, library, custom));
+        page.spawn(actions_panel(custom)).with_children(|panel| {
+            spawn_custom_warnings(panel, custom);
+            spawn_custom_confirm(panel, state);
+            spawn_custom_notice(panel, state);
+            spawn_card_grid(panel, &cards, &custom_cards, state);
+        });
         page.spawn(ui::paragraph(
             "所有计划、进度与训练记录只保存在本机；切换或删除计划都不会删除历史记录。",
             13.0,
@@ -405,7 +417,21 @@ fn my_plan_panel(_state: &PlanPageState, _library: &PlanLibrary) -> impl Bundle 
     )
 }
 
-fn actions_panel() -> impl Bundle {
+fn actions_panel(custom: &CustomExercises) -> impl Bundle {
+    let custom_hint = if custom.list().is_empty() {
+        String::new()
+    } else {
+        format!(
+            "本机自定义动作 {} 个：{}",
+            custom.list().len(),
+            custom
+                .list()
+                .iter()
+                .map(|loaded| loaded.metadata.name_zh.as_str())
+                .collect::<Vec<_>>()
+                .join("、")
+        )
+    };
     (
         PlanTabPanel(PlanTab::Actions),
         Node {
@@ -425,18 +451,94 @@ fn actions_panel() -> impl Bundle {
             children![
                 ui::text("动作清单", 24.0, theme::TEXT_PRIMARY),
                 ui::paragraph(ACTIONS_INTRO, 14.0, theme::TEXT_MUTED),
+                ui::paragraph(custom_hint, 13.0, theme::ACCENT),
             ],
         ),],
     )
+}
+
+fn spawn_custom_warnings(parent: &mut ChildSpawnerCommands<'_>, custom: &CustomExercises) {
+    for warning in custom.warnings() {
+        parent.spawn((
+            Node {
+                width: percent(100),
+                flex_direction: FlexDirection::Column,
+                row_gap: px(4),
+                padding: UiRect::all(px(12)),
+                border: UiRect::all(px(1)),
+                border_radius: BorderRadius::all(px(10)),
+                ..default()
+            },
+            BackgroundColor(theme::WARNING_SURFACE),
+            BorderColor::all(Color::srgb(0.29, 0.23, 0.13)),
+            children![ui::paragraph(warning.clone(), 13.0, theme::WARNING)],
+        ));
+    }
+}
+
+fn spawn_custom_confirm(parent: &mut ChildSpawnerCommands<'_>, state: &PlanPageState) {
+    let Some(exercise) = state.pending_custom_delete else {
+        return;
+    };
+    parent
+        .spawn((
+            Node {
+                width: percent(100),
+                flex_direction: FlexDirection::Column,
+                row_gap: px(8),
+                padding: UiRect::all(px(14)),
+                border: UiRect::all(px(1)),
+                border_radius: BorderRadius::all(px(12)),
+                ..default()
+            },
+            BackgroundColor(theme::SURFACE),
+            BorderColor::all(theme::ACCENT_DARK),
+        ))
+        .with_children(|card| {
+            card.spawn(ui::paragraph(
+                exercise_catalog::CUSTOM_DELETE_CONFIRM,
+                13.5,
+                theme::TEXT_PRIMARY,
+            ));
+            card.spawn((
+                Node {
+                    flex_direction: FlexDirection::Row,
+                    column_gap: px(8),
+                    ..default()
+                },
+                children![
+                    (
+                        ui::button("确认删除", 13.0, ui::ButtonPalette::danger(), px(120),),
+                        PlanAction::DeleteCustom(exercise),
+                        observe(on_plan_action),
+                    ),
+                    (
+                        ui::button("取消", 13.0, ui::ButtonPalette::secondary(), px(96)),
+                        PlanAction::CancelCustomDelete,
+                        observe(on_plan_action),
+                    ),
+                ],
+            ));
+        });
+}
+
+fn spawn_custom_notice(parent: &mut ChildSpawnerCommands<'_>, state: &PlanPageState) {
+    if state.editor.is_some() {
+        return;
+    }
+    if let Some(notice) = &state.notice {
+        spawn_notice(parent, notice);
+    }
 }
 
 fn spawn_my_plan_content(
     parent: &mut ChildSpawnerCommands<'_>,
     state: &PlanPageState,
     library: &PlanLibrary,
+    custom: &CustomExercises,
 ) {
     if let Some(editor) = &state.editor {
-        spawn_editor(parent, editor);
+        spawn_editor(parent, editor, custom);
         return;
     }
     spawn_active_card(parent, state, library);
@@ -448,7 +550,7 @@ fn spawn_my_plan_content(
     }
     spawn_templates(parent, library);
     spawn_custom_plans(parent, library);
-    spawn_days(parent, library);
+    spawn_days(parent, library, custom);
 }
 
 fn card() -> impl Bundle {
@@ -1003,7 +1105,11 @@ fn spawn_plan_row(parent: &mut ChildSpawnerCommands<'_>, plan: &Plan, library: &
         });
 }
 
-fn spawn_days(parent: &mut ChildSpawnerCommands<'_>, library: &PlanLibrary) {
+fn spawn_days(
+    parent: &mut ChildSpawnerCommands<'_>,
+    library: &PlanLibrary,
+    custom: &CustomExercises,
+) {
     let Some(plan) = library.active_plan() else {
         return;
     };
@@ -1015,7 +1121,7 @@ fn spawn_days(parent: &mut ChildSpawnerCommands<'_>, library: &PlanLibrary) {
         "已完成 / 今日待练 / 后续 / 已跳过会标在每张卡片上；任意一天都可以补练。",
     ));
     for (day_index, day) in plan.days.iter().enumerate() {
-        spawn_day_card(parent, plan, day, day_index, library, paused);
+        spawn_day_card(parent, plan, day, day_index, library, paused, custom);
     }
     if library.is_finished(&plan.id) {
         parent.spawn(ui::paragraph(
@@ -1033,11 +1139,18 @@ fn spawn_day_card(
     day_index: usize,
     library: &PlanLibrary,
     paused: bool,
+    custom: &CustomExercises,
 ) {
     let status = library
         .day_card_status(&plan.id, day_index)
         .unwrap_or(DayCardStatus::Upcoming);
-    let block = plan_view::day_start_block(day);
+    let block = plan_view::day_start_block_with(day, |id| {
+        if id.is_custom() {
+            custom.contains(id)
+        } else {
+            id.spec().has_analyzer
+        }
+    });
     parent.spawn(card()).with_children(|card| {
         card.spawn(Node {
             width: percent(100),
@@ -1068,7 +1181,7 @@ fn spawn_day_card(
             })
             .with_children(|exercise| {
                 exercise.spawn(ui::text(
-                    slot.exercise_id.spec().name_zh,
+                    custom.name_zh(slot.exercise_id),
                     16.0,
                     theme::TEXT_PRIMARY,
                 ));
@@ -1148,7 +1261,11 @@ const fn status_color(status: DayCardStatus) -> Color {
     }
 }
 
-fn spawn_editor(parent: &mut ChildSpawnerCommands<'_>, editor: &PlanEditor) {
+fn spawn_editor(
+    parent: &mut ChildSpawnerCommands<'_>,
+    editor: &PlanEditor,
+    custom: &CustomExercises,
+) {
     parent.spawn(card()).with_children(|card| {
         card.spawn(Node {
             width: percent(100),
@@ -1207,7 +1324,7 @@ fn spawn_editor(parent: &mut ChildSpawnerCommands<'_>, editor: &PlanEditor) {
         ));
 
         for (day_index, day) in editor.plan.days.iter().enumerate() {
-            spawn_editor_day(card, editor, day, day_index);
+            spawn_editor_day(card, editor, day, day_index, custom);
         }
         card.spawn((
             ui::button("添加训练日", 14.0, ui::ButtonPalette::secondary(), px(170)),
@@ -1239,6 +1356,7 @@ fn spawn_editor_day(
     editor: &PlanEditor,
     day: &PlanDay,
     day_index: usize,
+    custom: &CustomExercises,
 ) {
     parent
         .spawn((
@@ -1284,7 +1402,7 @@ fn spawn_editor_day(
                     }
                 });
             for slot in &day.exercises {
-                spawn_editor_slot(block, slot, day_index);
+                spawn_editor_slot(block, slot, day_index, custom);
             }
             if day.exercises.len() >= MAX_EXERCISES_PER_DAY {
                 block.spawn(ui::text(DAY_EXERCISE_LIMIT_HINT, 12.0, theme::TEXT_FAINT));
@@ -1298,13 +1416,14 @@ fn spawn_editor_day(
                         ..default()
                     })
                     .with_children(|buttons| {
-                        for exercise in ExerciseId::ALL {
+                        let custom_ids = custom.list().iter().map(|loaded| loaded.metadata.id);
+                        for exercise in ExerciseId::ALL.into_iter().chain(custom_ids) {
                             if day.exercise(exercise).is_some() {
                                 continue;
                             }
                             buttons.spawn((
                                 ui::button(
-                                    format!("添加 {}", exercise.spec().name_zh),
+                                    format!("添加 {}", custom.name_zh(exercise)),
                                     12.0,
                                     ui::ButtonPalette::secondary(),
                                     px(190),
@@ -1321,7 +1440,12 @@ fn spawn_editor_day(
         });
 }
 
-fn spawn_editor_slot(parent: &mut ChildSpawnerCommands<'_>, slot: &PlanExercise, day_index: usize) {
+fn spawn_editor_slot(
+    parent: &mut ChildSpawnerCommands<'_>,
+    slot: &PlanExercise,
+    day_index: usize,
+    custom: &CustomExercises,
+) {
     parent
         .spawn((
             Node {
@@ -1345,7 +1469,7 @@ fn spawn_editor_slot(parent: &mut ChildSpawnerCommands<'_>, slot: &PlanExercise,
             })
             .with_children(|row| {
                 row.spawn(ui::text(
-                    slot.exercise_id.spec().name_zh,
+                    custom.name_zh(slot.exercise_id),
                     16.0,
                     theme::TEXT_PRIMARY,
                 ));
@@ -1374,7 +1498,7 @@ fn spawn_editor_slot(parent: &mut ChildSpawnerCommands<'_>, slot: &PlanExercise,
                     delta: 1,
                 },
             );
-            let range = slot.exercise_id.spec().rep_range;
+            let range = custom.rep_range(slot.exercise_id);
             spawn_editor_stepper(
                 card,
                 "目标有效次数",
@@ -1488,7 +1612,12 @@ fn spawn_editor_stepper(
         });
 }
 
-fn spawn_card_grid(parent: &mut ChildSpawnerCommands<'_>, cards: &[ActionCard]) {
+fn spawn_card_grid(
+    parent: &mut ChildSpawnerCommands<'_>,
+    cards: &[ActionCard],
+    custom_cards: &[CustomActionCard],
+    state: &PlanPageState,
+) {
     parent
         .spawn(Node {
             width: percent(100),
@@ -1507,7 +1636,121 @@ fn spawn_card_grid(parent: &mut ChildSpawnerCommands<'_>, cards: &[ActionCard]) 
                     grid.spawn(locked_card(*card));
                 }
             }
+            for card in custom_cards {
+                grid.spawn(custom_action_card(
+                    card.clone(),
+                    state.pending_custom_delete == Some(card.exercise),
+                ));
+            }
         });
+}
+
+fn custom_action_card(card: CustomActionCard, confirming_delete: bool) -> impl Bundle {
+    let exercise = card.exercise;
+    let name = card.name_zh.clone();
+    let meta = exercise_catalog::custom_meta_label(&card);
+    let defaults = exercise_catalog::custom_defaults_label(&card);
+    let completed = format!("累计完成次数 {}", card.completed_runs);
+    let tips = if card.tips_zh.is_empty() {
+        "暂无要点文案；可以直接打开 3D 详情观看示范。".to_string()
+    } else {
+        card.tips_zh.join(" · ")
+    };
+    (
+        Node {
+            flex_grow: 1.0,
+            flex_basis: px(280),
+            min_width: px(260),
+            max_width: px(480),
+            flex_direction: FlexDirection::Column,
+            row_gap: px(8),
+            padding: UiRect::all(px(18)),
+            border: UiRect::all(px(1)),
+            border_radius: BorderRadius::all(px(16)),
+            ..default()
+        },
+        BackgroundColor(theme::SURFACE),
+        BorderColor::all(if confirming_delete {
+            theme::ACCENT_DARK
+        } else {
+            theme::SURFACE_BORDER
+        }),
+        children![
+            (
+                Node {
+                    width: percent(100),
+                    justify_content: JustifyContent::SpaceBetween,
+                    align_items: AlignItems::Center,
+                    column_gap: px(8),
+                    ..default()
+                },
+                children![
+                    ui::text(name, 20.0, theme::TEXT_PRIMARY),
+                    pill(
+                        exercise_catalog::CUSTOM_TAG,
+                        theme::ACCENT,
+                        theme::SURFACE_ALT
+                    ),
+                ],
+            ),
+            ui::text(meta, 14.0, theme::TEXT_MUTED),
+            ui::text(defaults, 14.0, theme::TEXT_MUTED),
+            ui::text(completed, 14.0, theme::ACCENT),
+            ui::paragraph(tips, 12.5, theme::TEXT_FAINT),
+            ui::paragraph(
+                exercise_catalog::CUSTOM_DEMO_ONLY_NOTICE,
+                12.5,
+                theme::TEXT_MUTED
+            ),
+            (
+                Node {
+                    width: percent(100),
+                    flex_direction: FlexDirection::Row,
+                    column_gap: px(8),
+                    flex_wrap: FlexWrap::Wrap,
+                    row_gap: px(8),
+                    ..default()
+                },
+                children![
+                    (
+                        ui::button(
+                            "打开 3D 详情 →",
+                            13.0,
+                            ui::ButtonPalette::primary(),
+                            px(132),
+                        ),
+                        observe(
+                            move |_: On<PointerClick>,
+                                  mut detail: ResMut<ExerciseDetailState>,
+                                  mut next_screen: ResMut<NextState<Screen>>| {
+                                detail.select(exercise);
+                                next_screen.set(Screen::ExerciseDetail);
+                            },
+                        ),
+                    ),
+                    custom_delete_button(exercise, confirming_delete),
+                ],
+            ),
+        ],
+    )
+}
+
+fn custom_delete_button(exercise: ExerciseId, confirming_delete: bool) -> impl Bundle {
+    let label = if confirming_delete {
+        "确认删除"
+    } else {
+        exercise_catalog::CUSTOM_DELETE_LABEL
+    };
+    let palette = if confirming_delete {
+        ui::ButtonPalette::danger()
+    } else {
+        ui::ButtonPalette::secondary()
+    };
+    (
+        ui::button(label, 13.0, palette, px(150)),
+        PlanAction::DeleteCustom(exercise),
+        observe(on_plan_action),
+    )
 }
 
 fn available_card(card: ActionCard) -> impl Bundle {
@@ -1734,6 +1977,7 @@ fn on_plan_action(
     actions: Query<&PlanAction>,
     mut state: ResMut<PlanPageState>,
     mut plans: ResMut<PlanLibraryResource>,
+    mut custom: ResMut<CustomExercises>,
     mut dirty: ResMut<PlanPageRebuild>,
     store: Res<SessionStoreResource>,
     session: Res<AppSession>,
@@ -1746,6 +1990,7 @@ fn on_plan_action(
     let mut persist = false;
     match action.clone() {
         PlanAction::NewPlan => {
+            state.pending_custom_delete = None;
             let id = plan_view::mint_plan_id(&plans.0);
             state.editor = Some(PlanEditor {
                 plan: plan_view::default_custom_plan(id),
@@ -1755,6 +2000,7 @@ fn on_plan_action(
             state.notice = None;
         }
         PlanAction::EnableTemplate(template_id) => {
+            state.pending_custom_delete = None;
             let id = plan_view::mint_plan_id(&plans.0);
             match plans.0.enable_template(template_id, id) {
                 Ok(_) => {
@@ -1766,17 +2012,21 @@ fn on_plan_action(
                 }
             }
         }
-        PlanAction::Activate(id) => match plans.0.activate_plan(&id) {
-            Ok(plan) => {
-                let name = plan.name.clone();
-                state.notice = Some(PlanNotice::ok(format!(
-                    "已切换到「{name}」；另一套计划的进度仍然保留。"
-                )));
-                persist = true;
+        PlanAction::Activate(id) => {
+            state.pending_custom_delete = None;
+            match plans.0.activate_plan(&id) {
+                Ok(plan) => {
+                    let name = plan.name.clone();
+                    state.notice = Some(PlanNotice::ok(format!(
+                        "已切换到「{name}」；另一套计划的进度仍然保留。"
+                    )));
+                    persist = true;
+                }
+                Err(error) => state.notice = Some(PlanNotice::failed(error.to_string())),
             }
-            Err(error) => state.notice = Some(PlanNotice::failed(error.to_string())),
-        },
+        }
         PlanAction::Edit(id) => {
+            state.pending_custom_delete = None;
             if let Some(plan) = plans.0.plan(&id) {
                 state.editor = Some(PlanEditor {
                     plan: plan.clone(),
@@ -1787,6 +2037,7 @@ fn on_plan_action(
             }
         }
         PlanAction::Copy(id) => {
+            state.pending_custom_delete = None;
             let new_id = plan_view::mint_plan_id(&plans.0);
             match plans.0.copy_plan(&id, new_id) {
                 Ok(_) => {
@@ -1854,7 +2105,7 @@ fn on_plan_action(
                 }
             }
         }
-        PlanAction::StartDay(day_index) => match plan_day_launch(&plans.0, day_index) {
+        PlanAction::StartDay(day_index) => match plan_day_launch(&plans.0, day_index, &custom) {
             Ok(plan_launch) => {
                 if session.can_start_workout() {
                     launch.request_plan(plan_launch);
@@ -1865,6 +2116,24 @@ fn on_plan_action(
             }
             Err(notice) => state.notice = Some(notice),
         },
+        PlanAction::DeleteCustom(id) => {
+            if state.pending_custom_delete == Some(id) {
+                state.pending_custom_delete = None;
+                match custom.delete(id) {
+                    Ok(()) => {
+                        state.notice =
+                            Some(PlanNotice::ok(exercise_catalog::CUSTOM_DELETED_NOTICE));
+                    }
+                    Err(error) => {
+                        state.notice = Some(PlanNotice::failed(error.to_string()));
+                    }
+                }
+            } else {
+                state.pending_custom_delete = Some(id);
+                state.notice = None;
+            }
+        }
+        PlanAction::CancelCustomDelete => state.pending_custom_delete = None,
         PlanAction::CancelConfirm => state.pending_confirm = None,
         PlanAction::DismissNotice => state.notice = None,
     }
@@ -1876,7 +2145,11 @@ fn on_plan_action(
 
 /// Builds the queued launch for one active-plan training day, or the gentle
 /// reason it cannot start. Pure so the disabled entries are testable.
-fn plan_day_launch(library: &PlanLibrary, day_index: usize) -> Result<PlanLaunch, PlanNotice> {
+fn plan_day_launch(
+    library: &PlanLibrary,
+    day_index: usize,
+    custom: &CustomExercises,
+) -> Result<PlanLaunch, PlanNotice> {
     let Some(plan) = library.active_plan() else {
         return Err(PlanNotice::failed(plan_view::NO_ACTIVE_PLAN_COPY));
     };
@@ -1889,7 +2162,13 @@ fn plan_day_launch(library: &PlanLibrary, day_index: usize) -> Result<PlanLaunch
     {
         return Err(PlanNotice::failed(plan_view::PAUSED_HINT));
     }
-    if let Some(block) = plan_view::day_start_block(day) {
+    if let Some(block) = plan_view::day_start_block_with(day, |id| {
+        if id.is_custom() {
+            custom.contains(id)
+        } else {
+            id.spec().has_analyzer
+        }
+    }) {
         return Err(PlanNotice::failed(plan_view::day_start_hint(block)));
     }
     Ok(PlanLaunch::new(
@@ -1907,6 +2186,7 @@ fn plan_day_launch(library: &PlanLibrary, day_index: usize) -> Result<PlanLaunch
 fn on_editor_action(
     trigger: On<PointerClick>,
     actions: Query<&EditorAction>,
+    custom: Res<CustomExercises>,
     mut state: ResMut<PlanPageState>,
     mut plans: ResMut<PlanLibraryResource>,
     mut dirty: ResMut<PlanPageRebuild>,
@@ -1924,7 +2204,7 @@ fn on_editor_action(
     let mut keep_editor = true;
     match action.clone() {
         EditorAction::AddDay => {
-            let slot = PlanExercise::new(ExerciseId::GobletSquat, 3, 10, 60);
+            let slot = default_exercise_slot();
             editor.plan.days.push(PlanDay::single(slot));
         }
         EditorAction::RemoveDay(index) => {
@@ -1939,8 +2219,8 @@ fn on_editor_action(
             {
                 target.exercises.push(PlanExercise::new(
                     exercise,
-                    3,
-                    exercise.spec().rep_range.default,
+                    custom.default_sets(exercise),
+                    custom.default_reps(exercise),
                     60,
                 ));
             }
@@ -1999,6 +2279,10 @@ fn on_editor_action(
         state.editor = Some(editor);
     }
     dirty.0 = true;
+}
+
+fn default_exercise_slot() -> PlanExercise {
+    PlanExercise::new(ExerciseId::GobletSquat, 3, 10, 60)
 }
 
 fn adjust_slot(
@@ -2067,7 +2351,8 @@ mod tests {
             )
             .unwrap(),
         );
-        let launch = plan_day_launch(&library, 0).unwrap();
+        let custom = CustomExercises::empty_at("unused");
+        let launch = plan_day_launch(&library, 0, &custom).unwrap();
         assert_eq!(launch.plan_id, "plan_1");
         assert_eq!(launch.plan_name, "我的深蹲");
         assert_eq!(launch.day_index, 0);
@@ -2093,8 +2378,9 @@ mod tests {
             )
             .unwrap(),
         );
+        let custom = CustomExercises::empty_at("unused");
         // #45: the whole day rides along, so the flow can chain both actions.
-        let launch = plan_day_launch(&multi, 0).unwrap();
+        let launch = plan_day_launch(&multi, 0, &custom).unwrap();
         assert_eq!(launch.day.exercises.len(), 2);
         assert_eq!(launch.first_exercise(), Some(ExerciseId::GobletSquat));
 
@@ -2112,7 +2398,7 @@ mod tests {
             .unwrap(),
         );
         // #41: a single-exercise lateral-raise day is now startable too.
-        assert!(plan_day_launch(&unavailable, 0).is_ok());
+        assert!(plan_day_launch(&unavailable, 0, &custom).is_ok());
         // #40: a single-exercise curl day is now startable.
         let curl = library_with(
             Plan::new(
@@ -2127,7 +2413,7 @@ mod tests {
             )
             .unwrap(),
         );
-        assert!(plan_day_launch(&curl, 0).is_ok());
+        assert!(plan_day_launch(&curl, 0, &custom).is_ok());
 
         let paused = {
             let mut library = library_with(
@@ -2146,7 +2432,7 @@ mod tests {
             library.set_paused("paused", true).unwrap();
             library
         };
-        let notice = plan_day_launch(&paused, 0).unwrap_err();
+        let notice = plan_day_launch(&paused, 0, &custom).unwrap_err();
         assert_eq!(notice.text, plan_view::PAUSED_HINT);
     }
 

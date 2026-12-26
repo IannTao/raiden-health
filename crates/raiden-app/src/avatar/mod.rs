@@ -33,6 +33,7 @@ use raiden_avatar::{
     AvatarLoadOutcome, AvatarLoadStatus, AvatarLoader, GlbAvatarLoader, SkeletonProfile,
 };
 
+use crate::custom_exercises::CustomExercises;
 use crate::screens::exercise_detail::ExerciseDetailState;
 use crate::screens::{Screen, in_3d_stage};
 use crate::session::{self, AppSession, SaveStatus, SessionStoreResource};
@@ -501,9 +502,16 @@ fn reset_demo_clock(
 
 /// The detail page loops one repetition of the current exercise; pausing and
 /// 0.75x reuse the same [`DemoTimeline`] controls as the opening
-/// demonstration.
-fn reset_detail_clock(detail: Res<ExerciseDetailState>, mut timeline: ResMut<DemoClock>) {
-    let mut next = DemoTimeline::new(cycle_seconds(detail.exercise));
+/// demonstration. A custom exercise loops its own clip's `cycle_seconds`.
+fn reset_detail_clock(
+    detail: Res<ExerciseDetailState>,
+    custom: Res<CustomExercises>,
+    mut timeline: ResMut<DemoClock>,
+) {
+    let duration = custom
+        .clip(detail.exercise)
+        .map_or_else(|| cycle_seconds(detail.exercise), |clip| clip.cycle_seconds);
+    let mut next = DemoTimeline::new(duration);
     next.set_rate(timeline.0.rate());
     timeline.0 = next;
 }
@@ -914,6 +922,7 @@ fn animate_rig(
     screen: Res<State<Screen>>,
     detail: Res<ExerciseDetailState>,
     workout: Res<WorkoutState>,
+    custom: Res<CustomExercises>,
     mut transforms: Query<&mut Transform>,
 ) {
     if rig.bound_count() == 0 {
@@ -927,7 +936,11 @@ fn animate_rig(
     };
     let playing = timeline.0.is_playing();
     let dt = time.delta_secs() * timeline.0.rate();
-    rig.animate_for(exercise, timeline.0.elapsed(), dt, playing, &mut transforms);
+    if let Some(track) = custom.clip_track(exercise) {
+        rig.animate_track(&track, timeline.0.elapsed(), dt, playing, &mut transforms);
+    } else {
+        rig.animate_for(exercise, timeline.0.elapsed(), dt, playing, &mut transforms);
+    }
     metrics.record(
         rig.last_spring_update_ms(),
         rig.spring_chain_count(),

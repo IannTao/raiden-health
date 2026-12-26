@@ -13,6 +13,7 @@ use raiden_history::{
     Feel, RecordMode, TrainingHistory, TrainingRecord, TrendReport, session_advice,
 };
 
+use crate::custom_exercises::CustomExercises;
 use crate::demo_only;
 use crate::history::{
     DayPlanProgress, HistoryWrite, SummaryState, TrainingHistoryResource, format_local_timestamp,
@@ -65,6 +66,7 @@ fn setup(
     mut commands: Commands,
     summary: Res<SummaryState>,
     history: Res<TrainingHistoryResource>,
+    custom: Res<CustomExercises>,
     mut next_screen: ResMut<NextState<Screen>>,
 ) {
     let Some(record) = summary.primary() else {
@@ -109,7 +111,7 @@ fn setup(
                     spawn_history_card(row, &history.0, write);
                 });
                 if summary.is_multi_exercise() {
-                    spawn_exercise_rows(page, &summary);
+                    spawn_exercise_rows(page, &summary, &custom);
                 }
                 if let Some(plan) = summary.plan.as_ref() {
                     spawn_plan_card(page, plan);
@@ -123,6 +125,17 @@ fn setup(
                         demo_only::DEMO_ONLY_SUMMARY_NOTE,
                         16.0,
                         theme::TEXT_PRIMARY,
+                    ));
+                }
+                if summary
+                    .records
+                    .iter()
+                    .any(|record| record.exercise_id().is_custom())
+                {
+                    page.spawn(ui::paragraph(
+                        crate::exercise_catalog::CUSTOM_DEMO_ONLY_NOTICE,
+                        15.0,
+                        theme::TEXT_MUTED,
                     ));
                 }
                 spawn_feel_card(page, record);
@@ -359,7 +372,11 @@ fn spawn_history_card(
 }
 
 /// One row per exercise of the day, including skipped / never-attempted slots.
-fn spawn_exercise_rows(parent: &mut ChildSpawnerCommands<'_>, summary: &SummaryState) {
+fn spawn_exercise_rows(
+    parent: &mut ChildSpawnerCommands<'_>,
+    summary: &SummaryState,
+    custom: &CustomExercises,
+) {
     parent
         .spawn((
             Node {
@@ -377,7 +394,6 @@ fn spawn_exercise_rows(parent: &mut ChildSpawnerCommands<'_>, summary: &SummaryS
         .with_children(|card| {
             card.spawn(ui::text("本次训练的动作", 20.0, theme::TEXT_PRIMARY));
             for row in &summary.rows {
-                let spec = row.exercise_id.spec();
                 card.spawn((
                     Node {
                         width: percent(100),
@@ -393,7 +409,7 @@ fn spawn_exercise_rows(parent: &mut ChildSpawnerCommands<'_>, summary: &SummaryS
                     },
                     BackgroundColor(theme::SURFACE_ALT),
                     children![
-                        ui::text(spec.name_zh, 17.0, theme::TEXT_PRIMARY),
+                        ui::text(custom.name_zh(row.exercise_id), 17.0, theme::TEXT_PRIMARY),
                         ui::text(row.sets_label(), 15.0, theme::TEXT_MUTED),
                         exercise_badge(row),
                     ],

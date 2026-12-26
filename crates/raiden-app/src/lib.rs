@@ -8,6 +8,7 @@ mod app;
 mod avatar;
 mod beat;
 mod companion;
+mod custom_exercises;
 mod data_backup;
 mod demo_only;
 mod exercise_catalog;

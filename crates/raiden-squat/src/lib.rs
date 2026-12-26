@@ -871,7 +871,8 @@ pub fn create_analyzer(id: ExerciseId, config: SquatConfig) -> Option<Box<dyn Ex
         ExerciseId::ReverseLunge
         | ExerciseId::StandingPress
         | ExerciseId::BicepsCurl
-        | ExerciseId::LateralRaise => None,
+        | ExerciseId::LateralRaise
+        | ExerciseId::Custom(_) => None,
     }
 }
 
