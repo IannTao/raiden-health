@@ -5253,6 +5253,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "raiden-motion"
+version = "0.1.0"
+dependencies = [
+ "glam",
+ "raiden-avatar",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "raiden-plan"
 version = "0.1.0"
 dependencies = [
