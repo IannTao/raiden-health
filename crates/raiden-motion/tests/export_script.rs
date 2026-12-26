@@ -57,6 +57,8 @@ fn run_python(python: &str, args: &[&str], current_dir: &Path) -> std::process::
         .args(args)
         .current_dir(current_dir)
         .env("RAIDEN_MOTION_CLI", env!("CARGO_BIN_EXE_raiden-motion-cli"))
+        .env("PYTHONUTF8", "1")
+        .env("PYTHONIOENCODING", "utf-8")
         .output()
         .unwrap_or_else(|error| panic!("无法启动 Python：{error}"));
     if !output.status.success() {
