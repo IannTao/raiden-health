@@ -85,6 +85,17 @@ impl CustomExercises {
         self.get(id).is_some()
     }
 
+    /// Whether `id` can be used for a new local custom exercise directory.
+    pub fn id_available(&self, id: ExerciseId) -> bool {
+        if self.contains(id) {
+            return false;
+        }
+        self.store
+            .dir_for(id)
+            .map(|directory| !directory.exists())
+            .unwrap_or(false)
+    }
+
     /// User-visible name: built-in registry name, local custom name, or the
     /// generic fallback when a custom exercise was deleted after being
     /// referenced by a plan or history record.

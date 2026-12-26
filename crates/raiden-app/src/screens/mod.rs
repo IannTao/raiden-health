@@ -6,7 +6,7 @@ pub(crate) mod fullscreen;
 mod history;
 mod home;
 mod onboarding;
-mod plan;
+pub(crate) mod plan;
 mod rest;
 mod safety_gate;
 mod settings;

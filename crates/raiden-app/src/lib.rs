@@ -19,6 +19,7 @@ mod history_view;
 mod home_data;
 mod home_status;
 mod hud;
+mod motion_import;
 mod onboarding;
 mod perf;
 mod plan_state;

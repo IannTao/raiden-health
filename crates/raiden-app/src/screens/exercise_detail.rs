@@ -15,14 +15,17 @@ use bevy::ecs::hierarchy::ChildSpawnerCommands;
 use bevy::ecs::spawn::SpawnIter;
 use bevy::picking::events::PointerClick;
 use bevy::prelude::*;
-use bevy::ui_widgets::observe;
+use bevy::text::EditableText;
+use bevy::ui_widgets::{TextInput, observe};
 
 use crate::avatar::{CameraPreset, DemoClock, OrbitCamera, demo::SLOW_MOTION_RATE};
 use crate::custom_exercises::CustomExercises;
 use crate::exercise_catalog;
 use crate::history::TrainingHistoryResource;
+use crate::motion_import::{self, ImportDraft, MotionImportState};
 use crate::quick_start::QuickStart;
 use crate::screens::Screen;
+use crate::screens::plan::PlanTab;
 use crate::session::AppSession;
 use crate::workout::WorkoutLaunch;
 use crate::{scroll, theme, ui};
@@ -192,6 +195,8 @@ pub struct ExerciseDetailState {
     pub quick_start: QuickStart,
     /// Whether the user pressed 「仅观看示范」 on this visit.
     pub watching_only: bool,
+    /// Whether the stage is previewing an unsaved external `.rmotion` draft.
+    pub previewing_import: bool,
 }
 
 impl Default for ExerciseDetailState {
@@ -200,6 +205,7 @@ impl Default for ExerciseDetailState {
             exercise: ExerciseId::GobletSquat,
             quick_start: QuickStart::new(ExerciseId::GobletSquat, 3, 10, 60),
             watching_only: false,
+            previewing_import: false,
         }
     }
 }
@@ -210,6 +216,18 @@ impl ExerciseDetailState {
         self.exercise = exercise;
         self.quick_start = self.quick_start.with_exercise(exercise);
         self.watching_only = false;
+        self.previewing_import = false;
+    }
+
+    /// Enters the external `.rmotion` preview mode on the 3D detail stage.
+    pub fn begin_import_preview(&mut self) {
+        self.previewing_import = true;
+        self.watching_only = false;
+    }
+
+    /// Leaves external `.rmotion` preview mode.
+    pub fn clear_import_preview(&mut self) {
+        self.previewing_import = false;
     }
 
     /// Moves the set count within the quick-start range.
@@ -258,6 +276,34 @@ enum DetailField {
     Rest,
 }
 
+/// Editable action name for the external `.rmotion` preview draft.
+#[derive(Component)]
+struct ImportNameInput;
+
+/// Marker for the dynamic preview-draft values.
+#[derive(Component, Clone, Copy, PartialEq, Eq)]
+enum ImportValue {
+    Sets,
+    Reps,
+    Mirror,
+}
+
+/// Marker for the inline save failure line.
+#[derive(Component)]
+struct ImportErrorText;
+
+/// One preview-draft control.
+#[derive(Component, Clone, Copy, PartialEq, Eq)]
+enum ImportAction {
+    SetsMinus,
+    SetsPlus,
+    RepsMinus,
+    RepsPlus,
+    ToggleMirror,
+    ConfirmSave,
+    Cancel,
+}
+
 pub fn plugin(app: &mut App) {
     app.init_resource::<ExerciseDetailState>()
         .init_resource::<DetailNotice>()
@@ -273,6 +319,9 @@ pub fn plugin(app: &mut App) {
                 sync_play_label,
                 sync_rate_label,
                 sync_preset_borders,
+                sync_import_labels,
+                sync_import_name_input,
+                sync_import_status_text,
                 number_presets,
             )
                 .run_if(in_state(Screen::ExerciseDetail)),
@@ -317,18 +366,24 @@ fn detail_meta_line(exercise: ExerciseId, custom: &CustomExercises) -> String {
     }
 }
 
+#[allow(
+    clippy::too_many_arguments,
+    reason = "Bevy OnEnter setup receives one resource per page concern"
+)]
 fn setup(
     mut commands: Commands,
     detail: Res<ExerciseDetailState>,
     session: Res<AppSession>,
     history: Res<TrainingHistoryResource>,
     custom: Res<CustomExercises>,
+    import: Res<MotionImportState>,
     mut next_screen: ResMut<NextState<Screen>>,
 ) {
     if !session.can_start_workout() {
         next_screen.set(Screen::SafetyGate);
         return;
     }
+    let import_preview = detail.previewing_import.then(|| import.draft()).flatten();
 
     let quick = detail.quick_start;
     let completed_runs = history.0.completed_runs(quick.exercise());
@@ -360,19 +415,46 @@ fn setup(
             DespawnOnExit(Screen::ExerciseDetail),
         ))
         .with_children(|root| {
-            root.spawn(top_bar(name, meta, duration));
-            root.spawn(Node {
-                width: percent(100),
-                flex_grow: 1.0,
-                min_height: px(0),
-                flex_direction: FlexDirection::Row,
-                column_gap: px(16),
-                ..default()
-            })
-            .with_children(|row| {
-                row.spawn(left_stage_column());
-                spawn_read_panel(row, detail.quick_start, completed_runs, &custom);
-            });
+            if let Some(draft) = import_preview {
+                let import_meta = format!(
+                    "文件 {} · {} 帧 · {:.1} FPS · 单周期 {:.2} 秒",
+                    draft.source_name,
+                    draft.clip.keyframes.len(),
+                    draft.clip.fps,
+                    draft.clip.cycle_seconds
+                );
+                root.spawn(import_top_bar(
+                    draft.name_zh.clone(),
+                    import_meta,
+                    "导入预览 · 尚未保存".to_string(),
+                ));
+                root.spawn(Node {
+                    width: percent(100),
+                    flex_grow: 1.0,
+                    min_height: px(0),
+                    flex_direction: FlexDirection::Row,
+                    column_gap: px(16),
+                    ..default()
+                })
+                .with_children(|row| {
+                    row.spawn(left_stage_column());
+                    spawn_import_read_panel(row, draft);
+                });
+            } else {
+                root.spawn(top_bar(name, meta, duration));
+                root.spawn(Node {
+                    width: percent(100),
+                    flex_grow: 1.0,
+                    min_height: px(0),
+                    flex_direction: FlexDirection::Row,
+                    column_gap: px(16),
+                    ..default()
+                })
+                .with_children(|row| {
+                    row.spawn(left_stage_column());
+                    spawn_read_panel(row, detail.quick_start, completed_runs, &custom);
+                });
+            }
         });
 }
 
@@ -423,6 +505,66 @@ fn top_bar(name: String, meta: String, duration: String) -> impl Bundle {
                 children![
                     ui::text(duration, 13.0, theme::TEXT_MUTED),
                     ui::text("循环示范 · 可暂停观察", 13.0, theme::ACCENT),
+                ],
+            ),
+        ],
+    )
+}
+
+fn import_top_bar(name: String, meta: String, status: String) -> impl Bundle {
+    (
+        Node {
+            width: percent(100),
+            flex_direction: FlexDirection::Row,
+            align_items: AlignItems::Center,
+            column_gap: px(14),
+            padding: UiRect::axes(px(18), px(10)),
+            border: UiRect::all(px(1)),
+            border_radius: BorderRadius::all(px(16)),
+            flex_shrink: 0.0,
+            ..default()
+        },
+        BackgroundColor(PANEL),
+        BorderColor::all(PANEL_BORDER),
+        children![
+            (
+                ui::button(LABEL_BACK, 15.0, ui::ButtonPalette::secondary(), px(168)),
+                observe(
+                    |_: On<PointerClick>,
+                     mut import: ResMut<MotionImportState>,
+                     mut detail: ResMut<ExerciseDetailState>,
+                     mut tab: ResMut<PlanTab>,
+                     mut next_screen: ResMut<NextState<Screen>>| {
+                        import.cancel_draft();
+                        detail.clear_import_preview();
+                        *tab = PlanTab::Actions;
+                        next_screen.set(Screen::Plan);
+                    },
+                ),
+            ),
+            (
+                Node {
+                    flex_grow: 1.0,
+                    flex_direction: FlexDirection::Column,
+                    row_gap: px(2),
+                    ..default()
+                },
+                children![
+                    ui::text("RAIDEN HEALTH · 导入动作预览", 12.0, theme::ACCENT),
+                    ui::text(name, 26.0, theme::TEXT_PRIMARY),
+                    ui::text(meta, 14.0, theme::TEXT_MUTED),
+                ],
+            ),
+            (
+                Node {
+                    flex_direction: FlexDirection::Column,
+                    align_items: AlignItems::End,
+                    row_gap: px(3),
+                    ..default()
+                },
+                children![
+                    ui::text(status, 13.0, theme::WARNING),
+                    ui::text("循环预览 · 可暂停观察", 13.0, theme::ACCENT),
                 ],
             ),
         ],
@@ -538,6 +680,270 @@ fn preset_button(label: &'static str, preset: CameraPreset) -> impl Bundle {
             orbit.set_preset(preset);
         }),
     )
+}
+
+fn mirror_state_label(mirrored: bool) -> String {
+    if mirrored {
+        "已开启 · 左右对调播放".to_string()
+    } else {
+        "未开启 · 按原方向播放".to_string()
+    }
+}
+
+fn spawn_import_read_panel(parent: &mut ChildSpawnerCommands<'_>, draft: &ImportDraft) {
+    parent
+        .spawn((
+            Node {
+                width: px(462),
+                height: percent(100),
+                min_height: px(0),
+                flex_direction: FlexDirection::Column,
+                row_gap: px(10),
+                padding: UiRect::all(px(18)),
+                border: UiRect::all(px(1)),
+                border_radius: BorderRadius::all(px(16)),
+                flex_shrink: 0.0,
+                ..default()
+            },
+            BackgroundColor(PANEL),
+            BorderColor::all(PANEL_BORDER),
+        ))
+        .with_children(|panel| {
+            scroll::spawn_region(
+                panel,
+                Node {
+                    width: percent(100),
+                    flex_grow: 1.0,
+                    min_height: px(0),
+                    flex_direction: FlexDirection::Column,
+                    row_gap: px(12),
+                    padding: UiRect::right(px(14)),
+                    ..default()
+                },
+                |content| {
+                    content.spawn(ui::text("导入预览与保存", 20.0, theme::TEXT_PRIMARY));
+                    content.spawn(ui::paragraph(
+                        motion_import::IMPORT_HINT,
+                        13.0,
+                        theme::TEXT_MUTED,
+                    ));
+                    content.spawn(ui::text(
+                        format!(
+                            "来源文件：{} · 关键帧 {} 帧 · {:.1} FPS · 单周期 {:.2} 秒",
+                            draft.source_name,
+                            draft.clip.keyframes.len(),
+                            draft.clip.fps,
+                            draft.clip.cycle_seconds
+                        ),
+                        13.0,
+                        theme::TEXT_MUTED,
+                    ));
+                    content.spawn(ui::text("动作名称", 14.0, theme::TEXT_MUTED));
+                    content.spawn((
+                        Node {
+                            width: percent(100),
+                            min_height: px(48),
+                            padding: UiRect::axes(px(12), px(10)),
+                            border: UiRect::all(px(1)),
+                            border_radius: BorderRadius::all(px(10)),
+                            ..default()
+                        },
+                        BackgroundColor(theme::SURFACE_ALT),
+                        BorderColor::all(theme::SURFACE_BORDER),
+                        TextInput,
+                        EditableText::new(draft.name_zh.clone()),
+                        TextFont {
+                            font: crate::font::ui_font(),
+                            font_size: FontSize::Px(15.0),
+                            ..default()
+                        },
+                        TextColor(theme::TEXT_PRIMARY),
+                        TextLayout::new(Justify::Left, LineBreak::AnyCharacter),
+                        ImportNameInput,
+                    ));
+                    content.spawn(ui::text(
+                        "默认组数与每组目标次数会带入下一次单次训练；保存后仍可在本机自定义动作库中继续使用。",
+                        12.5,
+                        theme::TEXT_FAINT,
+                    ));
+                    content.spawn((
+                        Node {
+                            width: percent(100),
+                            flex_direction: FlexDirection::Row,
+                            align_items: AlignItems::Center,
+                            justify_content: JustifyContent::SpaceBetween,
+                            column_gap: px(8),
+                            ..default()
+                        },
+                        children![
+                            (
+                                Node {
+                                    flex_direction: FlexDirection::Column,
+                                    row_gap: px(0),
+                                    ..default()
+                                },
+                                children![
+                                    ui::text("默认组数", 13.0, theme::TEXT_PRIMARY),
+                                    ui::text("1–5 组", 11.0, theme::TEXT_FAINT),
+                                ],
+                            ),
+                            (
+                                Node {
+                                    flex_direction: FlexDirection::Row,
+                                    align_items: AlignItems::Center,
+                                    column_gap: px(6),
+                                    ..default()
+                                },
+                                children![
+                                    (
+                                        ui::stepper_button("-", ui::ButtonPalette::secondary()),
+                                        ImportAction::SetsMinus,
+                                        observe(on_import_action),
+                                    ),
+                                    (
+                                        ui::text(
+                                            format!("{} 组", draft.default_sets),
+                                            15.0,
+                                            theme::ACCENT
+                                        ),
+                                        ImportValue::Sets,
+                                    ),
+                                    (
+                                        ui::stepper_button("+", ui::ButtonPalette::secondary()),
+                                        ImportAction::SetsPlus,
+                                        observe(on_import_action),
+                                    ),
+                                ],
+                            ),
+                        ],
+                    ));
+                    content.spawn((
+                        Node {
+                            width: percent(100),
+                            flex_direction: FlexDirection::Row,
+                            align_items: AlignItems::Center,
+                            justify_content: JustifyContent::SpaceBetween,
+                            column_gap: px(8),
+                            ..default()
+                        },
+                        children![
+                            (
+                                Node {
+                                    flex_direction: FlexDirection::Column,
+                                    row_gap: px(0),
+                                    ..default()
+                                },
+                                children![
+                                    ui::text("每组目标次数", 13.0, theme::TEXT_PRIMARY),
+                                    ui::text("范围 1–99 次", 11.0, theme::TEXT_FAINT),
+                                ],
+                            ),
+                            (
+                                Node {
+                                    flex_direction: FlexDirection::Row,
+                                    align_items: AlignItems::Center,
+                                    column_gap: px(6),
+                                    ..default()
+                                },
+                                children![
+                                    (
+                                        ui::stepper_button("-", ui::ButtonPalette::secondary()),
+                                        ImportAction::RepsMinus,
+                                        observe(on_import_action),
+                                    ),
+                                    (
+                                        ui::text(
+                                            format!("{} 次", draft.default_reps),
+                                            15.0,
+                                            theme::ACCENT
+                                        ),
+                                        ImportValue::Reps,
+                                    ),
+                                    (
+                                        ui::stepper_button("+", ui::ButtonPalette::secondary()),
+                                        ImportAction::RepsPlus,
+                                        observe(on_import_action),
+                                    ),
+                                ],
+                            ),
+                        ],
+                    ));
+                    content.spawn((
+                        Node {
+                            width: percent(100),
+                            flex_direction: FlexDirection::Column,
+                            row_gap: px(6),
+                            padding: UiRect::all(px(12)),
+                            border: UiRect::all(px(1)),
+                            border_radius: BorderRadius::all(px(12)),
+                            ..default()
+                        },
+                        BackgroundColor(theme::SURFACE_ALT),
+                        BorderColor::all(theme::SURFACE_BORDER),
+                        children![
+                            ui::text("左右镜像", 13.0, theme::TEXT_PRIMARY),
+                            (
+                                ui::text(
+                                    mirror_state_label(draft.mirrored),
+                                    13.0,
+                                    theme::ACCENT
+                                ),
+                                ImportValue::Mirror,
+                            ),
+                            (
+                                ui::button(
+                                    "切换左右镜像",
+                                    14.0,
+                                    ui::ButtonPalette::secondary(),
+                                    px(176)
+                                ),
+                                ImportAction::ToggleMirror,
+                                observe(on_import_action),
+                            ),
+                        ],
+                    ));
+                    content.spawn((
+                        ui::paragraph(
+                            draft.save_error.clone().unwrap_or_default(),
+                            13.0,
+                            theme::DANGER,
+                        ),
+                        ImportErrorText,
+                    ));
+                },
+            );
+            panel.spawn((
+                Node {
+                    width: percent(100),
+                    flex_direction: FlexDirection::Row,
+                    column_gap: px(8),
+                    flex_shrink: 0.0,
+                    ..default()
+                },
+                children![
+                    (
+                        ui::button(
+                            "放弃导入",
+                            15.0,
+                            ui::ButtonPalette::secondary(),
+                            percent(34)
+                        ),
+                        ImportAction::Cancel,
+                        observe(on_import_action),
+                    ),
+                    (
+                        ui::button(
+                            "保存到自定义动作库",
+                            15.0,
+                            ui::ButtonPalette::primary(),
+                            percent(66)
+                        ),
+                        ImportAction::ConfirmSave,
+                        observe(on_import_action),
+                    ),
+                ],
+            ));
+        });
 }
 
 fn spawn_read_panel(
@@ -995,6 +1401,105 @@ fn number_presets(
             SLOW_MOTION_RATE
         };
         timeline.0.set_rate(next);
+    }
+}
+
+fn sync_import_labels(
+    import: Res<MotionImportState>,
+    mut values: Query<(&mut Text, &ImportValue)>,
+) {
+    if !import.is_changed() {
+        return;
+    }
+    let Some(draft) = import.draft() else {
+        return;
+    };
+    for (mut text, value) in &mut values {
+        let next = match value {
+            ImportValue::Sets => format!("{} 组", draft.default_sets),
+            ImportValue::Reps => format!("{} 次", draft.default_reps),
+            ImportValue::Mirror => mirror_state_label(draft.mirrored),
+        };
+        if text.as_str() != next {
+            **text = next;
+        }
+    }
+}
+
+fn sync_import_name_input(
+    mut import: ResMut<MotionImportState>,
+    names: Query<&EditableText, With<ImportNameInput>>,
+) {
+    let Some(current) = import.draft().map(|draft| draft.name_zh.clone()) else {
+        return;
+    };
+    let Ok(input) = names.single() else {
+        return;
+    };
+    let value = input.value().to_string();
+    if value != current {
+        import.set_name(value);
+    }
+}
+
+fn sync_import_status_text(
+    import: Res<MotionImportState>,
+    mut texts: Query<&mut Text, With<ImportErrorText>>,
+) {
+    if !import.is_changed() {
+        return;
+    }
+    let message = import
+        .draft()
+        .and_then(|draft| draft.save_error.clone())
+        .unwrap_or_default();
+    for mut text in &mut texts {
+        if text.as_str() != message {
+            **text = message.clone();
+        }
+    }
+}
+
+#[allow(
+    clippy::too_many_arguments,
+    reason = "the import controls touch the draft state, custom library, detail route and name input"
+)]
+fn on_import_action(
+    trigger: On<PointerClick>,
+    actions: Query<&ImportAction>,
+    mut import: ResMut<MotionImportState>,
+    mut custom: ResMut<CustomExercises>,
+    mut detail: ResMut<ExerciseDetailState>,
+    mut tab: ResMut<PlanTab>,
+    mut next_screen: ResMut<NextState<Screen>>,
+    names: Query<&EditableText, With<ImportNameInput>>,
+) {
+    let Ok(action) = actions.get(trigger.event().entity) else {
+        return;
+    };
+    match *action {
+        ImportAction::SetsMinus => import.adjust_sets(-1),
+        ImportAction::SetsPlus => import.adjust_sets(1),
+        ImportAction::RepsMinus => import.adjust_reps(-1),
+        ImportAction::RepsPlus => import.adjust_reps(1),
+        ImportAction::ToggleMirror => import.toggle_mirror(),
+        ImportAction::Cancel => {
+            import.cancel_draft();
+            detail.clear_import_preview();
+            *tab = PlanTab::Actions;
+            next_screen.set(Screen::Plan);
+        }
+        ImportAction::ConfirmSave => {
+            if let Ok(input) = names.single() {
+                import.set_name(input.value().to_string());
+            }
+            let timestamp = chrono::Local::now().timestamp();
+            if import.save_draft(&mut custom, timestamp).is_ok() {
+                detail.clear_import_preview();
+                *tab = PlanTab::Actions;
+                next_screen.set(Screen::Plan);
+            }
+        }
     }
 }
 
