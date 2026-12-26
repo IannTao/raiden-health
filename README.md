@@ -400,6 +400,50 @@ crates/
   `0007-live-cue-arbitration-and-rest-flow.md`、
   `0008-training-history-and-session-summary.md`。
 
+## 离线视频动作解析引擎（#98）
+
+`crates/raiden-motion-extract` 提供完全离线、零 Python 运行时、运行期零联网的
+本地视频解析后台引擎，串联「区间抽帧 → 3D 姿态提取 → `raiden-motion` 滤波/单周期
+切分/骨骼求解 → `.rmotion`」。详见 `docs/adr/0017-offline-video-motion-extraction.md`。
+
+- **抽帧**：Windows 原生 Media Foundation（`IMFSourceReader`，系统自带，不打包
+  ffmpeg），读取时长、分辨率与源帧率；支持对合集视频显式 `[start_sec, end_sec]`
+  区间 seek 并按目标帧率（默认 30 FPS）重采样输出 RGB 帧；无法解码时返回中文提示
+  （建议转 H.264 MP4）。非 Windows 平台返回明确不支持提示。
+- **3D 推理**：仅使用 **Apache-2.0** 的 OpenMMLab **RTMW3D-X（RTMPose3D）ONNX**
+  与仓库已有 Apache-2.0 RTMPose-s 2D 模型做单人候选；基于现有 `ort` +
+  `assets/runtime/onnxruntime.dll` 离线推理，**严禁 SMPL `.pkl` 等受限资产**。
+  模型路径优先级：设置目录 → `RAIDEN_POSE3D_DIR` → `%APPDATA%\raiden-health\pose3d\`
+  → `<cwd>/assets/pose3d/` → 安装目录 → 源码目录；启动前校验文件存在与最小体积，
+  缺失或损坏返回中文放置指引，运行期绝不联网。
+- **模型体积策略**：RTMW3D-X ONNX 约 352 MiB，过大而不提交仓库/不打包进 release；
+  需在本机离线放置
+  `rtmw3d-x_8xb64_cocktail14-384x288-b0a0eab7_20240626.onnx`（或别名
+  `pose3d.onnx`）到上述任一目录，例如 `%APPDATA%\raiden-health\pose3d\`，或设置
+  `RAIDEN_POSE3D_DIR` 指向该目录。模型卡来源为 OpenMMLab MMPose RTMPose3D
+  （Apache-2.0），与 #96 `raiden-motion` 配合使用。
+- **单人主目标与诊断**：全帧 + 左右重叠窗口提出候选框，`PersonTracker` 按面积/
+  画面中心/置信度/跨帧 IoU 与中心连续性选择并平滑主目标；对无人体、低置信度、
+  严重遮挡、缺失/损坏模型与损坏视频均输出清晰中文诊断。
+- **后台 Worker**：`ExtractionTask::spawn(ExtractionRequest)` 用后台线程 +
+  `crossbeam_channel` 回报 `Preparing / Decoding / PoseInference / Solving` 阶段与
+  百分比进度；`cancel()` 立即中止并释放 Media Foundation 解码器、ONNX 会话与内存，
+  终态发送 `Completed` / `Cancelled` / `Failed` 事件，不阻塞 UI 主线程。
+- **开发者实测工具**（不参与打包）：
+
+  ```powershell
+  # 只读探测元数据与切片抽帧（不加载模型）
+  cargo run -p raiden-motion-extract --example extract_video -- `
+    --video <本地视频.mp4> --probe --start 10 --end 10.5
+
+  # 端到端离线解析并输出 .rmotion（模型放在本地目录或 RAIDEN_POSE3D_DIR）
+  cargo run --release -p raiden-motion-extract --example extract_video -- `
+    --video <本地视频.mp4> --start 10 --end 22 --output "$env:TEMP\clip.rmotion" `
+    --model-dir <含 RTMW3D-X ONNX 的本地目录>
+  ```
+
+  视频、抽帧图片、模型与 `.rmotion` 都只保存在本机临时/用户目录，绝不提交仓库。
+
 ## 外部 `.glb` 热替换与回退
 
 - 选择文件后先读取元数据与字节，超过 64 MB 直接拒绝，不把文件读入内存。

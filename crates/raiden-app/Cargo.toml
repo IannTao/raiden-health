@@ -29,6 +29,7 @@ raiden-history = { workspace = true }
 raiden-plan = { workspace = true }
 raiden-flow = { workspace = true }
 raiden-motion = { workspace = true }
+raiden-motion-extract = { workspace = true }
 chrono = { workspace = true }
 sherpa-onnx = { workspace = true }
 ort = { workspace = true }

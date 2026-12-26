@@ -1,0 +1,29 @@
+[package]
+name = "raiden-motion-extract"
+description = "Offline Windows Media Foundation video extraction, RTMPose3D ONNX inference and background .rmotion extraction worker"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[dependencies]
+crossbeam-channel = { workspace = true }
+glam = { workspace = true }
+ort = { workspace = true }
+raiden-motion = { workspace = true }
+raiden-pose = { workspace = true }
+
+[target.'cfg(windows)'.dependencies]
+windows = { version = "0.62", features = [
+    "Win32_Foundation",
+    "Win32_Media_MediaFoundation",
+    "Win32_System_Com",
+    "Win32_System_Com_StructuredStorage",
+    "Win32_System_Variant",
+] }
+
+[dev-dependencies]
+tempfile = { workspace = true }
+
+[lints]
+workspace = true
