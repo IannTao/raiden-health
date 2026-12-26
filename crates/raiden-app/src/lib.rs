@@ -34,6 +34,7 @@ mod settings_license;
 mod theme;
 pub mod timing;
 mod ui;
+mod video_import;
 mod voice;
 mod workout;
 mod workout_layout;

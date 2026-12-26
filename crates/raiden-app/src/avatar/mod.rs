@@ -39,6 +39,7 @@ use crate::motion_import::MotionImportState;
 use crate::screens::exercise_detail::ExerciseDetailState;
 use crate::screens::{Screen, in_3d_stage};
 use crate::session::{self, AppSession, SaveStatus, SessionStoreResource};
+use crate::video_import::VideoImportState;
 use crate::workout::WorkoutState;
 pub use assets::AvatarAssetCache;
 pub use camera::{CameraPreset, OrbitCamera};
@@ -435,8 +436,19 @@ impl Plugin for AvatarPlugin {
                 )
                     .chain(),
             )
+            .add_systems(
+                OnEnter(Screen::VideoImport),
+                (
+                    reset_video_import_clock,
+                    begin_avatar_stage,
+                    enter_video_import_camera,
+                    spawn_video_import_stage,
+                )
+                    .chain(),
+            )
             .add_systems(OnExit(Screen::Demonstration), end_demonstration)
             .add_systems(OnExit(Screen::ExerciseDetail), end_demonstration)
+            .add_systems(OnExit(Screen::VideoImport), end_demonstration)
             .add_systems(
                 Update,
                 (
@@ -453,6 +465,10 @@ impl Plugin for AvatarPlugin {
             )
             .add_systems(Update, tick_demo.run_if(in_state(Screen::Demonstration)))
             .add_systems(Update, loop_detail.run_if(in_state(Screen::ExerciseDetail)))
+            .add_systems(
+                Update,
+                loop_video_import.run_if(in_state(Screen::VideoImport)),
+            )
             .add_systems(Update, sample_fps);
     }
 }
@@ -525,6 +541,17 @@ fn reset_detail_clock(
     timeline.0 = next;
 }
 
+/// The video import page loops the extracted preview clip using the same
+/// atomic timeline controls as the 3D detail page.
+fn reset_video_import_clock(video_import: Res<VideoImportState>, mut timeline: ResMut<DemoClock>) {
+    let duration = video_import
+        .preview_track()
+        .map_or(1.0, |track| track.cycle_seconds());
+    let mut next = DemoTimeline::new(duration);
+    next.set_rate(timeline.0.rate());
+    timeline.0 = next;
+}
+
 /// Resets avatar selection, orbit and notices for a fresh visit to either 3D
 /// page. The persisted 「当前角色」 is restored through the same request queue.
 fn begin_avatar_stage(
@@ -571,6 +598,15 @@ fn enter_detail_camera(
     camera::spawn_camera(&mut commands, &orbit, Screen::ExerciseDetail);
 }
 
+fn enter_video_import_camera(
+    mut commands: Commands,
+    orbit: Res<OrbitCamera>,
+    cameras_2d: Query<Entity, With<Camera2d>>,
+) {
+    camera::hide_2d_camera(&mut commands, &cameras_2d);
+    camera::spawn_camera(&mut commands, &orbit, Screen::VideoImport);
+}
+
 fn spawn_demo_stage(
     mut commands: Commands,
     mut meshes: ResMut<Assets<Mesh>>,
@@ -594,6 +630,19 @@ fn spawn_detail_stage(
         &mut meshes,
         &mut materials,
         Screen::ExerciseDetail,
+    );
+}
+
+fn spawn_video_import_stage(
+    mut commands: Commands,
+    mut meshes: ResMut<Assets<Mesh>>,
+    mut materials: ResMut<Assets<StandardMaterial>>,
+) {
+    spawn_stage(
+        &mut commands,
+        &mut meshes,
+        &mut materials,
+        Screen::VideoImport,
     );
 }
 
@@ -933,6 +982,7 @@ fn animate_rig(
     workout: Res<WorkoutState>,
     custom: Res<CustomExercises>,
     import: Res<MotionImportState>,
+    video_import: Res<VideoImportState>,
     mut transforms: Query<&mut Transform>,
 ) {
     if rig.bound_count() == 0 {
@@ -946,7 +996,7 @@ fn animate_rig(
     };
     let playing = timeline.0.is_playing();
     let dt = time.delta_secs() * timeline.0.rate();
-    let preview_track = if *screen.get() == Screen::ExerciseDetail
+    let detail_preview = if *screen.get() == Screen::ExerciseDetail
         && detail.previewing_import
         && let Some(draft) = import.draft()
     {
@@ -954,8 +1004,12 @@ fn animate_rig(
     } else {
         None
     };
-    if let Some(track) = preview_track {
+    if let Some(track) = detail_preview {
         rig.animate_track(&track, timeline.0.elapsed(), dt, playing, &mut transforms);
+    } else if *screen.get() == Screen::VideoImport
+        && let Some(track) = video_import.preview_track()
+    {
+        rig.animate_track(track, timeline.0.elapsed(), dt, playing, &mut transforms);
     } else if let Some(track) = custom.clip_track(exercise) {
         rig.animate_track(&track, timeline.0.elapsed(), dt, playing, &mut transforms);
     } else {
@@ -988,6 +1042,12 @@ fn tick_demo(
 /// The exercise detail never advances to another page: the same squat cycle
 /// loops for as long as the user watches it.
 fn loop_detail(time: Res<Time>, mut timeline: ResMut<DemoClock>) {
+    timeline.0.tick_looping(time.delta());
+}
+
+/// The import preview also loops the trimmed clip until the user saves or
+/// leaves the page.
+fn loop_video_import(time: Res<Time>, mut timeline: ResMut<DemoClock>) {
     timeline.0.tick_looping(time.delta());
 }
 

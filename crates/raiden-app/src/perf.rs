@@ -35,6 +35,7 @@ fn log_performance(
     if !matches!(
         screen.get(),
         Screen::ExerciseDetail
+            | Screen::VideoImport
             | Screen::Demonstration
             | Screen::StationCheck
             | Screen::WorkoutPreview
@@ -61,6 +62,7 @@ fn log_performance(
     let screen_state = *screen.get();
     let screen = match screen_state {
         Screen::ExerciseDetail => "动作详情",
+        Screen::VideoImport => "视频导入",
         Screen::Demonstration => "示范",
         Screen::StationCheck => "站位",
         Screen::WorkoutPreview => "跟练",
@@ -70,7 +72,10 @@ fn log_performance(
     let spring_suffix = if spring.joint_count > 0
         && matches!(
             screen_state,
-            Screen::ExerciseDetail | Screen::Demonstration | Screen::WorkoutPreview
+            Screen::ExerciseDetail
+                | Screen::VideoImport
+                | Screen::Demonstration
+                | Screen::WorkoutPreview
         ) {
         format!(
             " · 弹簧骨 {:.2} ms / {} 关节（{} 条链）",

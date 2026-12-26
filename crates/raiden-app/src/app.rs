@@ -13,7 +13,8 @@ use crate::plan_state::{self, PlanLibraryResource};
 use crate::screens::exercise_detail::ExerciseDetailState;
 use crate::screens::{self, SettingsSection};
 use crate::session::{self, AppSession, ConfigNotice, SaveStatus, SessionStoreResource};
-use crate::{font, perf, theme, ui, voice};
+use crate::video_import::{VideoImportPicker, VideoImportState};
+use crate::{font, perf, theme, ui, video_import, voice};
 
 /// Assembles the desktop application and runs Bevy's event loop.
 pub fn run() {
@@ -37,6 +38,9 @@ pub fn run() {
             "plan" if app_session.can_start_workout() => Some(screens::Screen::Plan),
             "settings" if app_session.can_start_workout() => Some(screens::Screen::Settings),
             "detail" if app_session.can_start_workout() => Some(screens::Screen::ExerciseDetail),
+            "video_import" | "import" if app_session.can_start_workout() => {
+                Some(screens::Screen::VideoImport)
+            }
             _ => None,
         })
         .unwrap_or_else(|| session::initial_screen(&app_session));
@@ -203,6 +207,106 @@ pub fn run() {
         }
     }
 
+    // Developer acceptance switches for the #99 video import flow. They never
+    // bypass the safety gate; they only pre-select a local video / slice or an
+    // already saved custom clip so automated smoke runs need no mouse input.
+    let mut video_import = VideoImportState::default();
+    let mut force_video_import_screen = false;
+    if app_session.can_start_workout() {
+        if let Ok(path_value) = std::env::var("RAIDEN_START_VIDEO_IMPORT")
+            && !path_value.trim().is_empty()
+        {
+            let path = std::path::PathBuf::from(path_value.trim());
+            match video_import.choose_video(&path, video_import::probe_local_video) {
+                Ok(()) => {
+                    if let (Ok(start), Ok(end)) = (
+                        std::env::var("RAIDEN_VIDEO_IMPORT_START"),
+                        std::env::var("RAIDEN_VIDEO_IMPORT_END"),
+                    ) {
+                        video_import.set_manual_range_enabled(true);
+                        video_import.set_range_texts(start.trim(), end.trim());
+                    }
+                    if std::env::var("RAIDEN_VIDEO_IMPORT_AUTO_START")
+                        .is_ok_and(|value| value.trim() == "1")
+                    {
+                        match video_import.begin_extraction() {
+                            Ok(request) => {
+                                video_import.attach_task(
+                                    raiden_motion_extract::ExtractionTask::spawn(request),
+                                );
+                                info!("开发验收：已开始后台视频解析");
+                            }
+                            Err(error) => warn!("{error}"),
+                        }
+                    }
+                    if std::env::var("RAIDEN_VIDEO_IMPORT_AUTO_SAVE")
+                        .is_ok_and(|value| value.trim() == "1")
+                    {
+                        video_import.enable_auto_save();
+                    }
+                    if let Some(video) = video_import.video() {
+                        info!("已预选本地视频：{}", video.display_name);
+                    }
+                    force_video_import_screen = true;
+                }
+                Err(error) => warn!("{error}"),
+            }
+        }
+        if let Ok(id_value) = std::env::var("RAIDEN_VIDEO_IMPORT_PREVIEW_CUSTOM")
+            && !id_value.trim().is_empty()
+            && let Some(id) = raiden_exercise::ExerciseId::parse(id_value.trim())
+        {
+            let loaded = custom_exercises
+                .get(id)
+                .map(|loaded| (loaded.metadata.name_zh.clone(), loaded.clip.clone()));
+            if let Some((name, clip)) = loaded {
+                match video_import.preview_existing_clip(format!("{name}.mp4"), clip) {
+                    Ok(()) => {
+                        if let Ok(name) = std::env::var("RAIDEN_VIDEO_IMPORT_NAME")
+                            && !name.trim().is_empty()
+                        {
+                            video_import.set_name(name.trim());
+                        }
+                        if let Ok(sets) = std::env::var("RAIDEN_VIDEO_IMPORT_SETS")
+                            && let Ok(parsed) = sets.trim().parse::<u8>()
+                        {
+                            video_import.set_sets(parsed);
+                        }
+                        if let Ok(reps) = std::env::var("RAIDEN_VIDEO_IMPORT_REPS")
+                            && let Ok(parsed) = reps.trim().parse::<u8>()
+                        {
+                            video_import.set_reps(parsed);
+                        }
+                        if std::env::var("RAIDEN_VIDEO_IMPORT_MIRROR")
+                            .is_ok_and(|value| value.trim() == "1")
+                        {
+                            video_import.set_mirrored(true);
+                        }
+                        let trim_start = std::env::var("RAIDEN_VIDEO_IMPORT_TRIM_START_FRAME")
+                            .ok()
+                            .and_then(|value| value.trim().parse::<usize>().ok());
+                        let trim_end = std::env::var("RAIDEN_VIDEO_IMPORT_TRIM_END_FRAME")
+                            .ok()
+                            .and_then(|value| value.trim().parse::<usize>().ok());
+                        if let (Some(start), Some(end)) = (trim_start, trim_end)
+                            && let Err(error) = video_import.set_loop_range(start, end)
+                        {
+                            warn!("循环起止帧微调未应用：{error}");
+                        }
+                        force_video_import_screen = true;
+                        info!("开发验收：已载入已保存动作预览：{}", id.as_str());
+                    }
+                    Err(error) => warn!("{error}"),
+                }
+            } else {
+                warn!("未找到指定的本地自定义动作");
+            }
+        }
+    }
+    if force_video_import_screen {
+        initial_screen = screens::Screen::VideoImport;
+    }
+
     app.insert_resource(ClearColor(theme::BACKGROUND))
         .insert_resource(SessionStoreResource(store))
         .insert_resource(app_session)
@@ -212,6 +316,8 @@ pub fn run() {
         .insert_resource(detail_state)
         .insert_resource(motion_import)
         .insert_resource(MotionImportPicker::default())
+        .insert_resource(video_import)
+        .insert_resource(VideoImportPicker::default())
         .insert_resource(SummaryState::default())
         .insert_resource(initial_save_status)
         .insert_resource(initial_settings_section)

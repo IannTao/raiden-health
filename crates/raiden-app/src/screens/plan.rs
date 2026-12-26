@@ -487,9 +487,22 @@ fn actions_panel(custom: &CustomExercises) -> impl Bundle {
                     children![
                         (
                             ui::button(
-                                motion_import::IMPORT_BUTTON_LABEL,
+                                crate::video_import::VIDEO_IMPORT_BUTTON_LABEL,
                                 14.0,
                                 ui::ButtonPalette::primary(),
+                                px(196)
+                            ),
+                            observe(
+                                |_: On<PointerClick>, mut next_screen: ResMut<NextState<Screen>>| {
+                                    next_screen.set(Screen::VideoImport);
+                                },
+                            ),
+                        ),
+                        (
+                            ui::button(
+                                motion_import::IMPORT_BUTTON_LABEL,
+                                14.0,
+                                ui::ButtonPalette::secondary(),
                                 px(196)
                             ),
                             observe(
