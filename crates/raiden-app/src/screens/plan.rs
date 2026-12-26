@@ -22,6 +22,7 @@ use crate::custom_exercises::CustomExercises;
 use crate::exercise_catalog::{self, ActionCard, CustomActionCard};
 use crate::history::TrainingHistoryResource;
 use crate::home_data;
+use crate::motion_import::{self, MotionImportPicker, MotionImportState, MotionPickerEvent};
 use crate::plan_state::{PlanLaunch, PlanLibraryResource, persist_plans};
 use crate::plan_view::{self};
 use crate::screens::exercise_detail::ExerciseDetailState;
@@ -171,6 +172,7 @@ enum PlanAction {
     CancelCustomDelete,
     CancelConfirm,
     DismissNotice,
+    DismissImportNotice,
 }
 
 /// One editor mutation.
@@ -224,6 +226,7 @@ pub fn plugin(app: &mut App) {
         .add_systems(
             Update,
             (
+                poll_motion_import_picker,
                 rebuild_if_dirty,
                 sync_tab_panels,
                 sync_tab_buttons,
@@ -243,6 +246,7 @@ fn setup(
     history: Res<TrainingHistoryResource>,
     mut plans: ResMut<PlanLibraryResource>,
     custom: Res<CustomExercises>,
+    import: Res<MotionImportState>,
     store: Res<SessionStoreResource>,
     mut page_state: ResMut<PlanPageState>,
     mut dirty: ResMut<PlanPageRebuild>,
@@ -264,7 +268,14 @@ fn setup(
         editor: None,
     };
     dirty.0 = false;
-    let root = spawn_plan_page(&mut commands, &page_state, &plans.0, &history.0, &custom);
+    let root = spawn_plan_page(
+        &mut commands,
+        &page_state,
+        &plans.0,
+        &history.0,
+        &custom,
+        &import,
+    );
     commands.entity(root).insert(PlanPageRoot);
 }
 
@@ -279,6 +290,7 @@ fn rebuild_if_dirty(
     plans: Res<PlanLibraryResource>,
     history: Res<TrainingHistoryResource>,
     custom: Res<CustomExercises>,
+    import: Res<MotionImportState>,
     session: Res<AppSession>,
     roots: Query<Entity, With<PlanPageRoot>>,
     mut next_screen: ResMut<NextState<Screen>>,
@@ -295,7 +307,14 @@ fn rebuild_if_dirty(
         commands.entity(root).despawn();
     }
     state.today = plan_view::today_string(home_data::local_today().0);
-    let root = spawn_plan_page(&mut commands, &state, &plans.0, &history.0, &custom);
+    let root = spawn_plan_page(
+        &mut commands,
+        &state,
+        &plans.0,
+        &history.0,
+        &custom,
+        &import,
+    );
     commands.entity(root).insert(PlanPageRoot);
 }
 
@@ -305,6 +324,7 @@ fn spawn_plan_page(
     library: &PlanLibrary,
     history: &raiden_history::TrainingHistory,
     custom: &CustomExercises,
+    import: &MotionImportState,
 ) -> Entity {
     let cards = exercise_catalog::action_cards(history);
     let custom_cards = exercise_catalog::custom_action_cards(history, custom);
@@ -317,6 +337,7 @@ fn spawn_plan_page(
             spawn_custom_warnings(panel, custom);
             spawn_custom_confirm(panel, state);
             spawn_custom_notice(panel, state);
+            spawn_import_notice(panel, import);
             spawn_card_grid(panel, &cards, &custom_cards, state);
         });
         page.spawn(ui::paragraph(
@@ -452,6 +473,41 @@ fn actions_panel(custom: &CustomExercises) -> impl Bundle {
                 ui::text("动作清单", 24.0, theme::TEXT_PRIMARY),
                 ui::paragraph(ACTIONS_INTRO, 14.0, theme::TEXT_MUTED),
                 ui::paragraph(custom_hint, 13.0, theme::ACCENT),
+                (
+                    Node {
+                        width: percent(100),
+                        flex_direction: FlexDirection::Row,
+                        align_items: AlignItems::Center,
+                        column_gap: px(12),
+                        flex_wrap: FlexWrap::Wrap,
+                        row_gap: px(8),
+                        padding: UiRect::top(px(4)),
+                        ..default()
+                    },
+                    children![
+                        (
+                            ui::button(
+                                motion_import::IMPORT_BUTTON_LABEL,
+                                14.0,
+                                ui::ButtonPalette::primary(),
+                                px(196)
+                            ),
+                            observe(
+                                |_: On<PointerClick>,
+                                 mut picker: ResMut<MotionImportPicker>,
+                                 mut import: ResMut<MotionImportState>| {
+                                    import.begin_picking();
+                                    picker.open();
+                                },
+                            ),
+                        ),
+                        ui::flex_paragraph(
+                            motion_import::IMPORT_HINT,
+                            12.5,
+                            theme::TEXT_MUTED
+                        ),
+                    ],
+                ),
             ],
         ),],
     )
@@ -529,6 +585,42 @@ fn spawn_custom_notice(parent: &mut ChildSpawnerCommands<'_>, state: &PlanPageSt
     if let Some(notice) = &state.notice {
         spawn_notice(parent, notice);
     }
+}
+
+fn spawn_import_notice(parent: &mut ChildSpawnerCommands<'_>, import: &MotionImportState) {
+    let Some(notice) = import.notice() else {
+        return;
+    };
+    let text_color = if notice.is_error {
+        theme::DANGER
+    } else {
+        theme::ACCENT
+    };
+    parent
+        .spawn((
+            Node {
+                width: percent(100),
+                flex_direction: FlexDirection::Row,
+                align_items: AlignItems::Center,
+                justify_content: JustifyContent::SpaceBetween,
+                column_gap: px(10),
+                padding: UiRect::all(px(12)),
+                border: UiRect::all(px(1)),
+                border_radius: BorderRadius::all(px(10)),
+                flex_shrink: 0.0,
+                ..default()
+            },
+            BackgroundColor(theme::SURFACE_ALT),
+            BorderColor::all(text_color),
+        ))
+        .with_children(|row| {
+            row.spawn(ui::flex_paragraph(notice.text.clone(), 13.0, text_color));
+            row.spawn((
+                ui::button("关闭提示", 12.5, ui::ButtonPalette::secondary(), px(96)),
+                PlanAction::DismissImportNotice,
+                observe(on_plan_action),
+            ));
+        });
 }
 
 fn spawn_my_plan_content(
@@ -1969,6 +2061,36 @@ fn commit_editor_inputs(
     }
 }
 
+fn poll_motion_import_picker(
+    mut picker: ResMut<MotionImportPicker>,
+    mut import: ResMut<MotionImportState>,
+    mut detail: ResMut<ExerciseDetailState>,
+    session: Res<AppSession>,
+    mut dirty: ResMut<PlanPageRebuild>,
+    mut next_screen: ResMut<NextState<Screen>>,
+) {
+    match picker.poll() {
+        MotionPickerEvent::Idle => {}
+        MotionPickerEvent::Cancelled => {
+            dirty.0 = true;
+        }
+        MotionPickerEvent::Picked(path) => match import.open_file(&path) {
+            Ok(()) => {
+                if session.can_start_workout() {
+                    detail.begin_import_preview();
+                    dirty.0 = false;
+                    next_screen.set(Screen::ExerciseDetail);
+                } else {
+                    next_screen.set(Screen::SafetyGate);
+                }
+            }
+            Err(_) => {
+                dirty.0 = true;
+            }
+        },
+    }
+}
+
 #[allow(
     clippy::too_many_arguments,
     reason = "a single observer receives every resource the plan actions touch"
@@ -1979,6 +2101,7 @@ fn on_plan_action(
     mut state: ResMut<PlanPageState>,
     mut plans: ResMut<PlanLibraryResource>,
     mut custom: ResMut<CustomExercises>,
+    mut import: ResMut<MotionImportState>,
     mut dirty: ResMut<PlanPageRebuild>,
     store: Res<SessionStoreResource>,
     session: Res<AppSession>,
@@ -2137,6 +2260,7 @@ fn on_plan_action(
         PlanAction::CancelCustomDelete => state.pending_custom_delete = None,
         PlanAction::CancelConfirm => state.pending_confirm = None,
         PlanAction::DismissNotice => state.notice = None,
+        PlanAction::DismissImportNotice => import.dismiss_notice(),
     }
     if persist && !persist_plans(&plans.0, &store) {
         state.notice = Some(PlanNotice::failed(PLAN_SAVE_FAILED_NOTICE));

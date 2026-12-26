@@ -54,3 +54,7 @@ Desktop.ini
 # If a packaged asset must be committed, list that exact path explicitly rather
 # than un-ignoring a whole directory, e.g.:
 # !/assets/models/placeholder.glb
+
+# Python bytecode cache from optional tools/motion-export tests
+__pycache__/
+*.pyc

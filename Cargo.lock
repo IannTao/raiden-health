@@ -5263,6 +5263,7 @@ dependencies = [
  "raiden-avatar",
  "serde",
  "serde_json",
+ "tempfile",
 ]
 
 [[package]]

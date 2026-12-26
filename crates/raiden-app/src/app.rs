@@ -8,6 +8,7 @@ use crate::avatar::npr::{GLOBAL_AMBIENT_BRIGHTNESS, GLOBAL_AMBIENT_COLOR};
 use crate::avatar::{AvatarAssetCache, AvatarPlugin, AvatarState};
 use crate::custom_exercises::CustomExercises;
 use crate::history::{self, SummaryState, TrainingHistoryResource};
+use crate::motion_import::{MotionImportPicker, MotionImportState};
 use crate::plan_state::{self, PlanLibraryResource};
 use crate::screens::exercise_detail::ExerciseDetailState;
 use crate::screens::{self, SettingsSection};
@@ -20,7 +21,7 @@ pub fn run() {
     let store_path = store.path().display().to_string();
     let outcome = store.load();
     let mut app_session = AppSession::from_snapshot(outcome.session.clone());
-    let initial_screen = std::env::var("RAIDEN_START_SCREEN")
+    let mut initial_screen = std::env::var("RAIDEN_START_SCREEN")
         .ok()
         .and_then(|value| match value.as_str() {
             // Developer switch used by the acceptance record and manual QA;
@@ -118,7 +119,7 @@ pub fn run() {
         app_session.remember_last_exercise(record.exercise_id());
     }
     let plan_library = plan_state::load_plans(&store);
-    let custom_exercises = CustomExercises::load_default();
+    let mut custom_exercises = CustomExercises::load_default();
     if !custom_exercises.warnings().is_empty() {
         for warning in custom_exercises.warnings() {
             warn!("{warning}");
@@ -151,6 +152,57 @@ pub fn run() {
         info!("启动动作已指定：{}", custom_exercises.name_zh(id));
     }
 
+    // Developer acceptance switch: run the exact external `.rmotion` import
+    // validation and preview/save path without opening the native dialog. The
+    // safety gate still applies before any preview navigation.
+    let mut motion_import = MotionImportState::default();
+    if app_session.can_start_workout()
+        && let Ok(path_value) = std::env::var("RAIDEN_START_RMOTION_IMPORT")
+        && !path_value.trim().is_empty()
+    {
+        let path = std::path::PathBuf::from(path_value.trim());
+        match motion_import.open_file(&path) {
+            Ok(()) => {
+                if let Ok(name) = std::env::var("RAIDEN_IMPORT_NAME")
+                    && !name.trim().is_empty()
+                {
+                    motion_import.set_name(name.trim());
+                }
+                if let Ok(sets) = std::env::var("RAIDEN_IMPORT_SETS")
+                    && let Ok(parsed) = sets.trim().parse::<u8>()
+                {
+                    motion_import.set_sets(parsed);
+                }
+                if let Ok(reps) = std::env::var("RAIDEN_IMPORT_REPS")
+                    && let Ok(parsed) = reps.trim().parse::<u8>()
+                {
+                    motion_import.set_reps(parsed);
+                }
+                if std::env::var("RAIDEN_IMPORT_MIRROR").is_ok_and(|value| value.trim() == "1") {
+                    motion_import.set_mirrored(true);
+                }
+                let auto_save =
+                    std::env::var("RAIDEN_IMPORT_AUTO_SAVE").is_ok_and(|value| value.trim() == "1");
+                if auto_save {
+                    let timestamp = chrono::Local::now().timestamp();
+                    match motion_import.save_draft(&mut custom_exercises, timestamp) {
+                        Ok(id) => {
+                            info!("已导入并保存本地自定义动作：{}", id.as_str());
+                            detail_state.select(id);
+                            initial_screen = screens::Screen::ExerciseDetail;
+                        }
+                        Err(error) => warn!("自动保存导入动作未完成：{error}"),
+                    }
+                } else {
+                    detail_state.begin_import_preview();
+                    initial_screen = screens::Screen::ExerciseDetail;
+                    info!("已进入外部动作导入预览，等待确认保存");
+                }
+            }
+            Err(error) => warn!("{error}"),
+        }
+    }
+
     app.insert_resource(ClearColor(theme::BACKGROUND))
         .insert_resource(SessionStoreResource(store))
         .insert_resource(app_session)
@@ -158,6 +210,8 @@ pub fn run() {
         .insert_resource(PlanLibraryResource(plan_library))
         .insert_resource(custom_exercises)
         .insert_resource(detail_state)
+        .insert_resource(motion_import)
+        .insert_resource(MotionImportPicker::default())
         .insert_resource(SummaryState::default())
         .insert_resource(initial_save_status)
         .insert_resource(initial_settings_section)

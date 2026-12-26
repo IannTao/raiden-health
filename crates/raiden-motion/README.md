@@ -27,3 +27,12 @@
 - `keyframes`：非空且至少 2 帧；每帧含 `rotations`（17 块核心骨名称到 `[x, y, z, w]` 单位四元数的映射）、`hip_drop`、`root_xz`。
 - 首尾关键帧在循环混合后一致，`cycle_seconds = (keyframe_count - 1) / fps`。
 - 加载时版本不匹配、空关键帧、非法 fps、缺核心骨、未知骨、非单位/非有限四元数、时序不匹配或模板损坏均返回明确中文错误。
+
+## 轻量命令行工具
+
+`raiden-motion-cli` 复用本 crate 的完整管线，供外部离线导出脚本调用：
+
+- `cargo run -p raiden-motion --bin raiden-motion-cli -- solve --input <关节点输入.json> --output <动作.rmotion>`：输入符合本 crate `Pose3dSequence` 的 COCO-17 / H36M-17 帧 JSON（可选 `options.crop` / `options.cycle` / `options.metadata`），输出含 `KinematicTemplate` 的 `.rmotion`。
+- `cargo run -p raiden-motion --bin raiden-motion-cli -- validate --input <动作.rmotion> --max-seam-deg 3`：严格解析并输出关键帧数、模板驱动数、有限性与循环接缝角度。
+
+外部 GVHMR / RTMPose3D 导出到 `.rmotion` 的完整用法、坐标与许可边界见 [`tools/motion-export/README.md`](../../tools/motion-export/README.md)。

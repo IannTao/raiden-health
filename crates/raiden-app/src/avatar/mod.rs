@@ -33,7 +33,9 @@ use raiden_avatar::{
     AvatarLoadOutcome, AvatarLoadStatus, AvatarLoader, GlbAvatarLoader, SkeletonProfile,
 };
 
+use crate::avatar::pose::ClipPoseTrack;
 use crate::custom_exercises::CustomExercises;
+use crate::motion_import::MotionImportState;
 use crate::screens::exercise_detail::ExerciseDetailState;
 use crate::screens::{Screen, in_3d_stage};
 use crate::session::{self, AppSession, SaveStatus, SessionStoreResource};
@@ -506,11 +508,18 @@ fn reset_demo_clock(
 fn reset_detail_clock(
     detail: Res<ExerciseDetailState>,
     custom: Res<CustomExercises>,
+    import: Res<MotionImportState>,
     mut timeline: ResMut<DemoClock>,
 ) {
-    let duration = custom
-        .clip(detail.exercise)
-        .map_or_else(|| cycle_seconds(detail.exercise), |clip| clip.cycle_seconds);
+    let duration = if detail.previewing_import
+        && let Some(draft) = import.draft()
+    {
+        draft.clip.cycle_seconds
+    } else {
+        custom
+            .clip(detail.exercise)
+            .map_or_else(|| cycle_seconds(detail.exercise), |clip| clip.cycle_seconds)
+    };
     let mut next = DemoTimeline::new(duration);
     next.set_rate(timeline.0.rate());
     timeline.0 = next;
@@ -923,6 +932,7 @@ fn animate_rig(
     detail: Res<ExerciseDetailState>,
     workout: Res<WorkoutState>,
     custom: Res<CustomExercises>,
+    import: Res<MotionImportState>,
     mut transforms: Query<&mut Transform>,
 ) {
     if rig.bound_count() == 0 {
@@ -936,7 +946,17 @@ fn animate_rig(
     };
     let playing = timeline.0.is_playing();
     let dt = time.delta_secs() * timeline.0.rate();
-    if let Some(track) = custom.clip_track(exercise) {
+    let preview_track = if *screen.get() == Screen::ExerciseDetail
+        && detail.previewing_import
+        && let Some(draft) = import.draft()
+    {
+        Some(ClipPoseTrack::from_clip(draft.clip.clone()).with_mirrored(draft.mirrored))
+    } else {
+        None
+    };
+    if let Some(track) = preview_track {
+        rig.animate_track(&track, timeline.0.elapsed(), dt, playing, &mut transforms);
+    } else if let Some(track) = custom.clip_track(exercise) {
         rig.animate_track(&track, timeline.0.elapsed(), dt, playing, &mut transforms);
     } else {
         rig.animate_for(exercise, timeline.0.elapsed(), dt, playing, &mut transforms);
