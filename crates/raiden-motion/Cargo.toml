@@ -1,0 +1,16 @@
+[package]
+name = "raiden-motion"
+description = "Pure-Rust 3D pose filtering, single-cycle segmentation, canonical humanoid solving and versioned .rmotion clips"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[dependencies]
+glam = { workspace = true }
+raiden-avatar = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+
+[lints]
+workspace = true

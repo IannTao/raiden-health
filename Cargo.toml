@@ -12,6 +12,7 @@ members = [
     "crates/raiden-history",
     "crates/raiden-plan",
     "crates/raiden-flow",
+    "crates/raiden-motion",
     "crates/raiden-app",
 ]
 
@@ -60,6 +61,7 @@ raiden-cue = { path = "crates/raiden-cue" }
 raiden-history = { path = "crates/raiden-history" }
 raiden-plan = { path = "crates/raiden-plan" }
 raiden-flow = { path = "crates/raiden-flow" }
+raiden-motion = { path = "crates/raiden-motion" }
 bevy_hoyo_npr = { git = "https://github.com/Hoyo-Dev/bevy-hoyo-npr", branch = "main" }
 chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
 sherpa-onnx = "2.0.3"
