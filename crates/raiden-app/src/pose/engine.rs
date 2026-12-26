@@ -1,8 +1,10 @@
 //! Offline ONNX Runtime pose inference.
 //!
 //! The bundled model is RTMPose-s (COCO-17, 256×192, Apache-2.0). This module
-//! owns the only ONNX Runtime session in the application. It runs on the
-//! inference worker thread; the Bevy render thread never calls into it.
+//! owns the live-camera ONNX Runtime session in the application. It runs on the
+//! inference worker thread; the Bevy render thread never calls into it. The
+//! process-wide ONNX Runtime environment and DLL lookup are shared with the
+//! offline video extractor via `raiden-motion-extract::ort_runtime`.
 //!
 //! Verified against `ort 2.0.0-rc.15` (2026-12-07): `ort::init().build()`,
 //! `Session::builder(&environment)`, `Tensor::from_array((shape, data))`,
@@ -10,10 +12,10 @@
 //! `Value::try_extract_tensor::<f32>() -> (&Shape, &[f32])`.
 
 use std::path::{Path, PathBuf};
-use std::sync::{Mutex, OnceLock};
 
 use ort::session::Session;
 use ort::value::Tensor;
+use raiden_motion_extract::ort_runtime::shared_environment;
 use raiden_pose::{Pose, decode_simcc, unletterbox};
 
 /// Bundled model relative to the repository/install root.
@@ -60,30 +62,7 @@ pub fn default_model_path() -> Option<PathBuf> {
 /// symbols in the same process. `ort`'s build script copies the DLL next to the
 /// executable (or one level up for examples).
 pub fn runtime_library_path() -> Option<PathBuf> {
-    if let Some(path) = std::env::var_os("RAIDEN_ORT_DYLIB") {
-        let path = PathBuf::from(path);
-        if path.is_file() {
-            return Some(path);
-        }
-    }
-    let mut candidates = vec![
-        PathBuf::from("onnxruntime.dll"),
-        PathBuf::from("assets/runtime/onnxruntime.dll"),
-        Path::new(env!("CARGO_MANIFEST_DIR")).join("../../assets/runtime/onnxruntime.dll"),
-    ];
-    if let Ok(executable) = std::env::current_exe()
-        && let Some(directory) = executable.parent()
-    {
-        candidates.push(directory.join("onnxruntime.dll"));
-        candidates.push(directory.join("runtime").join("onnxruntime.dll"));
-        candidates.push(directory.join("assets/runtime/onnxruntime.dll"));
-        if let Some(parent) = directory.parent() {
-            candidates.push(parent.join("onnxruntime.dll"));
-            candidates.push(parent.join("runtime").join("onnxruntime.dll"));
-            candidates.push(parent.join("assets/runtime/onnxruntime.dll"));
-        }
-    }
-    candidates.into_iter().find(|path| path.is_file())
+    raiden_motion_extract::ort_runtime::runtime_library_path()
 }
 
 /// Distortion-free letterbox mapping used to undo model coordinates.
@@ -94,50 +73,6 @@ pub struct Letterbox {
     pub content_height: f32,
     pub offset_x: f32,
     pub offset_y: f32,
-}
-
-/// Process-wide ONNX Runtime environment.
-///
-/// `ort` allows exactly one environment per process, and its global slot is
-/// never cleared even after every [`Environment`] handle is dropped. The pose
-/// worker is stopped and restarted whenever the camera is retried or a second
-/// workout starts, so creating a new environment per thread would make the
-/// second load fail with「only one environment is allowed per process」.
-/// Keeping the one environment alive for the whole process lets the worker
-/// rebuild its session without touching the runtime setup.
-static ENVIRONMENT: OnceLock<ort::environment::Environment> = OnceLock::new();
-static ENVIRONMENT_INIT: Mutex<()> = Mutex::new(());
-
-fn shared_environment() -> Result<ort::environment::Environment, String> {
-    if let Some(environment) = ENVIRONMENT.get() {
-        return Ok(environment.clone());
-    }
-    let _guard = ENVIRONMENT_INIT
-        .lock()
-        .unwrap_or_else(|poison| poison.into_inner());
-    if let Some(environment) = ENVIRONMENT.get() {
-        return Ok(environment.clone());
-    }
-    let dynamic_library = runtime_library_path().ok_or_else(|| {
-        "未找到 onnxruntime.dll；请将 ONNX Runtime 运行时放在程序目录".to_string()
-    })?;
-    let environment = ort::init_from(&dynamic_library)
-        .map_err(|error| {
-            format!(
-                "加载 ONNX Runtime {} 失败：{error}",
-                dynamic_library.display()
-            )
-        })?
-        .with_name("raiden-pose")
-        .build()
-        .map_err(|error| format!("ONNX Runtime 初始化失败：{error}"))?;
-    if ENVIRONMENT.set(environment).is_err() {
-        return Err("ONNX Runtime 环境初始化失败：进程环境已被占用".to_string());
-    }
-    ENVIRONMENT
-        .get()
-        .cloned()
-        .ok_or_else(|| "ONNX Runtime 环境初始化失败：环境不可用".to_string())
 }
 
 /// RTMPose SimCC session.

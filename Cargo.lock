@@ -5193,6 +5193,7 @@ dependencies = [
  "raiden-exercise",
  "raiden-flow",
  "raiden-history",
+ "raiden-motion-extract",
  "raiden-plan",
  "raiden-pose",
  "raiden-squat",
@@ -5260,6 +5261,19 @@ dependencies = [
  "raiden-avatar",
  "serde",
  "serde_json",
+]
+
+[[package]]
+name = "raiden-motion-extract"
+version = "0.1.0"
+dependencies = [
+ "crossbeam-channel",
+ "glam",
+ "ort",
+ "raiden-motion",
+ "raiden-pose",
+ "tempfile",
+ "windows 0.62.2",
 ]
 
 [[package]]
