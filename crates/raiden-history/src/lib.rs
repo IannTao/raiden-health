@@ -635,7 +635,14 @@ impl TrainingHistory {
     /// newest [`TREND_WINDOW_SESSIONS`] `assessed` records of `spec`'s
     /// exercise; `demo_only` and other exercises never enter them.
     pub fn summary(&self, spec: &ExerciseSpec) -> HistorySummary {
-        let trend = self.exercise_trend(spec);
+        self.summary_for(spec.id, spec)
+    }
+
+    /// Same totals as [`Self::summary`], with the trend series resolved by an
+    /// explicit exercise id (needed for custom exercises whose runtime
+    /// metadata template has no compile-time id).
+    pub fn summary_for(&self, exercise_id: ExerciseId, spec: &ExerciseSpec) -> HistorySummary {
+        let trend = self.exercise_trend_for(exercise_id, spec);
         HistorySummary {
             sessions: self.records.len(),
             completed_sets: self
@@ -656,12 +663,23 @@ impl TrainingHistory {
     /// series (ADR-0008): the history page can only compare one action with
     /// itself, and no-camera practices carry no posture metrics.
     pub fn exercise_trend(&self, spec: &ExerciseSpec) -> ExerciseTrend {
+        self.exercise_trend_for(spec.id, spec)
+    }
+
+    /// Trend series for an explicit exercise id with the metric metadata from
+    /// `spec`. Local custom actions use this so their `demo_only` practices
+    /// are counted against their real id even without a compile-time spec.
+    pub fn exercise_trend_for(
+        &self,
+        exercise_id: ExerciseId,
+        spec: &ExerciseSpec,
+    ) -> ExerciseTrend {
         let eligible: Vec<&TrainingRecord> = self
             .records
             .iter()
             .rev()
             .filter(|record| {
-                record.exercise_id() == spec.id && record.mode() == RecordMode::Assessed
+                record.exercise_id() == exercise_id && record.mode() == RecordMode::Assessed
             })
             .take(TREND_WINDOW_SESSIONS)
             .collect();
@@ -691,11 +709,11 @@ impl TrainingHistory {
             .records
             .iter()
             .filter(|record| {
-                record.exercise_id() == spec.id && record.mode() == RecordMode::DemoOnly
+                record.exercise_id() == exercise_id && record.mode() == RecordMode::DemoOnly
             })
             .count();
         ExerciseTrend {
-            exercise_id: spec.id,
+            exercise_id,
             assessed_sessions: points.len(),
             demo_only_sessions,
             points,

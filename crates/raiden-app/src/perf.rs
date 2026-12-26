@@ -34,7 +34,11 @@ fn log_performance(
 ) {
     if !matches!(
         screen.get(),
-        Screen::Demonstration | Screen::StationCheck | Screen::WorkoutPreview | Screen::Rest
+        Screen::ExerciseDetail
+            | Screen::Demonstration
+            | Screen::StationCheck
+            | Screen::WorkoutPreview
+            | Screen::Rest
     ) {
         *accumulator = 0.0;
         return;
@@ -56,6 +60,7 @@ fn log_performance(
         .unwrap_or_else(|| "—".to_string());
     let screen_state = *screen.get();
     let screen = match screen_state {
+        Screen::ExerciseDetail => "动作详情",
         Screen::Demonstration => "示范",
         Screen::StationCheck => "站位",
         Screen::WorkoutPreview => "跟练",
@@ -63,8 +68,10 @@ fn log_performance(
         _ => "其他",
     };
     let spring_suffix = if spring.joint_count > 0
-        && matches!(screen_state, Screen::Demonstration | Screen::WorkoutPreview)
-    {
+        && matches!(
+            screen_state,
+            Screen::ExerciseDetail | Screen::Demonstration | Screen::WorkoutPreview
+        ) {
         format!(
             " · 弹簧骨 {:.2} ms / {} 关节（{} 条链）",
             spring.smoothed_update_ms, spring.joint_count, spring.chain_count

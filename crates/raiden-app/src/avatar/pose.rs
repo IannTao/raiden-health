@@ -14,8 +14,9 @@
 //! the rig or the screens.
 
 use bevy::prelude::Quat;
-use raiden_avatar::BoneRole;
+use raiden_avatar::{BoneRole, CORE_BONES};
 use raiden_exercise::ExerciseId;
+use raiden_motion::clip::{MotionClip, MotionKeyframe};
 
 use crate::avatar::demo::cycle_seconds;
 
@@ -373,6 +374,139 @@ impl PoseTrack for ProceduralPoseTrack {
         let raw = 0.5 - 0.5 * (std::f32::consts::TAU * phase).cos();
         let progress = raw * raw * (3.0 - 2.0 * raw);
         pose_at_progress(self.exercise, progress)
+    }
+}
+
+/// Converts one sampled `.rmotion` keyframe into canonical humanoid pose.
+///
+/// The clip stores the 17 core bones plus root `hip_drop`; optional clavicles,
+/// fingers and toes keep their identity/relaxed defaults so the existing
+/// retargeting pipeline and #87 spring-bone system work without changes.
+fn pose_from_motion_keyframe(keyframe: &MotionKeyframe) -> CanonicalPose {
+    let mut pose = CanonicalPose::rest();
+    pose.hip_drop = if keyframe.hip_drop.is_finite() {
+        keyframe.hip_drop
+    } else {
+        0.0
+    };
+    for role in CORE_BONES {
+        pose.rotations[role_index(role)] = normalize_or_identity(keyframe.rotation(role));
+    }
+    pose
+}
+
+/// Keyframe-clip pose track for local custom exercises (`.rmotion`).
+///
+/// Sampling is continuous: elapsed time is scaled by the playback rate, wrapped
+/// seamlessly around `cycle_seconds`, interpolated with shortest-arc quaternion
+/// `slerp`, and optionally mirrored left/right across the sagittal plane. The
+/// same [`PoseTrack`] trait drives the 3D detail page, full-screen opening
+/// demonstration, live companion window and spring-bone overlays, so no screen
+/// or rig needs a separate animation path.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ClipPoseTrack {
+    clip: MotionClip,
+    playback_rate: f32,
+    mirrored: bool,
+}
+
+impl ClipPoseTrack {
+    /// Builds a 1x, unmirrored track from a validated clip.
+    pub fn new(clip: MotionClip) -> Self {
+        Self {
+            clip,
+            playback_rate: 1.0,
+            mirrored: false,
+        }
+    }
+
+    /// Alias matching the other track constructors.
+    pub fn from_clip(clip: MotionClip) -> Self {
+        Self::new(clip)
+    }
+
+    /// Sets the playback speed (`1.0` normal, `0.75` slow motion, any finite
+    /// positive rate works). Invalid or non-positive values fall back to 1x.
+    pub fn with_playback_rate(mut self, rate: f32) -> Self {
+        self.set_playback_rate(rate);
+        self
+    }
+
+    /// Chooses left/right mirroring. Mirrored samples map every left role to
+    /// its right counterpart with the sagittal reflection applied.
+    pub fn with_mirrored(mut self, mirrored: bool) -> Self {
+        self.mirrored = mirrored;
+        self
+    }
+
+    /// Updates the playback speed. Invalid or non-positive values fall back to
+    /// 1x so sampling can never freeze or produce NaN.
+    pub fn set_playback_rate(&mut self, rate: f32) {
+        self.playback_rate = if rate.is_finite() && rate > 0.0 {
+            rate
+        } else {
+            1.0
+        };
+    }
+
+    /// Current playback speed.
+    #[allow(
+        dead_code,
+        reason = "preview controls read playback rate through the ClipPoseTrack API"
+    )]
+    pub fn playback_rate(&self) -> f32 {
+        self.playback_rate
+    }
+
+    /// Toggles left/right mirroring at runtime (preview switch).
+    #[allow(
+        dead_code,
+        reason = "preview mirror switch toggles the track before the import UI lands"
+    )]
+    pub fn set_mirrored(&mut self, mirrored: bool) {
+        self.mirrored = mirrored;
+    }
+
+    /// Whether left/right mirroring is currently on.
+    #[allow(
+        dead_code,
+        reason = "preview mirror switch reads the current track state"
+    )]
+    pub fn is_mirrored(&self) -> bool {
+        self.mirrored
+    }
+
+    /// Length of one loop cycle in seconds.
+    pub fn cycle_seconds(&self) -> f32 {
+        self.clip.cycle_seconds
+    }
+
+    /// The underlying validated clip.
+    #[allow(dead_code, reason = "clip accessor for preview and motion tests")]
+    pub fn clip(&self) -> &MotionClip {
+        &self.clip
+    }
+
+    /// Samples the raw (pre-canonical) keyframe at `elapsed` wall-clock
+    /// seconds, applying playback speed, looping and mirroring.
+    pub fn sample_keyframe(&self, elapsed: f32) -> MotionKeyframe {
+        let scaled = if elapsed.is_finite() {
+            elapsed * self.playback_rate
+        } else {
+            0.0
+        };
+        let keyframe = self.clip.sample(scaled);
+        if self.mirrored {
+            keyframe.mirrored()
+        } else {
+            keyframe
+        }
+    }
+}
+
+impl PoseTrack for ClipPoseTrack {
+    fn sample(&self, elapsed: f32) -> CanonicalPose {
+        pose_from_motion_keyframe(&self.sample_keyframe(elapsed))
     }
 }
 
@@ -871,5 +1005,179 @@ mod tests {
             "rear toe is visibly folded, not stiff: {}",
             toe.to_scaled_axis().x
         );
+    }
+
+    fn test_clip() -> MotionClip {
+        use raiden_motion::geometry::core_index;
+
+        let mut left_arm = MotionKeyframe::rest();
+        left_arm.rotations[core_index(BoneRole::LeftForeArm)] = Quat::from_rotation_x(0.8);
+        left_arm.hip_drop = 0.12;
+        let mut right_leg = MotionKeyframe::rest();
+        right_leg.rotations[core_index(BoneRole::RightThigh)] = Quat::from_rotation_z(-0.4);
+        right_leg.rotations[core_index(BoneRole::RightShin)] = Quat::from_rotation_x(0.9);
+        let mut end = MotionKeyframe::rest();
+        end.rotations[core_index(BoneRole::LeftForeArm)] = Quat::from_rotation_x(0.2);
+        end.hip_drop = 0.04;
+        MotionClip::new(
+            10.0,
+            0.4,
+            std::collections::BTreeMap::new(),
+            vec![
+                MotionKeyframe::rest(),
+                left_arm,
+                right_leg,
+                end,
+                MotionKeyframe::rest(),
+            ],
+        )
+        .expect("valid 4-interval clip")
+    }
+
+    #[test]
+    fn clip_track_interpolates_continuously_with_slerp() {
+        use raiden_motion::geometry::{core_index, rotation_angle_between};
+
+        let clip = MotionClip::new(
+            10.0,
+            0.2,
+            std::collections::BTreeMap::new(),
+            vec![
+                MotionKeyframe::rest(),
+                {
+                    let mut frame = MotionKeyframe::rest();
+                    frame.rotations[core_index(BoneRole::LeftForeArm)] =
+                        Quat::from_rotation_x(std::f32::consts::FRAC_PI_2);
+                    frame
+                },
+                MotionKeyframe::rest(),
+            ],
+        )
+        .expect("valid clip");
+        let track = ClipPoseTrack::from_clip(clip);
+        let start = track.sample(0.0);
+        let mid = track.sample(0.05);
+        let peak = track.sample(0.1);
+        assert_eq!(start.rotation(BoneRole::LeftForeArm), Quat::IDENTITY);
+        assert!(
+            (rotation_angle_between(
+                peak.rotation(BoneRole::LeftForeArm),
+                Quat::from_rotation_x(std::f32::consts::FRAC_PI_2)
+            )) < 1e-4
+        );
+        let quarter = rotation_angle_between(mid.rotation(BoneRole::LeftForeArm), Quat::IDENTITY);
+        assert!(
+            (quarter - std::f32::consts::FRAC_PI_4).abs() < 1e-3,
+            "halfway slerp must be 45 degrees, got {quarter}"
+        );
+        assert!(mid.is_numerically_valid());
+        // Second half returns continuously to identity.
+        let later = track.sample(0.15);
+        let late_angle =
+            rotation_angle_between(later.rotation(BoneRole::LeftForeArm), Quat::IDENTITY);
+        assert!((late_angle - std::f32::consts::FRAC_PI_4).abs() < 1e-3);
+    }
+
+    #[test]
+    fn clip_track_loops_seamlessly_and_wraps_negative_time() {
+        fn assert_close(left: CanonicalPose, right: CanonicalPose) {
+            assert!((left.hip_drop - right.hip_drop).abs() < 1e-5);
+            for role in CORE_BONES {
+                let a = left.rotation(role);
+                let b = right.rotation(role);
+                assert!(
+                    a.dot(b).abs() > 0.99999,
+                    "role {role:?} differs across the loop: {a:?} vs {b:?}"
+                );
+            }
+        }
+
+        let track = ClipPoseTrack::from_clip(test_clip());
+        let cycle = track.cycle_seconds();
+        assert!((cycle - 0.4).abs() < 1e-5);
+        let start = track.sample(0.0);
+        let end = track.sample(cycle);
+        assert_close(start, end);
+        for phase in [0.03_f32, 0.11, 0.25] {
+            let base = track.sample(phase);
+            assert_close(base, track.sample(phase + cycle));
+            assert_close(base, track.sample(phase + cycle * 4.0));
+            assert_close(base, track.sample(phase - cycle));
+        }
+        assert_close(track.sample(cycle - 0.02), track.sample(-0.02));
+        assert!(track.sample(f32::NAN).is_numerically_valid());
+        assert!(track.sample(f32::INFINITY).is_numerically_valid());
+    }
+
+    #[test]
+    fn clip_track_supports_slow_motion_and_arbitrary_playback_rates() {
+        let clip = test_clip();
+        let base = ClipPoseTrack::from_clip(clip.clone());
+        let slow = ClipPoseTrack::from_clip(clip.clone()).with_playback_rate(0.75);
+        assert!((slow.playback_rate() - 0.75).abs() < f32::EPSILON);
+        for elapsed in [0.02_f32, 0.1, 0.27] {
+            assert_eq!(slow.sample(elapsed), base.sample(elapsed * 0.75));
+        }
+        let fast = ClipPoseTrack::from_clip(clip.clone()).with_playback_rate(2.0);
+        assert_eq!(fast.sample(0.05), base.sample(0.1));
+        let mut track = ClipPoseTrack::from_clip(clip);
+        track.set_playback_rate(-1.0);
+        assert_eq!(track.playback_rate(), 1.0);
+        track.set_playback_rate(f32::NAN);
+        assert_eq!(track.playback_rate(), 1.0);
+        track.set_playback_rate(1.25);
+        assert_eq!(track.playback_rate(), 1.25);
+    }
+
+    #[test]
+    fn clip_track_mirroring_maps_every_left_role_to_its_right_counterpart() {
+        use raiden_motion::geometry::{mirror_role, mirror_rotation};
+
+        let clip = test_clip();
+        let base = ClipPoseTrack::from_clip(clip.clone());
+        let mirrored = ClipPoseTrack::from_clip(clip.clone()).with_mirrored(true);
+        for elapsed in [0.0_f32, 0.05, 0.12, 0.21, 0.37] {
+            let normal = base.sample(elapsed);
+            let reflected = mirrored.sample(elapsed);
+            assert!(reflected.is_numerically_valid());
+            for role in CORE_BONES {
+                let source = mirror_role(role);
+                let expected = mirror_rotation(normal.rotation(source));
+                let actual = reflected.rotation(role);
+                let dot = expected.dot(actual).abs();
+                assert!(
+                    dot > 0.9999,
+                    "at {elapsed}s role {role:?} expected mirror of {source:?}, dot={dot}"
+                );
+            }
+            assert_eq!(reflected.hip_drop, normal.hip_drop);
+            assert_eq!(reflected.rotation(BoneRole::LeftShoulder), Quat::IDENTITY);
+            assert_eq!(reflected.rotation(BoneRole::RightToe), Quat::IDENTITY);
+        }
+        // Runtime toggle matches a freshly mirrored track.
+        let mut toggled = ClipPoseTrack::from_clip(clip);
+        toggled.set_mirrored(true);
+        assert!(toggled.is_mirrored());
+        assert_eq!(toggled.sample(0.12), mirrored.sample(0.12));
+        toggled.set_mirrored(false);
+        assert_eq!(toggled.sample(0.12), base.sample(0.12));
+    }
+
+    #[test]
+    fn clip_track_keeps_core_rotations_and_root_drop_from_keyframes() {
+        let clip = test_clip();
+        let track = ClipPoseTrack::from_clip(clip.clone());
+        let sampled = track.sample(0.1);
+        let keyframe = clip.sample(0.1);
+        assert!(sampled.is_numerically_valid());
+        assert!((sampled.hip_drop - keyframe.hip_drop).abs() < 1e-6);
+        for role in CORE_BONES {
+            let expected = keyframe.rotation(role);
+            let actual = sampled.rotation(role);
+            assert!(expected.dot(actual).abs() > 0.9999, "{role:?}");
+        }
+        assert_eq!(sampled.left_grip, 0.0);
+        assert_eq!(sampled.right_grip, 0.0);
+        assert_eq!(sampled.rotation(BoneRole::LeftShoulder), Quat::IDENTITY);
     }
 }

@@ -6,8 +6,10 @@ use raiden_store::{LoadStatus, SessionStore};
 
 use crate::avatar::npr::{GLOBAL_AMBIENT_BRIGHTNESS, GLOBAL_AMBIENT_COLOR};
 use crate::avatar::{AvatarAssetCache, AvatarPlugin, AvatarState};
+use crate::custom_exercises::CustomExercises;
 use crate::history::{self, SummaryState, TrainingHistoryResource};
 use crate::plan_state::{self, PlanLibraryResource};
+use crate::screens::exercise_detail::ExerciseDetailState;
 use crate::screens::{self, SettingsSection};
 use crate::session::{self, AppSession, ConfigNotice, SaveStatus, SessionStoreResource};
 use crate::{font, perf, theme, ui, voice};
@@ -116,12 +118,46 @@ pub fn run() {
         app_session.remember_last_exercise(record.exercise_id());
     }
     let plan_library = plan_state::load_plans(&store);
+    let custom_exercises = CustomExercises::load_default();
+    if !custom_exercises.warnings().is_empty() {
+        for warning in custom_exercises.warnings() {
+            warn!("{warning}");
+        }
+    } else if !custom_exercises.list().is_empty() {
+        info!(
+            "已加载 {} 个本地自定义动作：{}",
+            custom_exercises.list().len(),
+            custom_exercises
+                .list()
+                .iter()
+                .map(|loaded| loaded.metadata.name_zh.as_str())
+                .collect::<Vec<_>>()
+                .join("、")
+        );
+    }
+    // Developer acceptance switch: preselect one exercise (for example a
+    // local `custom:demo_move`) so automated smoke runs can open the 3D
+    // detail / demonstration / companion screens without mouse input.
+    let mut detail_state = ExerciseDetailState::default();
+    if let Ok(value) = std::env::var("RAIDEN_START_EXERCISE")
+        && let Some(id) = raiden_exercise::ExerciseId::parse(value.trim())
+    {
+        app_session.select_exercise_defaults(
+            id,
+            custom_exercises.default_sets(id),
+            custom_exercises.default_reps(id),
+        );
+        detail_state.select(id);
+        info!("启动动作已指定：{}", custom_exercises.name_zh(id));
+    }
 
     app.insert_resource(ClearColor(theme::BACKGROUND))
         .insert_resource(SessionStoreResource(store))
         .insert_resource(app_session)
         .insert_resource(TrainingHistoryResource(training_history))
         .insert_resource(PlanLibraryResource(plan_library))
+        .insert_resource(custom_exercises)
+        .insert_resource(detail_state)
         .insert_resource(SummaryState::default())
         .insert_resource(initial_save_status)
         .insert_resource(initial_settings_section)

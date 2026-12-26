@@ -141,6 +141,10 @@ impl HistoryFilter {
     }
 
     /// Human-readable description of this filter.
+    #[allow(
+        dead_code,
+        reason = "pure filter label kept for built-in-only callers and view tests"
+    )]
     pub fn label_zh(&self) -> String {
         filter_label(self)
     }
@@ -163,10 +167,19 @@ impl HistoryFilter {
 }
 
 /// Human-readable description of the active filter, shown above the summary.
+#[allow(
+    dead_code,
+    reason = "pure built-in-only filter label retained for history_view tests"
+)]
 pub fn filter_label(filter: &HistoryFilter) -> String {
+    filter_label_with(filter, |exercise| exercise.spec().name_zh.to_string())
+}
+
+/// Filter description with resolved display names for local custom actions.
+pub fn filter_label_with(filter: &HistoryFilter, name_of: impl Fn(ExerciseId) -> String) -> String {
     let exercise = filter
         .exercise
-        .map_or("全部动作", |exercise| exercise.spec().name_zh);
+        .map_or_else(|| "全部动作".to_string(), name_of);
     match filter.day {
         Some(day) => format!("{} · {exercise}", day.format("%Y-%m-%d")),
         None => format!("{} · {exercise}", filter.range.label_zh()),
@@ -807,7 +820,7 @@ pub struct RecordSetView {
 #[derive(Debug, Clone, PartialEq)]
 pub struct RecordDetailView {
     /// Exercise display name.
-    pub exercise_name: &'static str,
+    pub exercise_name: String,
     /// Whether the practice ran with pose assessment.
     pub has_metrics: bool,
     /// Per-set rows, oldest set first.
@@ -824,7 +837,17 @@ pub struct RecordDetailView {
 /// from the record's own `ExerciseSpec`, so the panel never compares across
 /// exercises; `demo_only` records get counts and a mode explanation instead of
 /// invented posture values.
+#[allow(
+    dead_code,
+    reason = "pure drill-down entry point retained for built-in-only view tests"
+)]
 pub fn record_detail(record: &TrainingRecord) -> RecordDetailView {
+    let name = record.exercise_id().spec().name_zh.to_string();
+    record_detail_for(record, name)
+}
+
+/// Same drill-down with a caller-resolved display name (local custom actions).
+pub fn record_detail_for(record: &TrainingRecord, exercise_name: String) -> RecordDetailView {
     let spec = record.exercise_id().spec();
     let has_metrics = record.mode() == RecordMode::Assessed;
     let sets = record
@@ -882,7 +905,7 @@ pub fn record_detail(record: &TrainingRecord) -> RecordDetailView {
         )
     };
     RecordDetailView {
-        exercise_name: spec.name_zh,
+        exercise_name,
         has_metrics,
         sets,
         metric_trend_lines,
@@ -1686,6 +1709,58 @@ mod tests {
         assert_eq!(format_timestamp(timestamp, offset()), "2026-12-10 09:05");
         assert_eq!(feel_label(None), "未标记体感");
         assert_eq!(feel_label(Some(Feel::Hard)), "略吃力");
+    }
+
+    #[test]
+    fn custom_names_flow_through_the_filter_and_record_detail() {
+        let id = ExerciseId::custom("demo_move").unwrap();
+        let custom_record = record(
+            1,
+            "2026-12-10",
+            9,
+            id,
+            RecordMode::DemoOnly,
+            3,
+            2,
+            12,
+            None,
+            300,
+        );
+        let detail = record_detail_for(&custom_record, "我的示范动作".to_string());
+        assert_eq!(detail.exercise_name, "我的示范动作");
+        assert!(!detail.has_metrics);
+        assert!(detail.demo_note.is_some());
+        assert!(detail.sets.iter().all(|set| !set.has_metrics));
+        let filter = HistoryFilter {
+            range: TimeRange::Last30,
+            exercise: Some(id),
+            day: None,
+        };
+        let label = filter_label_with(&filter, |exercise| {
+            if exercise == id {
+                "我的示范动作".to_string()
+            } else {
+                exercise.spec().name_zh.to_string()
+            }
+        });
+        assert!(label.contains("我的示范动作"), "{label}");
+        // The built-in-only helpers remain unchanged.
+        let builtin_record = record(
+            2,
+            "2026-12-10",
+            10,
+            ExerciseId::GobletSquat,
+            RecordMode::Assessed,
+            3,
+            3,
+            10,
+            None,
+            300,
+        );
+        assert_eq!(
+            record_detail(&builtin_record).exercise_name,
+            "哑铃高脚杯深蹲"
+        );
     }
 
     #[test]

@@ -1117,13 +1117,19 @@ pub(crate) fn temporary_path_for(path: &Path) -> PathBuf {
     path.with_extension(format!("json.{}.tmp", std::process::id()))
 }
 
-fn default_session_path() -> PathBuf {
+pub(crate) fn default_session_path() -> PathBuf {
+    default_data_dir().join("session.json")
+}
+
+/// Application data directory (`%APPDATA%\raiden-health` on Windows, with a
+/// portable fallback used by both `session.json` and custom-exercises).
+pub(crate) fn default_data_dir() -> PathBuf {
     if cfg!(windows) {
         let root = std::env::var_os("APPDATA")
             .or_else(|| std::env::var_os("LOCALAPPDATA"))
             .map(PathBuf::from)
             .unwrap_or_else(|| PathBuf::from("."));
-        root.join("raiden-health").join("session.json")
+        root.join("raiden-health")
     } else {
         let root = std::env::var_os("XDG_DATA_HOME")
             .map(PathBuf::from)
@@ -1131,7 +1137,7 @@ fn default_session_path() -> PathBuf {
                 std::env::var_os("HOME").map(|home| PathBuf::from(home).join(".local/share"))
             })
             .unwrap_or_else(|| PathBuf::from("."));
-        root.join("raiden-health").join("session.json")
+        root.join("raiden-health")
     }
 }
 

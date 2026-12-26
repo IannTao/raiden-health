@@ -15,6 +15,7 @@ use crate::avatar::{
     DemoProgramState, DemoStatus, FpsMeter, OrbitCamera,
     demo::{DemoOutcome, DemoProgram, SLOW_MOTION_RATE},
 };
+use crate::custom_exercises::CustomExercises;
 use crate::screens::Screen;
 use crate::screens::fullscreen::DemoFullscreenState;
 use crate::session::AppSession;
@@ -111,6 +112,7 @@ pub fn plugin(app: &mut App) {
 fn setup(
     mut commands: Commands,
     session: Res<AppSession>,
+    custom: Res<CustomExercises>,
     state: Res<AvatarState>,
     program: Res<DemoProgramState>,
     launch: Res<WorkoutLaunch>,
@@ -154,11 +156,13 @@ fn setup(
             DespawnOnExit(Screen::Demonstration),
         ))
         .with_children(|root| {
+            let exercise = workout.exercise_id();
             root.spawn(top_bar(
                 &state,
                 active,
                 companion,
-                workout.exercise_id().spec().name_zh,
+                custom.name_zh(exercise),
+                exercise.is_custom(),
             ));
             root.spawn(bottom_bar());
         });
@@ -185,7 +189,8 @@ fn top_bar(
     state: &AvatarState,
     program: DemoProgram,
     companion: bool,
-    exercise_name: &'static str,
+    exercise_name: String,
+    custom_exercise: bool,
 ) -> impl Bundle {
     (
         Node {
@@ -235,6 +240,15 @@ fn top_bar(
                                 },
                                 13.0,
                                 theme::ACCENT,
+                            ),
+                            ui::text(
+                                if custom_exercise {
+                                    crate::exercise_catalog::CUSTOM_DEMO_ONLY_NOTICE
+                                } else {
+                                    ""
+                                },
+                                12.5,
+                                theme::TEXT_MUTED,
                             ),
                         ],
                     ),

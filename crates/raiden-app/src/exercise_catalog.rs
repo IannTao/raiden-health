@@ -10,6 +10,22 @@
 use raiden_exercise::{ExerciseId, ExerciseSpec};
 use raiden_history::TrainingHistory;
 
+use crate::custom_exercises::CustomExercises;
+
+/// Cross-cutting badge/copy for a locally imported custom action.
+pub const CUSTOM_TAG: &str = "自定义";
+/// Action-list delete label for a custom action.
+pub const CUSTOM_DELETE_LABEL: &str = "删除自定义动作";
+/// Confirmation copy after deleting a custom action.
+pub const CUSTOM_DELETED_NOTICE: &str =
+    "已删除这个自定义动作；本地训练记录和计划里的历史快照都会保留。";
+/// Confirmation prompt before deleting a custom action.
+pub const CUSTOM_DELETE_CONFIRM: &str =
+    "再点一次确认删除；只移除这个自定义动作的本机文件，不会删除训练记录。";
+/// Clear explanation shown wherever a custom action starts training.
+pub const CUSTOM_DEMO_ONLY_NOTICE: &str =
+    "自定义动作目前以无识别伴练模式运行：不使用摄像头计数，每完成一次手动点「完成一次」。";
+
 /// Copy shown on a card whose analyzer and 3D demonstration do not exist yet.
 /// Every V1 exercise is available after #41; the constant is kept for any
 /// future metadata-only registration.
@@ -38,6 +54,27 @@ impl ActionCard {
     }
 }
 
+/// One local custom-action card in the action list.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CustomActionCard {
+    /// Custom exercise id (`custom:<slug>`).
+    pub exercise: ExerciseId,
+    /// Chinese display name from `exercise.json`.
+    pub name_zh: String,
+    /// Short Chinese tips from `exercise.json`.
+    pub tips_zh: Vec<String>,
+    /// Default sets per session.
+    pub default_sets: u8,
+    /// Default target reps per set.
+    pub default_reps: u8,
+    /// Reference seconds per repetition.
+    pub tempo_seconds: u8,
+    /// Completed practices in local history (demo-only runs count).
+    pub completed_runs: usize,
+    /// Whether the library can start it now (always true once loaded).
+    pub trainable: bool,
+}
+
 /// The five V1 action cards, in registry order.
 pub fn action_cards(history: &TrainingHistory) -> Vec<ActionCard> {
     ExerciseId::ALL
@@ -48,6 +85,40 @@ pub fn action_cards(history: &TrainingHistory) -> Vec<ActionCard> {
             trainable: exercise.spec().has_analyzer,
         })
         .collect()
+}
+
+/// Local custom action cards in the library's stable (oldest first) order.
+pub fn custom_action_cards(
+    history: &TrainingHistory,
+    custom: &CustomExercises,
+) -> Vec<CustomActionCard> {
+    custom
+        .list()
+        .iter()
+        .map(|loaded| CustomActionCard {
+            exercise: loaded.metadata.id,
+            name_zh: loaded.metadata.name_zh.clone(),
+            tips_zh: loaded.metadata.tips_zh.clone(),
+            default_sets: loaded.metadata.default_sets,
+            default_reps: loaded.metadata.default_reps,
+            tempo_seconds: loaded.metadata.tempo_seconds,
+            completed_runs: history.completed_runs(loaded.metadata.id),
+            trainable: true,
+        })
+        .collect()
+}
+
+/// Short summary line for a custom card.
+pub fn custom_meta_label(card: &CustomActionCard) -> String {
+    format!(
+        "本地自定义动作 · 无识别伴练模式 · 参考节拍 {} 秒 / 次",
+        card.tempo_seconds
+    )
+}
+
+/// One line of custom defaults.
+pub fn custom_defaults_label(card: &CustomActionCard) -> String {
+    format!("默认 {} 组 × {} 次", card.default_sets, card.default_reps)
 }
 
 /// Muscle group plus equipment, e.g. `下肢 · 单只哑铃`.
@@ -199,6 +270,88 @@ mod tests {
             cards.iter().all(|card| card.trainable),
             "every V1 exercise must be trainable after #41"
         );
+    }
+
+    #[test]
+    fn custom_action_cards_carry_metadata_counts_and_demo_only_copy() {
+        use std::collections::BTreeMap;
+
+        use raiden_exercise::CustomExercise;
+        use raiden_motion::clip::{MotionClip, MotionKeyframe};
+
+        use crate::custom_exercises::CustomExercises;
+        use raiden_history::{RecordMode, SetMetrics, TrainingRecord};
+
+        let directory = tempfile::tempdir().unwrap();
+        let mut library = CustomExercises::load_at(directory.path().join("custom-exercises"));
+        let id = ExerciseId::custom("demo_move").unwrap();
+        let metadata = CustomExercise::new(
+            id,
+            "我的示范动作",
+            4,
+            15,
+            3,
+            ["先站稳", "慢慢完成"],
+            false,
+            1_700_000_000,
+        )
+        .unwrap();
+        let clip = MotionClip::new(
+            10.0,
+            0.2,
+            BTreeMap::new(),
+            vec![
+                MotionKeyframe::rest(),
+                MotionKeyframe::rest(),
+                MotionKeyframe::rest(),
+            ],
+        )
+        .unwrap();
+        library.save(&metadata, &clip).unwrap();
+        let history = TrainingHistory::from_records([TrainingRecord::new(
+            1,
+            1_000,
+            1_100,
+            id,
+            None,
+            RecordMode::DemoOnly,
+            1,
+            vec![SetMetrics {
+                target_reps: 15,
+                reps: 15,
+                values: [0.0; 3],
+                average_phase_seconds: [0.0; 2],
+            }],
+        )
+        .unwrap()]);
+        let cards = custom_action_cards(&history, &library);
+        assert_eq!(cards.len(), 1);
+        let card = &cards[0];
+        assert_eq!(card.exercise, id);
+        assert_eq!(card.name_zh, "我的示范动作");
+        assert_eq!(card.default_sets, 4);
+        assert_eq!(card.default_reps, 15);
+        assert_eq!(card.completed_runs, 1);
+        assert!(card.trainable);
+        assert!(custom_meta_label(card).contains("无识别伴练模式"));
+        assert!(custom_defaults_label(card).contains("4 组 × 15 次"));
+        // Built-in cards are unchanged by the presence of a custom action.
+        let builtin = action_cards(&TrainingHistory::new());
+        assert_eq!(builtin.len(), 5);
+        assert_eq!(builtin[0].exercise, ExerciseId::GobletSquat);
+        for banned in ["标准", "错误", "不达标", "诊断", "治疗", "处方", "评分"] {
+            for text in [
+                CUSTOM_TAG,
+                CUSTOM_DELETE_LABEL,
+                CUSTOM_DELETED_NOTICE,
+                CUSTOM_DELETE_CONFIRM,
+                CUSTOM_DEMO_ONLY_NOTICE,
+                &custom_meta_label(card),
+                &custom_defaults_label(card),
+            ] {
+                assert!(!text.contains(banned), "{text:?} contains {banned}");
+            }
+        }
     }
 
     #[test]

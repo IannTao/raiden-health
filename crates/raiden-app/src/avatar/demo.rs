@@ -43,6 +43,40 @@ pub const REVERSE_LUNGE_CYCLE_SECONDS: f32 = 4.0;
 /// [`raiden_exercise::ExerciseSpec::tempo_seconds`].
 pub const LATERAL_RAISE_CYCLE_SECONDS: f32 = 3.0;
 
+/// Generic opening lines for a locally imported custom action, kept in the
+/// same 36-second / 12-second rhythm as the built-in scripts. The clip itself
+/// loops inside the demonstration, so a custom action's own metadata tips are
+/// shown on the 3D detail page while these lines guide the 0.75x review.
+const CUSTOM_FULL_NARRATION: &[NarrationLine] = &[
+    NarrationLine {
+        at_seconds: 0.8,
+        text: "先跟着 3D 示范熟悉这个自定义动作的整体节奏。",
+    },
+    NarrationLine {
+        at_seconds: 8.8,
+        text: "留意示范里的身体姿态，把动作做稳、做充分。",
+    },
+    NarrationLine {
+        at_seconds: 16.8,
+        text: "可以随时暂停，也可以切到 0.75x 慢放细看。",
+    },
+    NarrationLine {
+        at_seconds: 24.8,
+        text: "准备好后跳过示范，就会开始本次无识别伴练。",
+    },
+];
+
+const CUSTOM_BRIEF_NARRATION: &[NarrationLine] = &[
+    NarrationLine {
+        at_seconds: 0.8,
+        text: "跟着 3D 示范熟悉这个自定义动作的节奏。",
+    },
+    NarrationLine {
+        at_seconds: 5.8,
+        text: "准备好后开始无识别伴练，按自己的节奏完成。",
+    },
+];
+
 /// Procedural demo / companion cycle length for an exercise.
 pub const fn cycle_seconds(exercise: ExerciseId) -> f32 {
     match exercise {
@@ -55,13 +89,15 @@ pub const fn cycle_seconds(exercise: ExerciseId) -> f32 {
 }
 
 /// Full opening script for an exercise. All five V1 exercises have their own
-/// script; the goblet squat remains the fallback.
+/// script; custom exercises use the generic custom script and the goblet squat
+/// remains the final fallback.
 pub const fn full_narration(exercise: ExerciseId) -> &'static [NarrationLine] {
     match exercise {
         ExerciseId::BicepsCurl => BICEPS_CURL_FULL_NARRATION,
         ExerciseId::StandingPress => STANDING_PRESS_FULL_NARRATION,
         ExerciseId::ReverseLunge => REVERSE_LUNGE_FULL_NARRATION,
         ExerciseId::LateralRaise => LATERAL_RAISE_FULL_NARRATION,
+        ExerciseId::Custom(_) => CUSTOM_FULL_NARRATION,
         _ => FULL_NARRATION,
     }
 }
@@ -73,6 +109,7 @@ pub const fn brief_narration(exercise: ExerciseId) -> &'static [NarrationLine] {
         ExerciseId::StandingPress => STANDING_PRESS_BRIEF_NARRATION,
         ExerciseId::ReverseLunge => REVERSE_LUNGE_BRIEF_NARRATION,
         ExerciseId::LateralRaise => LATERAL_RAISE_BRIEF_NARRATION,
+        ExerciseId::Custom(_) => CUSTOM_BRIEF_NARRATION,
         _ => BRIEF_NARRATION,
     }
 }

@@ -125,6 +125,8 @@ pub fn plan_shape_label(plan: &Plan) -> String {
 pub enum DayStartBlock {
     /// One exercise of the day has no analyzer yet.
     ExerciseUnavailable(ExerciseId),
+    /// A plan slot references a local custom action that is no longer on disk.
+    CustomUnavailable(ExerciseId),
 }
 
 /// Whether this build can run the day end to end. Multi-exercise days are
@@ -136,12 +138,33 @@ pub fn day_start_block(day: &PlanDay) -> Option<DayStartBlock> {
         .map(|slot| DayStartBlock::ExerciseUnavailable(slot.exercise_id))
 }
 
+/// Custom-aware day start check used by the app: built-in exercises need their
+/// analyzer, custom exercises need to exist in the local custom library.
+pub fn day_start_block_with(
+    day: &PlanDay,
+    available: impl Fn(ExerciseId) -> bool,
+) -> Option<DayStartBlock> {
+    day.exercises.iter().find_map(|slot| {
+        let id = slot.exercise_id;
+        if id.is_custom() {
+            (!available(id)).then_some(DayStartBlock::CustomUnavailable(id))
+        } else {
+            (!available(id)).then_some(DayStartBlock::ExerciseUnavailable(id))
+        }
+    })
+}
+
 /// Gentle reason shown on a disabled start button.
 pub const fn day_start_hint(block: DayStartBlock) -> &'static str {
     match block {
         DayStartBlock::ExerciseUnavailable(_) => EXERCISE_NOT_READY,
+        DayStartBlock::CustomUnavailable(_) => CUSTOM_EXERCISE_NOT_READY,
     }
 }
+
+/// Hint shown when a plan references a deleted custom exercise.
+pub const CUSTOM_EXERCISE_NOT_READY: &str =
+    "这个自定义动作已经不在本机，请编辑计划移除它，或重新导入后再练。";
 
 /// Start-button label for a day card.
 pub const fn day_start_label(status: DayCardStatus) -> &'static str {
@@ -436,6 +459,21 @@ mod tests {
     }
 
     #[test]
+    fn a_deleted_custom_exercise_blocks_the_day_with_a_clear_hint() {
+        let custom_id = ExerciseId::custom("demo_move").expect("custom id");
+        let day = PlanDay::single(PlanExercise::new(custom_id, 3, 12, 60));
+        assert_eq!(
+            day_start_block_with(&day, |_| false),
+            Some(DayStartBlock::CustomUnavailable(custom_id))
+        );
+        assert!(day_start_hint(DayStartBlock::CustomUnavailable(custom_id)).contains("不在本机"));
+        assert_eq!(day_start_block_with(&day, |id| id == custom_id), None);
+        // Built-in availability is unchanged.
+        let goblet = PlanDay::single(PlanExercise::new(ExerciseId::GobletSquat, 3, 10, 60));
+        assert_eq!(day_start_block(&goblet), None);
+    }
+
+    #[test]
     fn the_single_day_estimate_matches_the_quick_start_model() {
         let day = squat_day(3, 10, 60);
         assert_eq!(
@@ -609,6 +647,7 @@ mod tests {
             CUSTOM_PLANS_HINT,
             SKIPPED_DAY_HINT,
             EXERCISE_NOT_READY,
+            CUSTOM_EXERCISE_NOT_READY,
             SWITCH_TO_QUICK_START,
             BACK_TO_TODAY_PLAN,
             QUICK_OVERRIDE_HINT,

@@ -22,10 +22,11 @@ use raiden_exercise::ExerciseId;
 use raiden_history::{Feel, RecordKey, TREND_WINDOW_SESSIONS, TrainingHistory, TrendPoint};
 use raiden_store::SessionStore;
 
+use crate::custom_exercises::CustomExercises;
 use crate::history::{TrainingHistoryResource, now_unix_seconds, persist_history};
 use crate::history_export::{
     EXPORT_CANCELLED, EXPORT_HINT, EXPORT_SAVED_PREFIX, ExportFormat, ExportPoll,
-    HistoryExportDialog, default_file_name, export_contents,
+    HistoryExportDialog, default_file_name, export_contents_with_names,
 };
 use crate::history_view::{
     CALENDAR_HINT, COMPLETION_HINT, CalendarDay, DELETE_CONFIRM_HINT, DELETE_CONFIRM_TITLE,
@@ -35,9 +36,9 @@ use crate::history_view::{
     NOTE_SAVED, NOTE_WRITE_FAILED, PAGE_SESSION_GROUPS, PLAN_PROGRESS_HINT, PlanDayProgress,
     RECORD_DELETE_HINT, RECORD_MISSING, RECORD_SELECT_HINT, RecordPage, SessionGroupView,
     SummaryStats, TREND_SELECT_HINT, TREND_WINDOW_HINT, TimeRange, YearMonth, delete_done,
-    delete_filtered_message, delete_write_failed, feel_label, filtered_records, format_duration,
-    format_timestamp, mode_label, month_calendar, page_records, percent_label, plan_day_progress,
-    record_detail, summarize, trend_empty_copy,
+    delete_filtered_message, delete_write_failed, feel_label, filter_label_with, filtered_records,
+    format_duration, format_timestamp, mode_label, month_calendar, page_records, percent_label,
+    plan_day_progress, record_detail_for, summarize, trend_empty_copy,
 };
 use crate::home_data;
 use crate::screens::{NavSection, Screen, shell};
@@ -172,6 +173,7 @@ fn setup(
     mut commands: Commands,
     session: Res<AppSession>,
     history: Res<TrainingHistoryResource>,
+    custom: Res<CustomExercises>,
     store: Res<SessionStoreResource>,
     mut state: ResMut<HistoryPageState>,
     mut note_status: ResMut<HistoryNoteStatus>,
@@ -197,17 +199,18 @@ fn setup(
     };
     *note_status = HistoryNoteStatus::default();
     dirty.0 = false;
-    spawn_history_page(&mut commands, &history.0, &state);
+    spawn_history_page(&mut commands, &history.0, &state, &custom);
     info!(
         "历史回顾已就绪：{} 条本机记录，当前筛选 {}。",
         history.0.len(),
-        state.filter.label_zh()
+        filter_label_with(&state.filter, |exercise| custom.name_zh(exercise))
     );
 }
 
 fn rebuild_if_dirty(
     mut commands: Commands,
     state: Res<HistoryPageState>,
+    custom: Res<CustomExercises>,
     mut dirty: ResMut<HistoryRebuild>,
     history: Res<TrainingHistoryResource>,
     roots: Query<Entity, With<HistoryPageRoot>>,
@@ -219,7 +222,7 @@ fn rebuild_if_dirty(
     for root in &roots {
         commands.entity(root).despawn();
     }
-    spawn_history_page(&mut commands, &history.0, &state);
+    spawn_history_page(&mut commands, &history.0, &state, &custom);
 }
 
 fn plan_day_totals(store: &SessionStore) -> BTreeMap<String, usize> {
@@ -236,6 +239,7 @@ fn spawn_history_page(
     commands: &mut Commands,
     history: &TrainingHistory,
     state: &HistoryPageState,
+    custom: &CustomExercises,
 ) {
     let filtered = filtered_records(history, &state.filter, state.today, state.offset);
     let stats = summarize(&filtered);
@@ -245,11 +249,11 @@ fn spawn_history_page(
     let history_empty = history.is_empty();
 
     let root = shell::spawn_page(commands, NavSection::History, Screen::History, |content| {
-        content.spawn(header(&state.filter));
+        content.spawn(header(&state.filter, custom));
         if let Some(notice) = &state.notice {
             spawn_notice(content, notice);
         }
-        spawn_filter_bar(content, &state.filter, filtered.len());
+        spawn_filter_bar(content, &state.filter, filtered.len(), history, custom);
         if state.pending_delete.is_some() {
             spawn_delete_confirm(content, state);
         }
@@ -271,8 +275,8 @@ fn spawn_history_page(
                     ..default()
                 })
                 .with_children(|main| {
-                    spawn_summary_card(main, &stats, &state.filter);
-                    spawn_trend_card(main, history, &state.filter, state.offset);
+                    spawn_summary_card(main, &stats, &state.filter, custom);
+                    spawn_trend_card(main, history, &state.filter, state.offset, custom);
                     spawn_plan_progress_card(main, &progress);
                     spawn_calendar_card(main, &calendar, &state.filter);
                     spawn_timeline_card(
@@ -282,6 +286,7 @@ fn spawn_history_page(
                         history_empty,
                         state.selected,
                         &state.expanded,
+                        custom,
                     );
                 });
                 row.spawn(Node {
@@ -292,7 +297,7 @@ fn spawn_history_page(
                     ..default()
                 })
                 .with_children(|side| {
-                    spawn_detail_card(side, history, state);
+                    spawn_detail_card(side, history, state, custom);
                 });
             });
         content.spawn((
@@ -453,6 +458,7 @@ fn spawn_trend_card(
     history: &TrainingHistory,
     filter: &HistoryFilter,
     offset: FixedOffset,
+    custom: &CustomExercises,
 ) {
     parent.spawn(card()).with_children(|card| {
         card.spawn((
@@ -484,7 +490,26 @@ fn spawn_trend_card(
             return;
         };
         let spec = exercise.spec();
-        let trend = history.exercise_trend(spec);
+        let trend = history.exercise_trend_for(exercise, spec);
+        if exercise.is_custom() {
+            let name = custom.name_zh(exercise);
+            let heading = if name == "自定义动作" {
+                name
+            } else {
+                format!("{name} · 自定义")
+            };
+            card.spawn(ui::text(heading, 13.5, theme::TEXT_MUTED));
+            card.spawn(ui::paragraph(
+                format!(
+                    "自定义动作目前以无识别伴练模式记录，暂无姿态趋势；已记录 {} 次无识别伴练，计入训练总量。",
+                    trend.demo_only_sessions
+                ),
+                14.0,
+                theme::TEXT_MUTED,
+            ));
+            card.spawn(ui::paragraph(TREND_WINDOW_HINT, 12.5, theme::TEXT_FAINT));
+            return;
+        }
         if let Some(copy) = trend_empty_copy(&trend) {
             card.spawn(ui::paragraph(copy, 14.0, theme::TEXT_MUTED));
         } else {
@@ -606,6 +631,7 @@ fn spawn_detail_card(
     parent: &mut ChildSpawnerCommands<'_>,
     history: &TrainingHistory,
     state: &HistoryPageState,
+    custom: &CustomExercises,
 ) {
     parent.spawn(card()).with_children(|card| {
         card.spawn((
@@ -628,7 +654,7 @@ fn spawn_detail_card(
             card.spawn(ui::paragraph(RECORD_MISSING, 13.5, theme::TEXT_MUTED));
             return;
         };
-        let detail = record_detail(record);
+        let detail = record_detail_for(record, custom.name_zh(record.exercise_id()));
         card.spawn((
             Node {
                 width: percent(100),
@@ -952,7 +978,8 @@ fn danger_palette() -> ui::ButtonPalette {
     }
 }
 
-fn header(filter: &HistoryFilter) -> impl Bundle {
+fn header(filter: &HistoryFilter, custom: &CustomExercises) -> impl Bundle {
+    let label = filter_label_with(filter, |exercise| custom.name_zh(exercise));
     (
         Node {
             width: percent(100),
@@ -971,10 +998,7 @@ fn header(filter: &HistoryFilter) -> impl Bundle {
                     ui::text("RAIDEN HEALTH", 13.0, theme::ACCENT),
                     ui::text("历史回顾", 32.0, theme::TEXT_PRIMARY),
                     ui::text(
-                        format!(
-                            "当前范围：{} · 按自己的节奏回看每一次练习。",
-                            filter.label_zh()
-                        ),
+                        format!("当前范围：{label} · 按自己的节奏回看每一次练习。"),
                         15.0,
                         theme::TEXT_MUTED,
                     ),
@@ -1040,6 +1064,8 @@ fn spawn_filter_bar(
     parent: &mut ChildSpawnerCommands<'_>,
     filter: &HistoryFilter,
     filtered_count: usize,
+    history: &TrainingHistory,
+    custom: &CustomExercises,
 ) {
     parent.spawn(card()).with_children(|card| {
         card.spawn((
@@ -1095,11 +1121,24 @@ fn spawn_filter_bar(
                     dirty.0 = true;
                 },
             );
-            for exercise in ExerciseId::ALL {
+            let mut exercise_ids: Vec<ExerciseId> = ExerciseId::ALL.to_vec();
+            for record in history.records() {
+                let id = record.exercise_id();
+                if id.is_custom() && !exercise_ids.contains(&id) {
+                    exercise_ids.push(id);
+                }
+            }
+            for loaded in custom.list() {
+                let id = loaded.metadata.id;
+                if !exercise_ids.contains(&id) {
+                    exercise_ids.push(id);
+                }
+            }
+            for exercise in exercise_ids {
                 let selected = filter.exercise == Some(exercise);
                 row.spawn((
                     ui::button(
-                        exercise.spec().name_zh,
+                        custom.name_zh(exercise),
                         13.0,
                         selected_palette(selected),
                         px(158),
@@ -1199,14 +1238,25 @@ fn spawn_filter_bar(
                     move |_: On<PointerClick>,
                           page: Res<HistoryPageState>,
                           history: Res<TrainingHistoryResource>,
+                          custom: Res<CustomExercises>,
                           mut dialog: ResMut<HistoryExportDialog>| {
                         let filtered =
                             filtered_records(&history.0, &page.filter, page.today, page.offset);
                         if filtered.is_empty() {
                             return;
                         }
-                        let contents =
-                            export_contents(format, &filtered, page.offset, now_unix_seconds());
+                        let names: BTreeMap<ExerciseId, String> = custom
+                            .list()
+                            .iter()
+                            .map(|loaded| (loaded.metadata.id, loaded.metadata.name_zh.clone()))
+                            .collect();
+                        let contents = export_contents_with_names(
+                            format,
+                            &filtered,
+                            page.offset,
+                            now_unix_seconds(),
+                            &names,
+                        );
                         let name = default_file_name(format, page.today, &page.filter);
                         dialog.open(format, name, contents);
                     },
@@ -1241,7 +1291,9 @@ fn spawn_summary_card(
     parent: &mut ChildSpawnerCommands<'_>,
     stats: &SummaryStats,
     filter: &HistoryFilter,
+    custom: &CustomExercises,
 ) {
+    let filter_label = filter_label_with(filter, |exercise| custom.name_zh(exercise));
     parent.spawn(card()).with_children(|card| {
         card.spawn((
             Node {
@@ -1252,7 +1304,7 @@ fn spawn_summary_card(
             },
             children![
                 ui::text("汇总统计", 20.0, theme::TEXT_PRIMARY),
-                ui::text(filter.label_zh(), 13.0, theme::ACCENT),
+                ui::text(filter_label, 13.0, theme::ACCENT),
             ],
         ));
 
@@ -1587,6 +1639,7 @@ fn spawn_timeline_card(
     history_empty: bool,
     selected: Option<RecordKey>,
     expanded: &BTreeSet<u64>,
+    custom: &CustomExercises,
 ) {
     parent.spawn(card()).with_children(|card| {
         card.spawn((
@@ -1634,6 +1687,7 @@ fn spawn_timeline_card(
                 offset,
                 selected,
                 expanded.contains(&group.session_group),
+                custom,
             );
         }
 
@@ -1706,6 +1760,7 @@ fn spawn_group_card(
     offset: FixedOffset,
     selected: Option<RecordKey>,
     expanded: bool,
+    custom: &CustomExercises,
 ) {
     let session_group = group.session_group;
     // Only a multi-exercise day folds: a single record is shown at once and
@@ -1807,7 +1862,7 @@ fn spawn_group_card(
                         },
                         children![
                             ui::text(
-                                record.exercise_id().spec().name_zh,
+                                custom.name_zh(record.exercise_id()),
                                 17.0,
                                 theme::TEXT_PRIMARY,
                             ),
