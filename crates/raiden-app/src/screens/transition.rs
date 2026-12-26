@@ -10,6 +10,7 @@ use bevy::picking::events::PointerClick;
 use bevy::prelude::*;
 use bevy::ui_widgets::observe;
 
+use crate::custom_exercises::CustomExercises;
 use crate::screens::Screen;
 use crate::voice::{self, VoiceRuntime};
 use crate::workout::{self, Interrupt, WorkoutState, interrupt_training};
@@ -73,12 +74,25 @@ fn ensure_transitioning(state: Res<WorkoutState>, mut next_screen: ResMut<NextSt
     }
 }
 
-fn setup(mut commands: Commands, state: Res<WorkoutState>) {
+fn setup(mut commands: Commands, state: Res<WorkoutState>, custom: Res<CustomExercises>) {
     let Some(next) = state.next_exercise() else {
         return;
     };
-    let demo_only = state.is_demo_only();
-    let spec = next.spec();
+    let demo_only = state.is_demo_only() || next.is_custom();
+    let name = custom.name_zh(next);
+    let placement_line = if next.is_custom() {
+        "自定义动作以无识别伴练模式运行，不需要打开摄像头；站在屏幕前 2–3 米，跟着 3D 示范按自己的节奏完成。".to_string()
+    } else {
+        format!(
+            "{CAMERA_HINT}{}。站到镜头前 2–3 米处，让人形参考框包住头顶到脚踝。",
+            next.spec().camera_position.label_zh()
+        )
+    };
+    let next_step_line = if next.is_custom() {
+        "倒计时结束后会先播放这个动作的开场示范，然后直接开始无识别伴练。"
+    } else {
+        "倒计时结束后会先播放这个动作的开场示范，再做一次站位自检，然后才开始第一组。"
+    };
     commands
         .spawn((
             ui::frame_screen_root(),
@@ -108,7 +122,7 @@ fn setup(mut commands: Commands, state: Res<WorkoutState>) {
                 })
                 .with_children(|row| {
                     spawn_countdown(row);
-                    spawn_next_preview(row, &state, spec.name_zh, spec.camera_position.label_zh());
+                    spawn_next_preview(row, &state, &name, &placement_line, next_step_line);
                 });
                 page.spawn(ui::paragraph(
                     TRANSITION_SAFETY,
@@ -295,8 +309,9 @@ fn spawn_countdown(parent: &mut ChildSpawnerCommands<'_>) {
 fn spawn_next_preview(
     parent: &mut ChildSpawnerCommands<'_>,
     state: &WorkoutState,
-    next_name: &'static str,
-    camera_label: &'static str,
+    next_name: &str,
+    placement_line: &str,
+    next_step_line: &'static str,
 ) {
     let slot = state
         .day_exercises()
@@ -343,9 +358,7 @@ fn spawn_next_preview(
                 TransitionNextText,
             ));
             panel.spawn(ui::paragraph(
-                format!(
-                    "{CAMERA_HINT}{camera_label}。站到镜头前 2–3 米处，让人形参考框包住头顶到脚踝。"
-                ),
+                placement_line.to_string(),
                 workout_layout::REST_BODY_FONT,
                 theme::TEXT_PRIMARY,
             ));
@@ -356,7 +369,7 @@ fn spawn_next_preview(
             ));
             panel.spawn(ui::divider());
             panel.spawn(ui::paragraph(
-                "倒计时结束后会先播放这个动作的开场示范，再做一次站位自检，然后才开始第一组。",
+                next_step_line,
                 workout_layout::REST_FOOTNOTE_FONT,
                 theme::TEXT_MUTED,
             ));

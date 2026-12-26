@@ -75,10 +75,10 @@ impl QuickStart {
     }
 
     /// Whether the current build can actually assess this exercise. Every V1
-    /// exercise has an analyzer after #41; the guard keeps a future
-    /// metadata-only registration from pretending to count.
+    /// exercise has an analyzer after #41; local custom exercises run in the
+    /// no-recognition companion mode, so they are always startable.
     pub fn can_start(self) -> bool {
-        self.spec().has_analyzer
+        self.exercise.is_custom() || self.spec().has_analyzer
     }
 
     /// Selects another exercise, keeping the current numbers but clamping the
@@ -142,6 +142,9 @@ impl QuickStart {
 
     /// Equipment / stance line shown under the exercise name.
     pub fn exercise_meta_label(self) -> String {
+        if self.exercise.is_custom() {
+            return "本地自定义动作 · 无识别伴练模式".to_string();
+        }
         let spec = self.spec();
         format!(
             "{} · {} · 推荐机位 {}",
@@ -301,6 +304,18 @@ mod tests {
                 .start_block_reason()
                 .is_none()
         );
+    }
+
+    #[test]
+    fn custom_exercise_quick_start_is_trainable_in_companion_mode() {
+        let id = ExerciseId::custom("demo_move").expect("custom id");
+        let start = QuickStart::new(id, 3, 15, 60);
+        assert_eq!(start.exercise(), id);
+        assert_eq!(start.target_reps(), 15);
+        assert!(start.can_start());
+        assert!(start.start_block_reason().is_none());
+        assert!(start.exercise_meta_label().contains("无识别伴练"));
+        assert!(start.exercise_meta_label().contains("自定义"));
     }
 
     #[test]

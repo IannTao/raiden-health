@@ -161,22 +161,18 @@ impl Plugin for BeatSoundPlugin {
 fn tick_beat_sound(
     time: Res<Time>,
     state: Res<WorkoutState>,
+    custom: Res<crate::custom_exercises::CustomExercises>,
     voice: Res<VoiceRuntime>,
     mut runtime: ResMut<BeatSoundRuntime>,
     mut commands: Commands,
     mut audio_sources: ResMut<Assets<AudioSource>>,
 ) {
-    runtime.begin_session(
-        state.session_serial(),
-        state.exercise_id().spec().tempo_seconds,
-    );
+    let tempo = custom.tempo_seconds(state.exercise_id());
+    runtime.begin_session(state.session_serial(), tempo);
     if !state.is_demo_only() || !state.stage_is_active() || state.is_paused() {
         return;
     }
-    runtime.begin_set(
-        state.current_set(),
-        state.exercise_id().spec().tempo_seconds,
-    );
+    runtime.begin_set(state.current_set(), tempo);
     if voice.is_muted() {
         // The click follows the global mute like every other sound.
         return;

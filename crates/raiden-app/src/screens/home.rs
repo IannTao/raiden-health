@@ -17,6 +17,8 @@ use bevy::ui_widgets::{Button, observe};
 use raiden_domain::REST_SECONDS_STEP;
 use raiden_exercise::ExerciseId;
 
+use crate::custom_exercises::CustomExercises;
+use crate::exercise_catalog;
 use crate::history::TrainingHistoryResource;
 use crate::home_data::{self, RecentTrend, WeeklyRhythm};
 use crate::home_status::{self, Light};
@@ -54,6 +56,7 @@ enum QuickStartValue {
     Rest,
     Duration,
     Meta,
+    Name,
 }
 
 #[derive(Component, Clone, Copy)]
@@ -153,6 +156,7 @@ fn sync_task_cards(over: Res<HomeQuickOverride>, mut cards: Query<(&HomeTaskCard
 fn setup(
     mut commands: Commands,
     session: Res<AppSession>,
+    custom: Res<CustomExercises>,
     save_status: Res<SaveStatus>,
     history: Res<TrainingHistoryResource>,
     mut plans: ResMut<PlanLibraryResource>,
@@ -195,11 +199,19 @@ fn setup(
             day,
         } = &home_plan
         {
-            spawn_plan_task_card(page, plan_id, plan_name, *day_index, day, *save_status);
+            spawn_plan_task_card(
+                page,
+                plan_id,
+                plan_name,
+                *day_index,
+                day,
+                *save_status,
+                &custom,
+            );
         } else if let Some((copy, color)) = home_plan_notice(&home_plan) {
             spawn_home_notice(page, copy, color);
         }
-        spawn_quick_start_card(page, quick, *save_status, has_plan_day);
+        spawn_quick_start_card(page, quick, *save_status, has_plan_day, &custom);
 
         page.spawn(Node {
             width: percent(100),
@@ -212,7 +224,7 @@ fn setup(
         })
         .with_children(|row| {
             spawn_weekly_card(row, &rhythm);
-            spawn_trend_card(row, trend.as_ref());
+            spawn_trend_card(row, trend.as_ref(), &custom);
         });
 
         page.spawn((
@@ -428,6 +440,7 @@ fn spawn_quick_start_card(
     quick: QuickStart,
     save_status: SaveStatus,
     show_back_to_plan: bool,
+    custom: &CustomExercises,
 ) {
     parent
         .spawn((
@@ -471,9 +484,12 @@ fn spawn_quick_start_card(
                 ],
             ));
 
-            card.spawn(ui::text(quick.spec().name_zh, 28.0, theme::TEXT_PRIMARY));
             card.spawn((
-                ui::text(quick.exercise_meta_label(), 14.0, theme::TEXT_MUTED),
+                ui::text(custom.name_zh(quick.exercise()), 28.0, theme::TEXT_PRIMARY),
+                QuickStartValue::Name,
+            ));
+            card.spawn((
+                ui::text(quick_meta_label(quick, custom), 14.0, theme::TEXT_MUTED),
                 QuickStartValue::Meta,
             ));
 
@@ -486,16 +502,20 @@ fn spawn_quick_start_card(
                 ..default()
             })
             .with_children(|chips| {
-                for exercise in ExerciseId::ALL {
+                let custom_ids = custom.list().iter().map(|loaded| loaded.metadata.id);
+                for exercise in ExerciseId::ALL.into_iter().chain(custom_ids) {
                     let selected = exercise == quick.exercise();
                     let palette = if selected {
                         ui::ButtonPalette::primary()
                     } else {
                         ui::ButtonPalette::secondary()
                     };
+                    let custom_defaults = custom
+                        .metadata(exercise)
+                        .map(|metadata| (metadata.default_sets, metadata.default_reps));
                     chips
                         .spawn((
-                            ui::button(exercise.spec().name_zh, 13.0, palette, px(180)),
+                            ui::button(custom.name_zh(exercise), 13.0, palette, px(180)),
                             QuickStartExerciseButton(exercise),
                         ))
                         .observe(
@@ -503,7 +523,11 @@ fn spawn_quick_start_card(
                                   mut session: ResMut<AppSession>,
                                   store: Res<SessionStoreResource>,
                                   mut status: ResMut<SaveStatus>| {
-                                session.select_exercise(exercise);
+                                if let Some((sets, reps)) = custom_defaults {
+                                    session.select_exercise_defaults(exercise, sets, reps);
+                                } else {
+                                    session.select_exercise(exercise);
+                                }
                                 persist(&session, &store, &mut status);
                             },
                         );
@@ -527,7 +551,10 @@ fn spawn_quick_start_card(
                 format!("{} 次", quick.target_reps()),
                 QuickStartValue::Reps,
             ));
-            card.spawn(stepper_row(reps_range_label(quick), QuickStartField::Reps));
+            card.spawn(stepper_row(
+                reps_range_label(quick, custom),
+                QuickStartField::Reps,
+            ));
 
             card.spawn(quick_start_setting_header(
                 "组间休息",
@@ -662,6 +689,16 @@ fn spawn_quick_start_card(
 /// deterministic estimate and the one-tap start; multi-exercise days chain
 /// every action since #45, and only an exercise without an analyzer is still a
 /// disabled entry.
+fn quick_meta_label(quick: QuickStart, custom: &CustomExercises) -> String {
+    match custom.metadata(quick.exercise()) {
+        Some(metadata) => format!(
+            "自定义动作 · 参考节拍 {} 秒 / 次 · 无识别伴练模式",
+            metadata.tempo_seconds
+        ),
+        None => quick.exercise_meta_label(),
+    }
+}
+
 fn spawn_plan_task_card(
     parent: &mut ChildSpawnerCommands<'_>,
     plan_id: &str,
@@ -669,8 +706,15 @@ fn spawn_plan_task_card(
     day_index: usize,
     day: &raiden_plan::PlanDay,
     save_status: SaveStatus,
+    custom: &CustomExercises,
 ) {
-    let block = plan_view::day_start_block(day);
+    let block = plan_view::day_start_block_with(day, |id| {
+        if id.is_custom() {
+            custom.contains(id)
+        } else {
+            id.spec().has_analyzer
+        }
+    });
     let enabled = block.is_none();
     parent
         .spawn((
@@ -741,7 +785,7 @@ fn spawn_plan_task_card(
                         })
                         .with_children(|row| {
                             row.spawn(ui::text(
-                                slot.exercise_id.spec().name_zh,
+                                custom.name_zh(slot.exercise_id),
                                 18.0,
                                 theme::TEXT_PRIMARY,
                             ));
@@ -1044,7 +1088,11 @@ fn stat_block(value: String, label: &'static str) -> impl Bundle {
     )
 }
 
-fn spawn_trend_card(parent: &mut ChildSpawnerCommands<'_>, trend: Option<&RecentTrend>) {
+fn spawn_trend_card(
+    parent: &mut ChildSpawnerCommands<'_>,
+    trend: Option<&RecentTrend>,
+    custom: &CustomExercises,
+) {
     parent
         .spawn((
             Node {
@@ -1089,27 +1137,36 @@ fn spawn_trend_card(parent: &mut ChildSpawnerCommands<'_>, trend: Option<&Recent
 
             match trend {
                 Some(trend) => {
+                    let exercise_name = custom.name_zh(trend.exercise);
                     card.spawn(ui::text(
-                        home_data::trend_title(trend),
+                        home_data::trend_title_for(trend, &exercise_name),
                         16.0,
                         theme::TEXT_PRIMARY,
                     ));
                     card.spawn(ui::paragraph(
-                        home_data::trend_averages_line(trend),
+                        home_data::trend_averages_line_for(trend, &exercise_name),
                         14.0,
                         theme::TEXT_MUTED,
                     ));
-                    card.spawn(Node {
-                        width: percent(100),
-                        flex_direction: FlexDirection::Column,
-                        row_gap: px(4),
-                        ..default()
-                    })
-                    .with_children(|lines| {
-                        for line in home_data::trend_lines(trend) {
-                            lines.spawn(ui::paragraph(line, 13.0, theme::TEXT_MUTED));
-                        }
-                    });
+                    if trend.exercise.is_custom() {
+                        card.spawn(ui::paragraph(
+                            "自定义动作目前以无识别伴练模式记录，暂无姿态趋势；无识别伴练同样计入训练总量。",
+                            13.0,
+                            theme::TEXT_MUTED,
+                        ));
+                    } else {
+                        card.spawn(Node {
+                            width: percent(100),
+                            flex_direction: FlexDirection::Column,
+                            row_gap: px(4),
+                            ..default()
+                        })
+                        .with_children(|lines| {
+                            for line in home_data::trend_lines(trend) {
+                                lines.spawn(ui::paragraph(line, 13.0, theme::TEXT_MUTED));
+                            }
+                        });
+                    }
                     card.spawn(ui::text(
                         "趋势只在同一个动作内比较，不跨动作合并。",
                         12.0,
@@ -1140,13 +1197,14 @@ fn spawn_trend_card(parent: &mut ChildSpawnerCommands<'_>, trend: Option<&Recent
         });
 }
 
-fn reps_range_label(quick: QuickStart) -> String {
-    let range = quick.spec().rep_range;
+fn reps_range_label(quick: QuickStart, custom: &CustomExercises) -> String {
+    let range = custom.rep_range(quick.exercise());
     format!("范围 {}–{} 次", range.min, range.max)
 }
 
 fn sync_quick_start_values(
     session: Res<AppSession>,
+    custom: Res<CustomExercises>,
     mut values: Query<(&QuickStartValue, &mut Text)>,
 ) {
     if !session.is_changed() {
@@ -1159,7 +1217,8 @@ fn sync_quick_start_values(
             QuickStartValue::Reps => format!("{} 次", quick.target_reps()),
             QuickStartValue::Rest => format!("{} 秒", quick.rest_seconds()),
             QuickStartValue::Duration => quick.duration_label(),
-            QuickStartValue::Meta => quick.exercise_meta_label(),
+            QuickStartValue::Meta => quick_meta_label(quick, &custom),
+            QuickStartValue::Name => custom.name_zh(quick.exercise()),
         };
         if text.as_str() != next {
             **text = next;
@@ -1167,14 +1226,18 @@ fn sync_quick_start_values(
     }
 }
 
-fn sync_reps_range(session: Res<AppSession>, mut values: Query<(&QuickStartRangeText, &mut Text)>) {
+fn sync_reps_range(
+    session: Res<AppSession>,
+    custom: Res<CustomExercises>,
+    mut values: Query<(&QuickStartRangeText, &mut Text)>,
+) {
     if !session.is_changed() {
         return;
     }
     let quick = session.quick_start();
     for (marker, mut text) in &mut values {
         if marker.0 == QuickStartField::Reps {
-            let next = reps_range_label(quick);
+            let next = reps_range_label(quick, &custom);
             if text.as_str() != next {
                 **text = next;
             }
@@ -1207,6 +1270,7 @@ fn sync_exercise_buttons(
 
 fn sync_start_button(
     session: Res<AppSession>,
+    custom: Res<CustomExercises>,
     mut commands: Commands,
     buttons: Query<(Entity, Has<InteractionDisabled>), With<HomeStartButton>>,
     demo_buttons: Query<(Entity, Has<InteractionDisabled>), With<HomeDemoOnlyButton>>,
@@ -1214,15 +1278,25 @@ fn sync_start_button(
     mut hints: Query<&mut Text, (With<HomeStartHintText>, Without<HomeStartLabel>)>,
 ) {
     let quick = session.quick_start();
-    let enabled = quick.can_start() && session.can_start_workout();
-    let label = if quick.can_start() {
+    let custom_missing = quick.exercise().is_custom() && !custom.contains(quick.exercise());
+    let enabled = quick.can_start() && session.can_start_workout() && !custom_missing;
+    let label = if custom_missing {
+        "这个动作已不在本机"
+    } else if quick.can_start() {
         "开始训练"
     } else {
         "该动作即将开放"
     };
-    let hint = quick
-        .start_block_reason()
-        .unwrap_or("会把当前动作、组数、目标次数与组间休息一起带进跟练。");
+    let hint = if custom_missing {
+        "这个自定义动作已经不在本机，请重新导入，或在下方选择其他动作。".to_string()
+    } else if quick.exercise().is_custom() {
+        exercise_catalog::CUSTOM_DEMO_ONLY_NOTICE.to_string()
+    } else {
+        quick
+            .start_block_reason()
+            .unwrap_or("会把当前动作、组数、目标次数与组间休息一起带进跟练。")
+            .to_string()
+    };
 
     for mut text in &mut labels {
         if text.as_str() != label {
@@ -1347,9 +1421,10 @@ mod tests {
     #[test]
     fn the_reps_range_label_follows_the_selected_exercise() {
         let squat = QuickStart::new(ExerciseId::GobletSquat, 3, 10, 60);
-        assert_eq!(reps_range_label(squat), "范围 8–12 次");
+        let custom = CustomExercises::empty_at("unused");
+        assert_eq!(reps_range_label(squat, &custom), "范围 8–12 次");
         let curl = squat.with_exercise(ExerciseId::BicepsCurl);
-        assert_eq!(reps_range_label(curl), "范围 8–15 次");
+        assert_eq!(reps_range_label(curl, &custom), "范围 8–15 次");
     }
 
     #[test]

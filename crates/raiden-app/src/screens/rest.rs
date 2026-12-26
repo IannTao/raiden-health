@@ -8,6 +8,7 @@ use bevy::picking::events::PointerClick;
 use bevy::prelude::*;
 use bevy::ui_widgets::observe;
 
+use crate::custom_exercises::CustomExercises;
 use crate::screens::Screen;
 use crate::voice::{self, VoiceRuntime};
 use crate::workout::{self, Interrupt, WorkoutState, interrupt_training};
@@ -70,8 +71,8 @@ fn ensure_resting(state: Res<WorkoutState>, mut next_screen: ResMut<NextState<Sc
     }
 }
 
-fn setup(mut commands: Commands, state: Res<WorkoutState>) {
-    let rep_range = state.exercise_id().spec().rep_range;
+fn setup(mut commands: Commands, state: Res<WorkoutState>, custom: Res<CustomExercises>) {
+    let rep_range = custom.rep_range(state.exercise_id());
     let demo_only = state.is_demo_only();
     commands
         .spawn((

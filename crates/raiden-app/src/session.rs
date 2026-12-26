@@ -512,6 +512,13 @@ impl AppSession {
         self.quick_start = self.quick_start.with_exercise(exercise);
     }
 
+    /// Selects a local custom exercise with its `exercise.json` default sets
+    /// and target reps, keeping the current rest preference.
+    pub fn select_exercise_defaults(&mut self, exercise: ExerciseId, sets: u8, target_reps: u8) {
+        self.quick_start =
+            QuickStart::new(exercise, sets, target_reps, self.quick_start.rest_seconds());
+    }
+
     pub fn toggle_confirmation(&mut self) {
         self.gate
             .set_confirmation_checked(!self.gate.is_confirmation_checked());

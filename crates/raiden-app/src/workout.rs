@@ -59,6 +59,7 @@ fn create_analyzer(id: ExerciseId, target_reps: u8) -> Option<Box<dyn ExerciseAn
         ExerciseId::LateralRaise => {
             Some(raiden_exercise::lateral_raise::create_analyzer(target_reps))
         }
+        ExerciseId::Custom(_) => None,
         _ => {
             raiden_squat::create_analyzer(id, SquatConfig::default().with_target_reps(target_reps))
         }
@@ -336,6 +337,9 @@ pub struct WorkoutState {
     plan_baseline: Option<Vec<u8>>,
     /// Latest plan verdict of this day, used by the summary page.
     plan_result: Option<raiden_plan::DayAttemptResult>,
+    /// User-visible names of the exercises in this day, including local
+    /// custom action names kept in sync from [`crate::custom_exercises`].
+    exercise_names: std::collections::HashMap<ExerciseId, String>,
 }
 
 // Manual Debug: the trait-object analyzer has no Debug impl, and the full
@@ -376,6 +380,7 @@ impl Default for WorkoutState {
             session_group: None,
             plan_baseline: None,
             plan_result: None,
+            exercise_names: std::collections::HashMap::new(),
         }
     }
 }
@@ -417,6 +422,13 @@ impl WorkoutState {
         auto_countdown: bool,
         mode: RecordMode,
     ) {
+        // Custom exercises have no camera analyzer in Phase 1: they always
+        // enter the no-recognition companion mode with a clear explanation.
+        let mode = if quick_start.exercise().is_custom() {
+            RecordMode::DemoOnly
+        } else {
+            mode
+        };
         let exercise = DayExercise::new(
             quick_start.exercise(),
             quick_start.sets(),
@@ -434,14 +446,18 @@ impl WorkoutState {
     /// Starts one whole plan training day (#45): every exercise in plan order,
     /// the plan's inter-exercise rest and the selected mode per slot.
     pub fn begin_plan_day(&mut self, plan: &PlanLaunch, auto_countdown: bool) {
-        // Plan days start assessed; a missing camera can still switch the
-        // running day to the no-recognition companion mode mid-session.
-        let mode = RecordMode::Assessed;
+        // Built-in slots keep their dedicated analyzers; custom action slots
+        // automatically switch to no-recognition companion mode.
         let exercises: Vec<DayExercise> = plan
             .day
             .exercises
             .iter()
             .map(|slot: &PlanExercise| {
+                let mode = if slot.exercise_id.is_custom() {
+                    RecordMode::DemoOnly
+                } else {
+                    RecordMode::Assessed
+                };
                 DayExercise::new(
                     slot.exercise_id,
                     slot.sets,
@@ -451,9 +467,12 @@ impl WorkoutState {
                 .in_mode(mode)
             })
             .collect();
+        let any_assessed = exercises
+            .iter()
+            .any(|exercise| exercise.mode != RecordMode::DemoOnly);
         let mut config = DayConfig::new(exercises)
             .with_inter_exercise_rest(plan.day.inter_exercise_rest_seconds);
-        if auto_countdown && mode != RecordMode::DemoOnly {
+        if auto_countdown && any_assessed {
             config = config.with_auto_countdown();
         }
         self.begin_day(config, auto_countdown);
@@ -480,7 +499,24 @@ impl WorkoutState {
         self.session_group = None;
         self.plan_baseline = None;
         self.plan_result = None;
+        self.exercise_names.clear();
         self.reset_set_view();
+    }
+
+    /// Records display names for every exercise of the current day so logs,
+    /// voice prompts and the summary/rest screens can show a custom action's
+    /// own Chinese name without a separate lookup resource.
+    pub fn set_exercise_names(&mut self, names: impl IntoIterator<Item = (ExerciseId, String)>) {
+        self.exercise_names = names.into_iter().collect();
+    }
+
+    /// Display name for `id` in this session, falling back to the built-in
+    /// registry / generic custom template.
+    pub fn exercise_name(&self, id: ExerciseId) -> &str {
+        self.exercise_names
+            .get(&id)
+            .map(String::as_str)
+            .unwrap_or_else(|| id.spec().name_zh)
     }
 
     /// Attaches the plan training day this session belongs to. Called by the
@@ -675,14 +711,18 @@ impl WorkoutState {
                         priority: SpeechPriority::StationGuidance,
                     });
                 }
-                FlowPrompt::ExerciseStarted { index, exercise_id } => info!(
-                    "训练日第 {} / {} 个动作：{}",
-                    index + 1,
-                    self.exercise_count(),
-                    exercise_id.spec().name_zh
-                ),
+                FlowPrompt::ExerciseStarted { index, exercise_id } => {
+                    let name = self.exercise_name(*exercise_id).to_string();
+                    info!(
+                        "训练日第 {} / {} 个动作：{}",
+                        index + 1,
+                        self.exercise_count(),
+                        name
+                    );
+                }
                 FlowPrompt::ExerciseSkipped { exercise_id } => {
-                    info!("已跳过这个动作：{}", exercise_id.spec().name_zh);
+                    let name = self.exercise_name(*exercise_id).to_string();
+                    info!("已跳过这个动作：{}", name);
                     self.pending_voice = Some(PendingVoice {
                         text: "已跳过这个动作".to_string(),
                         priority: SpeechPriority::StationGuidance,
@@ -693,14 +733,15 @@ impl WorkoutState {
                     next_index,
                     next_exercise,
                 } => {
+                    let name = self.exercise_name(*next_exercise).to_string();
                     info!(
                         "进入动作间休息 {} 秒；下一个动作：第 {} 个 {}",
                         seconds,
                         next_index + 1,
-                        next_exercise.spec().name_zh
+                        name
                     );
                     self.pending_voice = Some(PendingVoice {
-                        text: format!("下一个动作：{}", next_exercise.spec().name_zh),
+                        text: format!("下一个动作：{name}"),
                         priority: SpeechPriority::RestReminder,
                     });
                 }
@@ -709,13 +750,14 @@ impl WorkoutState {
                 }
                 FlowPrompt::InterExerciseRestSkipped => info!("提前开始下一个动作"),
                 FlowPrompt::InterExerciseRestFinished { index, exercise_id } => {
+                    let name = self.exercise_name(*exercise_id).to_string();
                     info!(
                         "动作间休息结束：开始第 {} 个动作 {} 的开场示范",
                         index + 1,
-                        exercise_id.spec().name_zh
+                        name
                     );
                     self.pending_voice = Some(PendingVoice {
-                        text: format!("开始{}", exercise_id.spec().name_zh),
+                        text: format!("开始{name}"),
                         priority: SpeechPriority::StationGuidance,
                     });
                 }
@@ -1451,21 +1493,40 @@ impl Plugin for WorkoutPlugin {
 }
 
 /// Starts the queued launch (quick start or a whole plan day) once.
-fn start_launch(session: &AppSession, launch: &mut WorkoutLaunch, state: &mut WorkoutState) {
+fn start_launch(
+    session: &AppSession,
+    custom: &crate::custom_exercises::CustomExercises,
+    launch: &mut WorkoutLaunch,
+    state: &mut WorkoutState,
+) {
     if state.flow.is_some() {
         return;
     }
-    let (quick, mode, plan) = launch.take_launch(session.quick_start());
+    let (quick, mut mode, plan) = launch.take_launch(session.quick_start());
+    if quick.exercise().is_custom() {
+        mode = RecordMode::DemoOnly;
+    }
+    let names: Vec<(ExerciseId, String)> = match plan.as_ref() {
+        Some(plan) => plan
+            .day
+            .exercises
+            .iter()
+            .map(|slot| (slot.exercise_id, custom.name_zh(slot.exercise_id)))
+            .collect(),
+        None => vec![(quick.exercise(), custom.name_zh(quick.exercise()))],
+    };
     if let Some(plan) = plan {
         state.begin_plan_day(&plan, session.auto_countdown());
     } else {
         state.begin_quick_start_in_mode(quick, session.auto_countdown(), mode);
     }
+    state.set_exercise_names(names);
     state.mark_session_started(now_unix_seconds());
 }
 
 fn prepare_demonstration(
     session: Res<AppSession>,
+    custom: Res<crate::custom_exercises::CustomExercises>,
     mut launch: ResMut<WorkoutLaunch>,
     mut state: ResMut<WorkoutState>,
     mut summary: ResMut<SummaryState>,
@@ -1476,7 +1537,7 @@ fn prepare_demonstration(
     if state.flow.is_none() {
         summary.reset();
     }
-    start_launch(&session, &mut launch, &mut state);
+    start_launch(&session, &custom, &mut launch, &mut state);
     // 自动跳过策略 applies once per exercise of the day, so a re-opened
     // demonstration ("完整重看") is never skipped again.
     if state.apply_demo_skip_strategy(session.demo_mode() == raiden_exercise::DemoMode::Skip) {
@@ -1487,6 +1548,7 @@ fn prepare_demonstration(
 
 fn prepare_station(
     session: Res<AppSession>,
+    custom: Res<crate::custom_exercises::CustomExercises>,
     mut launch: ResMut<WorkoutLaunch>,
     mut state: ResMut<WorkoutState>,
     mut summary: ResMut<SummaryState>,
@@ -1494,7 +1556,7 @@ fn prepare_station(
     if state.flow.is_none() {
         summary.reset();
     }
-    start_launch(&session, &mut launch, &mut state);
+    start_launch(&session, &custom, &mut launch, &mut state);
     // A direct station entry (developer switch or a fresh session) skips the
     // demonstration without touching completed sets.
     if state.stage() == Some(Stage::Demonstration) {
@@ -1505,6 +1567,7 @@ fn prepare_station(
 
 fn prepare_workout(
     session: Res<AppSession>,
+    custom: Res<crate::custom_exercises::CustomExercises>,
     mut launch: ResMut<WorkoutLaunch>,
     mut state: ResMut<WorkoutState>,
     mut summary: ResMut<SummaryState>,
@@ -1512,7 +1575,7 @@ fn prepare_workout(
     if state.flow.is_none() {
         summary.reset();
     }
-    start_launch(&session, &mut launch, &mut state);
+    start_launch(&session, &custom, &mut launch, &mut state);
     if state.stage() == Some(Stage::Demonstration) {
         state.finish_demonstration();
     }
@@ -2868,6 +2931,105 @@ mod tests {
             "session.json still carries the default target after the session"
         );
         assert_eq!(reloaded.training.sets, session.quick_start().sets());
+    }
+
+    #[test]
+    fn a_custom_exercise_quick_start_is_forced_into_demo_only_and_completes_a_record() {
+        let custom_id = ExerciseId::custom("demo_move").expect("custom id");
+        let mut state = WorkoutState::default();
+        // Even an assessed request is forced to no-recognition companion mode.
+        state.begin_quick_start_in_mode(
+            QuickStart::new(custom_id, 2, 15, 60),
+            true,
+            RecordMode::Assessed,
+        );
+        state.set_exercise_names([(custom_id, "我的示范动作".to_string())]);
+        assert!(state.is_demo_only());
+        assert_eq!(state.exercise_name(custom_id), "我的示范动作");
+        state.finish_demonstration();
+        assert_eq!(state.stage(), Some(Stage::Training));
+        for _ in 0..12 {
+            assert!(state.manual_rep());
+        }
+        assert_eq!(state.reps(), 12);
+        state.finish_manual_set().expect("manual set ends");
+        assert_eq!(state.completed_sets(), 1);
+        state.stop();
+        let record = state
+            .training_record(11, 1_000, 1_240)
+            .expect("custom practice record");
+        assert_eq!(record.exercise_id(), custom_id);
+        assert_eq!(record.mode(), RecordMode::DemoOnly);
+        assert_eq!(record.completed_sets(), 1);
+        assert_eq!(record.sets()[0].reps, 12);
+        assert_eq!(record.sets()[0].target_reps, 15);
+    }
+
+    #[test]
+    fn a_plan_day_runs_builtin_and_custom_slots_in_their_own_modes() {
+        let custom_id = ExerciseId::custom("demo_move").expect("custom id");
+        let day = raiden_plan::PlanDay::with_inter_exercise_rest(
+            vec![
+                raiden_plan::PlanExercise::new(ExerciseId::GobletSquat, 1, 10, 60),
+                raiden_plan::PlanExercise::new(custom_id, 1, 15, 60),
+            ],
+            60,
+        );
+        let launch = PlanLaunch::new("mixed", "混合计划", 0, day);
+        let mut state = WorkoutState::default();
+        let mut history = TrainingHistory::new();
+        state.begin_plan_day(&launch, false);
+        state.set_exercise_names([
+            (ExerciseId::GobletSquat, "哑铃高脚杯深蹲".to_string()),
+            (custom_id, "我的示范动作".to_string()),
+        ]);
+        assert_eq!(state.exercise_id(), ExerciseId::GobletSquat);
+        assert!(!state.is_demo_only(), "the built-in slot stays assessed");
+        state.finish_demonstration();
+        state.mark_station_ready();
+        state.start_set();
+        assert!(state.analyzer.is_some());
+        state.end_set().expect("builtin set finished");
+        if state.is_resting() {
+            state.skip_rest();
+        }
+        assert!(state.is_awaiting_save());
+        let group = state.take_session_group(|| history.next_session_group());
+        let record = state
+            .training_record(group, 1_000, 1_100)
+            .expect("builtin record");
+        assert_eq!(record.mode(), RecordMode::Assessed);
+        history.push(record);
+        state.report_save(HistoryWrite::Saved);
+        assert_eq!(state.stage(), Some(Stage::InterExerciseRest));
+        state.skip_rest();
+        assert_eq!(state.stage(), Some(Stage::Demonstration));
+        assert_eq!(state.exercise_id(), custom_id);
+        assert!(
+            state.is_demo_only(),
+            "custom plan slot switches to companion mode"
+        );
+        assert_eq!(state.exercise_name(custom_id), "我的示范动作");
+        state.finish_demonstration();
+        assert_eq!(state.stage(), Some(Stage::Training));
+        for _ in 0..15 {
+            assert!(state.manual_rep());
+        }
+        state.finish_manual_set().expect("custom manual set ends");
+        if state.is_resting() {
+            state.skip_rest();
+        }
+        if !state.is_awaiting_save() {
+            state.stop();
+        }
+        assert!(state.is_awaiting_save());
+        let group = state.take_session_group(|| history.next_session_group());
+        let record = state
+            .training_record(group, 1_100, 1_300)
+            .expect("custom record");
+        assert_eq!(record.exercise_id(), custom_id);
+        assert_eq!(record.mode(), RecordMode::DemoOnly);
+        assert_eq!(record.sets()[0].reps, 15);
     }
 
     #[test]

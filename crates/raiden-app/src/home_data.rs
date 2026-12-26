@@ -150,29 +150,46 @@ pub fn recent_trend(history: &TrainingHistory) -> Option<RecentTrend> {
     Some(RecentTrend {
         records: history.len(),
         exercise,
-        summary: history.summary(exercise.spec()),
+        summary: history.summary_for(exercise, exercise.spec()),
     })
 }
 
 /// Card heading that names the exercise the trend belongs to.
+#[allow(
+    dead_code,
+    reason = "pure built-in-only trend heading retained for home_data tests"
+)]
 pub fn trend_title(trend: &RecentTrend) -> String {
+    trend_title_for(trend, trend.exercise.spec().name_zh)
+}
+
+/// Card heading when the caller resolves a custom action's own name.
+pub fn trend_title_for(trend: &RecentTrend, exercise_name: &str) -> String {
     format!(
-        "最近一次动作 · {} · 最近 {} 次评估",
-        trend.exercise.spec().name_zh,
+        "最近一次动作 · {exercise_name} · 最近 {} 次评估",
         trend.summary.trend_sessions
     )
 }
 
 /// One line with the three metric averages for the latest exercise.
+#[allow(
+    dead_code,
+    reason = "pure built-in-only trend averages retained for home_data tests"
+)]
 pub fn trend_averages_line(trend: &RecentTrend) -> String {
+    trend_averages_line_for(trend, trend.exercise.spec().name_zh)
+}
+
+/// One line with the three metric averages using a resolved display name.
+pub fn trend_averages_line_for(trend: &RecentTrend, exercise_name: &str) -> String {
     if trend.summary.trend_sessions == 0 {
-        return format!("{} · 暂无姿态评估记录", trend.exercise.spec().name_zh);
+        return format!("{exercise_name} · 暂无姿态评估记录");
     }
     let spec = trend.exercise.spec();
     let values = trend.summary.averages.values;
     format!(
         "{} {} {:.0}% · {} {:.0}% · {} {:.0}%",
-        spec.name_zh,
+        exercise_name,
         spec.metrics[0].name,
         values[0] * 100.0,
         spec.metrics[1].name,

@@ -19,14 +19,96 @@
 //! `push_frame(timestamp, pose: Option<&Pose>)` — to preserve determinism and
 //! behaviour bit-for-bit. Generic events mirror the squat events one-to-one.
 
+use std::fmt;
 use std::time::Duration;
 
 use raiden_pose::keypoint::Pose;
 
 pub mod biceps_curl;
+pub mod custom;
 pub mod lateral_raise;
 pub mod reverse_lunge;
 pub mod standing_press;
+
+pub use custom::CustomExercise;
+
+/// Prefix that marks a locally imported custom exercise id in persisted data.
+pub const CUSTOM_EXERCISE_ID_PREFIX: &str = "custom:";
+/// Longest accepted slug for a local custom exercise directory and id.
+pub const CUSTOM_EXERCISE_SLUG_MAX: usize = 48;
+/// Maximum bytes of a serialized custom id (`custom:` + slug).
+pub const CUSTOM_EXERCISE_ID_MAX: usize =
+    CUSTOM_EXERCISE_ID_PREFIX.len() + CUSTOM_EXERCISE_SLUG_MAX;
+
+/// Validated slug of a local custom exercise, stored inline so [`ExerciseId`]
+/// stays a small `Copy` value across plans, history and UI snapshots.
+#[derive(Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct CustomExerciseId {
+    bytes: [u8; CUSTOM_EXERCISE_ID_MAX],
+    len: u8,
+}
+
+impl CustomExerciseId {
+    /// Builds an inline custom id from a validated slug.
+    pub fn from_slug(slug: &str) -> Option<Self> {
+        if !valid_custom_slug(slug) {
+            return None;
+        }
+        let full_len = CUSTOM_EXERCISE_ID_PREFIX.len() + slug.len();
+        if full_len > CUSTOM_EXERCISE_ID_MAX {
+            return None;
+        }
+        let mut bytes = [0u8; CUSTOM_EXERCISE_ID_MAX];
+        bytes[..CUSTOM_EXERCISE_ID_PREFIX.len()]
+            .copy_from_slice(CUSTOM_EXERCISE_ID_PREFIX.as_bytes());
+        bytes[CUSTOM_EXERCISE_ID_PREFIX.len()..full_len].copy_from_slice(slug.as_bytes());
+        Some(Self {
+            bytes,
+            len: full_len as u8,
+        })
+    }
+
+    /// Stable serialized form, e.g. `custom:my_move`.
+    pub fn as_str(&self) -> &str {
+        std::str::from_utf8(&self.bytes[..usize::from(self.len)]).unwrap_or("")
+    }
+
+    /// Slug after the prefix, matching the local directory name.
+    pub fn slug(&self) -> &str {
+        self.as_str()
+            .strip_prefix(CUSTOM_EXERCISE_ID_PREFIX)
+            .unwrap_or("")
+    }
+
+    const fn placeholder() -> Self {
+        let source = b"custom:__custom__";
+        let mut bytes = [0u8; CUSTOM_EXERCISE_ID_MAX];
+        let mut index = 0;
+        while index < source.len() {
+            bytes[index] = source[index];
+            index += 1;
+        }
+        Self {
+            bytes,
+            len: source.len() as u8,
+        }
+    }
+}
+
+impl fmt::Debug for CustomExerciseId {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str(self.as_str())
+    }
+}
+
+/// Whether `slug` is safe as one directory name under `custom-exercises\`.
+pub fn valid_custom_slug(slug: &str) -> bool {
+    !slug.is_empty()
+        && slug.len() <= CUSTOM_EXERCISE_SLUG_MAX
+        && slug.bytes().all(|byte| {
+            byte.is_ascii_lowercase() || byte.is_ascii_digit() || matches!(byte, b'_' | b'-')
+        })
+}
 
 /// Stable exercise identifier. Written to plans/history in later schema
 /// versions, so the string form must never change or be reused.
@@ -42,6 +124,8 @@ pub enum ExerciseId {
     BicepsCurl,
     /// 哑铃侧平举 — metadata only in #22.
     LateralRaise,
+    /// A locally imported custom exercise (`custom:<slug>`).
+    Custom(CustomExerciseId),
 }
 
 impl ExerciseId {
@@ -54,26 +138,58 @@ impl ExerciseId {
         Self::LateralRaise,
     ];
 
-    /// Stable snake-case id, e.g. `goblet_squat`.
-    pub const fn as_str(self) -> &'static str {
+    /// Builds a custom exercise id from its validated directory slug.
+    pub fn custom(slug: &str) -> Option<Self> {
+        CustomExerciseId::from_slug(slug).map(Self::Custom)
+    }
+
+    /// Whether this id refers to a locally stored custom exercise.
+    pub const fn is_custom(self) -> bool {
+        matches!(self, Self::Custom(_))
+    }
+
+    /// Slug of a custom id (`custom:<slug>` → `<slug>`), or `None` for a
+    /// built-in exercise.
+    pub fn custom_slug(&self) -> Option<&str> {
+        match self {
+            Self::Custom(id) => Some(id.slug()),
+            _ => None,
+        }
+    }
+
+    /// Stable snake-case id, e.g. `goblet_squat`, or `custom:<slug>`.
+    pub fn as_str(&self) -> &str {
         match self {
             Self::GobletSquat => "goblet_squat",
             Self::ReverseLunge => "reverse_lunge",
             Self::StandingPress => "standing_press",
             Self::BicepsCurl => "biceps_curl",
             Self::LateralRaise => "lateral_raise",
+            Self::Custom(id) => id.as_str(),
         }
     }
 
     /// Parses a stable id string. Unknown ids return `None` so corrupted
     /// persisted data can be dropped instead of panicking.
     pub fn parse(value: &str) -> Option<Self> {
-        Self::ALL.into_iter().find(|id| id.as_str() == value)
+        Self::ALL
+            .into_iter()
+            .find(|id| id.as_str() == value)
+            .or_else(|| {
+                value
+                    .strip_prefix(CUSTOM_EXERCISE_ID_PREFIX)
+                    .and_then(Self::custom)
+            })
     }
 
-    /// Metadata for this exercise in the built-in registry.
+    /// Metadata for this exercise in the built-in registry. Custom exercises
+    /// resolve to a generic metadata template; the local library owns their
+    /// names, tips and clip.
     pub fn spec(self) -> &'static ExerciseSpec {
-        spec_for(self).expect("every ExerciseId has a registry entry")
+        match self {
+            Self::Custom(_) => &CUSTOM_EXERCISE_SPEC,
+            _ => spec_for(self).expect("every ExerciseId has a registry entry"),
+        }
     }
 }
 
@@ -551,6 +667,65 @@ pub const LATERAL_RAISE_SPEC: ExerciseSpec = ExerciseSpec {
             unit: "%",
             trend: MetricTrendText {
                 insufficient: "数据还少，暂时看不出变化 –",
+                improving: "节奏偏快的情况在减少 ↑",
+                stable: "整体比较稳定 →",
+                slipping: "节奏偏快的情况略有增加，可以试着放慢 ↓",
+            },
+        },
+    ],
+};
+
+/// Generic metadata template for locally imported custom exercises. Their
+/// real name, default sets/reps, tips and clip live in the local custom
+/// exercise library; this template only lets shared plan/history/quick-start
+/// code stay total without touching the five built-in registry entries.
+pub const CUSTOM_EXERCISE_SPEC: ExerciseSpec = ExerciseSpec {
+    id: ExerciseId::Custom(CustomExerciseId::placeholder()),
+    name_zh: "自定义动作",
+    muscle_group_zh: "本地自定义动作",
+    equipment: Equipment::Bodyweight,
+    camera_position: CameraPosition::Front,
+    not_evaluated_zh: &["姿态质量指标"],
+    typical_duration_minutes: 5,
+    rep_range: RepRange {
+        min: 1,
+        max: 99,
+        default: 10,
+    },
+    default_sets: 3,
+    default_rest_seconds: 60,
+    has_analyzer: false,
+    default_demo_mode: DemoMode::Full,
+    tempo_seconds: 3,
+    metrics: [
+        MetricSpec {
+            name: "动作幅度",
+            direction: MetricDirection::HigherIsBetter,
+            unit: "%",
+            trend: MetricTrendText {
+                insufficient: "组数还少，暂时看不出变化 –",
+                improving: "逐步更充分 ↑",
+                stable: "整体比较稳定 →",
+                slipping: "略有回落，下次可以多留意 ↓",
+            },
+        },
+        MetricSpec {
+            name: "左右对称度",
+            direction: MetricDirection::HigherIsBetter,
+            unit: "%",
+            trend: MetricTrendText {
+                insufficient: "组数还少，暂时看不出变化 –",
+                improving: "左右越来越接近 ↑",
+                stable: "整体比较稳定 →",
+                slipping: "左右差异略有增加，可以多留意 ↓",
+            },
+        },
+        MetricSpec {
+            name: "上-下节奏",
+            direction: MetricDirection::LowerIsBetter,
+            unit: "%",
+            trend: MetricTrendText {
+                insufficient: "组数还少，暂时看不出变化 –",
                 improving: "节奏偏快的情况在减少 ↑",
                 stable: "整体比较稳定 →",
                 slipping: "节奏偏快的情况略有增加，可以试着放慢 ↓",

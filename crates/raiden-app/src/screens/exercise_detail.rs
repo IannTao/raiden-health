@@ -18,6 +18,7 @@ use bevy::prelude::*;
 use bevy::ui_widgets::observe;
 
 use crate::avatar::{CameraPreset, DemoClock, OrbitCamera, demo::SLOW_MOTION_RATE};
+use crate::custom_exercises::CustomExercises;
 use crate::exercise_catalog;
 use crate::history::TrainingHistoryResource;
 use crate::quick_start::QuickStart;
@@ -25,7 +26,7 @@ use crate::screens::Screen;
 use crate::session::AppSession;
 use crate::workout::WorkoutLaunch;
 use crate::{scroll, theme, ui};
-use raiden_exercise::{ExerciseId, ExerciseSpec};
+use raiden_exercise::{CustomExercise, ExerciseId, ExerciseSpec, RepRange};
 
 const PANEL: Color = Color::srgba(0.043, 0.055, 0.071, 0.9);
 const PANEL_BORDER: Color = Color::srgba(0.29, 0.34, 0.40, 0.7);
@@ -41,6 +42,22 @@ pub const VIEW_HINT: &str = "鼠标左键拖动旋转视角 · 滚轮缩放 · �
 /// Confirmation shown after 「仅观看示范」.
 pub const WATCH_ONLY_NOTICE: &str =
     "就留在这里慢慢看。想开始的时候，点右下角的「直接开始单次训练」即可。";
+/// Custom-action explanation box title and body.
+pub const CUSTOM_DETAIL_TITLE: &str = "自定义动作说明";
+pub const CUSTOM_DETAIL_NOTE: &str = "这个动作来自本机自定义动作库，目前以无识别伴练模式运行：不评估姿态质量，只记录完成组数、完成次数与训练时长。";
+/// Generic custom guide lines when the metadata tips are empty.
+const CUSTOM_FALLBACK_TIPS: [&str; 2] = [
+    "跟着 3D 示范熟悉这个自定义动作的整体节奏。",
+    "保持均匀呼吸，按自己的节奏完成每一次。",
+];
+const CUSTOM_CAUTIONS: [&str; 2] = [
+    "全程用自己舒适的速度，不必刻意追求很快或幅度很大。",
+    "如果出现疼痛或明显不适，请立即停止并休息，不必勉强继续。",
+];
+const CUSTOM_STANCE: [&str; 2] = [
+    "目前以无识别伴练模式运行，不需要打开摄像头。",
+    "站在屏幕前 2–3 米，跟着 3D 示范按自己的节奏完成即可。",
+];
 
 const LABEL_PAUSE: &str = "暂停";
 const LABEL_PLAY: &str = "播放";
@@ -262,10 +279,42 @@ pub fn plugin(app: &mut App) {
         );
 }
 
-fn prepare_detail(session: Res<AppSession>, mut detail: ResMut<ExerciseDetailState>) {
+fn prepare_detail(
+    session: Res<AppSession>,
+    custom: Res<CustomExercises>,
+    mut detail: ResMut<ExerciseDetailState>,
+) {
     let exercise = detail.exercise;
-    detail.quick_start = session.quick_start().with_exercise(exercise);
+    let rest_seconds = session.quick_start().rest_seconds();
+    detail.quick_start = match custom.metadata(exercise) {
+        Some(metadata) => QuickStart::new(
+            exercise,
+            metadata.default_sets,
+            metadata.default_reps,
+            rest_seconds,
+        ),
+        None => session.quick_start().with_exercise(exercise),
+    };
     detail.watching_only = false;
+}
+
+fn detail_meta_line(exercise: ExerciseId, custom: &CustomExercises) -> String {
+    match custom.metadata(exercise) {
+        Some(metadata) => format!(
+            "{} · 参考节拍 {} 秒 / 次 · 无识别伴练模式",
+            exercise_catalog::CUSTOM_TAG,
+            metadata.tempo_seconds
+        ),
+        None => {
+            let spec = exercise.spec();
+            format!(
+                "{} · {} · 推荐机位 {}",
+                spec.muscle_group_zh,
+                spec.equipment.label_zh(),
+                spec.camera_position.label_zh()
+            )
+        }
+    }
 }
 
 fn setup(
@@ -273,6 +322,7 @@ fn setup(
     detail: Res<ExerciseDetailState>,
     session: Res<AppSession>,
     history: Res<TrainingHistoryResource>,
+    custom: Res<CustomExercises>,
     mut next_screen: ResMut<NextState<Screen>>,
 ) {
     if !session.can_start_workout() {
@@ -281,8 +331,21 @@ fn setup(
     }
 
     let quick = detail.quick_start;
-    let spec = quick.spec();
     let completed_runs = history.0.completed_runs(quick.exercise());
+    let name = custom.name_zh(quick.exercise());
+    let meta = detail_meta_line(quick.exercise(), &custom);
+    let duration = if quick.exercise().is_custom() {
+        format!(
+            "{} · 参考节拍 {} 秒 / 次",
+            exercise_catalog::CUSTOM_TAG,
+            custom.tempo_seconds(quick.exercise())
+        )
+    } else {
+        format!(
+            "单次预计时长 约 {} 分钟",
+            quick.exercise().spec().typical_duration_minutes
+        )
+    };
 
     commands
         .spawn((
@@ -297,7 +360,7 @@ fn setup(
             DespawnOnExit(Screen::ExerciseDetail),
         ))
         .with_children(|root| {
-            root.spawn(top_bar(spec));
+            root.spawn(top_bar(name, meta, duration));
             root.spawn(Node {
                 width: percent(100),
                 flex_grow: 1.0,
@@ -308,12 +371,12 @@ fn setup(
             })
             .with_children(|row| {
                 row.spawn(left_stage_column());
-                spawn_read_panel(row, detail.quick_start, completed_runs);
+                spawn_read_panel(row, detail.quick_start, completed_runs, &custom);
             });
         });
 }
 
-fn top_bar(spec: &'static ExerciseSpec) -> impl Bundle {
+fn top_bar(name: String, meta: String, duration: String) -> impl Bundle {
     (
         Node {
             width: percent(100),
@@ -346,17 +409,8 @@ fn top_bar(spec: &'static ExerciseSpec) -> impl Bundle {
                 },
                 children![
                     ui::text("RAIDEN HEALTH · 3D 动作详情", 12.0, theme::ACCENT),
-                    ui::text(spec.name_zh, 26.0, theme::TEXT_PRIMARY),
-                    ui::text(
-                        format!(
-                            "{} · {} · 推荐机位 {}",
-                            spec.muscle_group_zh,
-                            spec.equipment.label_zh(),
-                            spec.camera_position.label_zh()
-                        ),
-                        14.0,
-                        theme::TEXT_MUTED
-                    ),
+                    ui::text(name, 26.0, theme::TEXT_PRIMARY),
+                    ui::text(meta, 14.0, theme::TEXT_MUTED),
                 ],
             ),
             (
@@ -367,11 +421,7 @@ fn top_bar(spec: &'static ExerciseSpec) -> impl Bundle {
                     ..default()
                 },
                 children![
-                    ui::text(
-                        format!("单次预计时长 约 {} 分钟", spec.typical_duration_minutes),
-                        13.0,
-                        theme::TEXT_MUTED
-                    ),
+                    ui::text(duration, 13.0, theme::TEXT_MUTED),
                     ui::text("循环示范 · 可暂停观察", 13.0, theme::ACCENT),
                 ],
             ),
@@ -494,9 +544,12 @@ fn spawn_read_panel(
     parent: &mut ChildSpawnerCommands<'_>,
     quick: QuickStart,
     completed_runs: usize,
+    custom: &CustomExercises,
 ) {
-    let spec = quick.spec();
-    let guide = guide_for(quick.exercise());
+    let exercise = quick.exercise();
+    let guide = guide_for(exercise);
+    let metadata = custom.metadata(exercise);
+    let meta_line = detail_meta_line(exercise, custom);
     parent
         .spawn((
             Node {
@@ -530,22 +583,88 @@ fn spawn_read_panel(
                 },
                 |reading| {
                     reading.spawn(ui::text(
-                        format!(
-                            "{} · 累计完成次数 {completed_runs}",
-                            exercise_catalog::meta_label(spec)
-                        ),
+                        format!("{meta_line} · 累计完成次数 {completed_runs}"),
                         13.0,
                         theme::TEXT_MUTED,
                     ));
-                    reading.spawn(guide_section("动作要点", guide.key_points));
-                    reading.spawn(guide_section("温和注意点", guide.cautions));
-                    reading.spawn(guide_section("推荐站位示意", guide.stance));
-                    reading.spawn(not_evaluated_box(spec));
+                    if let Some(metadata) = metadata {
+                        reading.spawn(custom_guide_section(metadata));
+                        reading.spawn(static_guide_section("温和注意点", &CUSTOM_CAUTIONS));
+                        reading.spawn(static_guide_section("推荐站位示意", &CUSTOM_STANCE));
+                        reading.spawn(custom_notice_box());
+                    } else {
+                        reading.spawn(guide_section("动作要点", guide.key_points));
+                        reading.spawn(guide_section("温和注意点", guide.cautions));
+                        reading.spawn(guide_section("推荐站位示意", guide.stance));
+                        reading.spawn(not_evaluated_box(exercise.spec()));
+                    }
                 },
             );
-            panel.spawn(params_section(quick));
-            panel.spawn(action_buttons());
+            panel.spawn(params_section(quick, custom.rep_range(exercise)));
+            panel.spawn(action_buttons(exercise.is_custom()));
         });
+}
+
+fn custom_guide_section(metadata: &CustomExercise) -> impl Bundle {
+    let lines: Vec<String> = if metadata.tips_zh.is_empty() {
+        CUSTOM_FALLBACK_TIPS
+            .iter()
+            .map(|line| (*line).to_string())
+            .collect()
+    } else {
+        metadata.tips_zh.clone()
+    };
+    dynamic_guide_section("动作要点", lines)
+}
+
+fn static_guide_section(title: &'static str, lines: &'static [&'static str]) -> impl Bundle {
+    let lines: Vec<String> = lines.iter().map(|line| (*line).to_string()).collect();
+    dynamic_guide_section(title, lines)
+}
+
+fn dynamic_guide_section(title: &'static str, lines: Vec<String>) -> impl Bundle {
+    (
+        Node {
+            width: percent(100),
+            flex_direction: FlexDirection::Column,
+            row_gap: px(4),
+            ..default()
+        },
+        children![
+            ui::text(title, 15.0, theme::ACCENT),
+            (
+                Node {
+                    width: percent(100),
+                    flex_direction: FlexDirection::Column,
+                    row_gap: px(2),
+                    ..default()
+                },
+                Children::spawn(SpawnIter(lines.into_iter().map(|line| {
+                    (ui::paragraph(format!("· {line}"), 13.0, theme::TEXT_MUTED),)
+                }))),
+            ),
+        ],
+    )
+}
+
+fn custom_notice_box() -> impl Bundle {
+    (
+        Node {
+            width: percent(100),
+            flex_direction: FlexDirection::Column,
+            row_gap: px(3),
+            padding: UiRect::all(px(10)),
+            border: UiRect::all(px(1)),
+            border_radius: BorderRadius::all(px(10)),
+            ..default()
+        },
+        BackgroundColor(theme::WARNING_SURFACE),
+        BorderColor::all(Color::srgb(0.29, 0.23, 0.13)),
+        children![
+            ui::text(CUSTOM_DETAIL_TITLE, 13.0, theme::WARNING),
+            ui::paragraph(CUSTOM_DETAIL_NOTE, 13.0, theme::TEXT_MUTED),
+        ],
+    )
 }
 
 fn guide_section(title: &'static str, lines: &'static [&'static str]) -> impl Bundle {
@@ -603,8 +722,7 @@ pub fn not_evaluated_text(spec: &ExerciseSpec) -> String {
     )
 }
 
-fn params_section(quick: QuickStart) -> impl Bundle {
-    let spec = quick.spec();
+fn params_section(quick: QuickStart, range: RepRange) -> impl Bundle {
     (
         Node {
             width: percent(100),
@@ -629,7 +747,7 @@ fn params_section(quick: QuickStart) -> impl Bundle {
             param_row(
                 "每组目标次数",
                 format!("{} 次", quick.target_reps()),
-                format!("范围 {}–{} 次", spec.rep_range.min, spec.rep_range.max),
+                format!("范围 {}–{} 次", range.min, range.max),
                 DetailField::Reps,
                 DetailParam::Reps,
             ),
@@ -718,7 +836,7 @@ fn params_summary(quick: QuickStart) -> String {
     )
 }
 
-fn action_buttons() -> impl Bundle {
+fn action_buttons(custom: bool) -> impl Bundle {
     (
         Node {
             width: percent(100),
@@ -747,12 +865,16 @@ fn action_buttons() -> impl Bundle {
             (
                 ui::button(LABEL_START, 15.0, ui::ButtonPalette::primary(), percent(49)),
                 observe(
-                    |_: On<PointerClick>,
-                     detail: Res<ExerciseDetailState>,
-                     session: Res<AppSession>,
-                     mut launch: ResMut<WorkoutLaunch>,
-                     mut next_screen: ResMut<NextState<Screen>>| {
-                        launch.request(detail.quick_start);
+                    move |_: On<PointerClick>,
+                          detail: Res<ExerciseDetailState>,
+                          session: Res<AppSession>,
+                          mut launch: ResMut<WorkoutLaunch>,
+                          mut next_screen: ResMut<NextState<Screen>>| {
+                        if custom {
+                            launch.request_demo_only(detail.quick_start);
+                        } else {
+                            launch.request(detail.quick_start);
+                        }
                         next_screen.set(session.workout_entry_screen());
                     },
                 ),
@@ -799,6 +921,8 @@ fn sync_status_text(
     }
     let message = if detail.watching_only {
         WATCH_ONLY_NOTICE
+    } else if detail.exercise.is_custom() && notice.0 == DEFAULT_NOTICE {
+        exercise_catalog::CUSTOM_DEMO_ONLY_NOTICE
     } else {
         notice.0
     };
