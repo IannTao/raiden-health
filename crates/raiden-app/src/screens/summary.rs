@@ -127,16 +127,19 @@ fn setup(
                         theme::TEXT_PRIMARY,
                     ));
                 }
-                if summary
+                let custom_records: Vec<RecordMode> = summary
                     .records
                     .iter()
-                    .any(|record| record.exercise_id().is_custom())
-                {
-                    page.spawn(ui::paragraph(
-                        crate::exercise_catalog::CUSTOM_DEMO_ONLY_NOTICE,
-                        15.0,
-                        theme::TEXT_MUTED,
-                    ));
+                    .filter(|record| record.exercise_id().is_custom())
+                    .map(TrainingRecord::mode)
+                    .collect();
+                if !custom_records.is_empty() {
+                    let notice = if custom_records.contains(&RecordMode::DemoOnly) {
+                        crate::exercise_catalog::CUSTOM_DEMO_ONLY_NOTICE
+                    } else {
+                        crate::exercise_catalog::CUSTOM_CAMERA_NOTICE
+                    };
+                    page.spawn(ui::paragraph(notice, 15.0, theme::TEXT_MUTED));
                 }
                 spawn_feel_card(page, record);
                 page.spawn(ui::paragraph(

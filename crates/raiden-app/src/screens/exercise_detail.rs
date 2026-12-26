@@ -44,7 +44,8 @@ pub const WATCH_ONLY_NOTICE: &str =
     "就留在这里慢慢看。想开始的时候，点右下角的「直接开始单次训练」即可。";
 /// Custom-action explanation box title and body.
 pub const CUSTOM_DETAIL_TITLE: &str = "自定义动作说明";
-pub const CUSTOM_DETAIL_NOTE: &str = "这个动作来自本机自定义动作库，目前以无识别伴练模式运行：不评估姿态质量，只记录完成组数、完成次数与训练时长。";
+pub const CUSTOM_DETAIL_NOTE: &str = "这个动作的动作曲线区分度不足或暂时不可用，目前以无识别伴练模式运行：不评估姿态质量，只记录完成组数、完成次数与训练时长。";
+pub const CUSTOM_DETAIL_NOTE_CAMERA: &str = "这个动作来自本机自定义动作库，动作曲线可用于摄像头自动计数，并按完成幅度、起落贴合度和节奏给出温和轻提示；也可以随时切换到无识别伴练。";
 /// Generic custom guide lines when the metadata tips are empty.
 const CUSTOM_FALLBACK_TIPS: [&str; 2] = [
     "跟着 3D 示范熟悉这个自定义动作的整体节奏。",
@@ -57,6 +58,10 @@ const CUSTOM_CAUTIONS: [&str; 2] = [
 const CUSTOM_STANCE: [&str; 2] = [
     "目前以无识别伴练模式运行，不需要打开摄像头。",
     "站在屏幕前 2–3 米，跟着 3D 示范按自己的节奏完成即可。",
+];
+const CUSTOM_STANCE_CAMERA: [&str; 2] = [
+    "把摄像头放在正前方，站稳后让肩膀、髋部、膝盖和脚踝保持在画面内。",
+    "跟着 3D 示范的节奏完成动作，幅度和节奏会通过实时轻提示呈现。",
 ];
 
 const LABEL_PAUSE: &str = "暂停";
@@ -301,9 +306,14 @@ fn prepare_detail(
 fn detail_meta_line(exercise: ExerciseId, custom: &CustomExercises) -> String {
     match custom.metadata(exercise) {
         Some(metadata) => format!(
-            "{} · 参考节拍 {} 秒 / 次 · 无识别伴练模式",
+            "{} · 参考节拍 {} 秒 / 次 · {}",
             exercise_catalog::CUSTOM_TAG,
-            metadata.tempo_seconds
+            metadata.tempo_seconds,
+            if custom.supports_camera_counting(exercise) {
+                "摄像头自动计数"
+            } else {
+                "无识别伴练模式"
+            }
         ),
         None => {
             let spec = exercise.spec();
@@ -549,6 +559,7 @@ fn spawn_read_panel(
     let exercise = quick.exercise();
     let guide = guide_for(exercise);
     let metadata = custom.metadata(exercise);
+    let camera_ready = custom.supports_camera_counting(exercise);
     let meta_line = detail_meta_line(exercise, custom);
     parent
         .spawn((
@@ -590,8 +601,19 @@ fn spawn_read_panel(
                     if let Some(metadata) = metadata {
                         reading.spawn(custom_guide_section(metadata));
                         reading.spawn(static_guide_section("温和注意点", &CUSTOM_CAUTIONS));
-                        reading.spawn(static_guide_section("推荐站位示意", &CUSTOM_STANCE));
-                        reading.spawn(custom_notice_box());
+                        reading.spawn(static_guide_section(
+                            "推荐站位示意",
+                            if camera_ready {
+                                &CUSTOM_STANCE_CAMERA
+                            } else {
+                                &CUSTOM_STANCE
+                            },
+                        ));
+                        reading.spawn(custom_notice_box(if camera_ready {
+                            CUSTOM_DETAIL_NOTE_CAMERA
+                        } else {
+                            CUSTOM_DETAIL_NOTE
+                        }));
                     } else {
                         reading.spawn(guide_section("动作要点", guide.key_points));
                         reading.spawn(guide_section("温和注意点", guide.cautions));
@@ -601,7 +623,8 @@ fn spawn_read_panel(
                 },
             );
             panel.spawn(params_section(quick, custom.rep_range(exercise)));
-            panel.spawn(action_buttons(exercise.is_custom()));
+            let demo_only = exercise.is_custom() && !camera_ready;
+            panel.spawn(action_buttons(demo_only));
         });
 }
 
@@ -647,7 +670,7 @@ fn dynamic_guide_section(title: &'static str, lines: Vec<String>) -> impl Bundle
     )
 }
 
-fn custom_notice_box() -> impl Bundle {
+fn custom_notice_box(note: &'static str) -> impl Bundle {
     (
         Node {
             width: percent(100),
@@ -662,7 +685,7 @@ fn custom_notice_box() -> impl Bundle {
         BorderColor::all(Color::srgb(0.29, 0.23, 0.13)),
         children![
             ui::text(CUSTOM_DETAIL_TITLE, 13.0, theme::WARNING),
-            ui::paragraph(CUSTOM_DETAIL_NOTE, 13.0, theme::TEXT_MUTED),
+            ui::paragraph(note, 13.0, theme::TEXT_MUTED),
         ],
     )
 }
@@ -836,7 +859,7 @@ fn params_summary(quick: QuickStart) -> String {
     )
 }
 
-fn action_buttons(custom: bool) -> impl Bundle {
+fn action_buttons(demo_only: bool) -> impl Bundle {
     (
         Node {
             width: percent(100),
@@ -870,7 +893,7 @@ fn action_buttons(custom: bool) -> impl Bundle {
                           session: Res<AppSession>,
                           mut launch: ResMut<WorkoutLaunch>,
                           mut next_screen: ResMut<NextState<Screen>>| {
-                        if custom {
+                        if demo_only {
                             launch.request_demo_only(detail.quick_start);
                         } else {
                             launch.request(detail.quick_start);
@@ -914,6 +937,7 @@ fn sync_param_texts(
 fn sync_status_text(
     detail: Res<ExerciseDetailState>,
     notice: Res<DetailNotice>,
+    custom: Res<CustomExercises>,
     mut texts: Query<&mut Text, With<DetailStatusText>>,
 ) {
     if !detail.is_changed() && !notice.is_changed() {
@@ -922,7 +946,11 @@ fn sync_status_text(
     let message = if detail.watching_only {
         WATCH_ONLY_NOTICE
     } else if detail.exercise.is_custom() && notice.0 == DEFAULT_NOTICE {
-        exercise_catalog::CUSTOM_DEMO_ONLY_NOTICE
+        if custom.supports_camera_counting(detail.exercise) {
+            CUSTOM_DETAIL_NOTE_CAMERA
+        } else {
+            exercise_catalog::CUSTOM_DEMO_ONLY_NOTICE
+        }
     } else {
         notice.0
     };

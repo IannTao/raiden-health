@@ -5234,6 +5234,7 @@ version = "0.1.0"
 name = "raiden-exercise"
 version = "0.1.0"
 dependencies = [
+ "raiden-motion",
  "raiden-pose",
 ]
 

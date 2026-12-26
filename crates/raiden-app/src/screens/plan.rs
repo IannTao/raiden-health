@@ -1651,6 +1651,11 @@ fn custom_action_card(card: CustomActionCard, confirming_delete: bool) -> impl B
     let meta = exercise_catalog::custom_meta_label(&card);
     let defaults = exercise_catalog::custom_defaults_label(&card);
     let completed = format!("累计完成次数 {}", card.completed_runs);
+    let notice = if card.camera_counting {
+        exercise_catalog::CUSTOM_CAMERA_NOTICE
+    } else {
+        exercise_catalog::CUSTOM_DEMO_ONLY_NOTICE
+    };
     let tips = if card.tips_zh.is_empty() {
         "暂无要点文案；可以直接打开 3D 详情观看示范。".to_string()
     } else {
@@ -1697,11 +1702,7 @@ fn custom_action_card(card: CustomActionCard, confirming_delete: bool) -> impl B
             ui::text(defaults, 14.0, theme::TEXT_MUTED),
             ui::text(completed, 14.0, theme::ACCENT),
             ui::paragraph(tips, 12.5, theme::TEXT_FAINT),
-            ui::paragraph(
-                exercise_catalog::CUSTOM_DEMO_ONLY_NOTICE,
-                12.5,
-                theme::TEXT_MUTED
-            ),
+            ui::paragraph(notice, 12.5, theme::TEXT_MUTED),
             (
                 Node {
                     width: percent(100),

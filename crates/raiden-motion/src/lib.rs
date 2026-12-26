@@ -25,10 +25,15 @@ pub mod segment;
 pub mod solver;
 
 pub use clip::KinematicTemplate as MotionTemplate;
-pub use clip::{KinematicDriver, KinematicTemplate, PHASE_SAMPLE_COUNT};
+pub use clip::{
+    GENERIC_2D_ROLES, GENERIC_MAX_CYCLE_SECONDS, GENERIC_MIN_AMPLITUDE_RAD,
+    GENERIC_MIN_CYCLE_SECONDS, GENERIC_MIN_HYSTERESIS_GAP_RAD, KinematicDriver, KinematicTemplate,
+    PHASE_SAMPLE_COUNT, has_generic_2d_mapping,
+};
 pub use error::{MotionError as Error, OcclusionInterval};
 pub use geometry::CORE_BONE_COUNT;
 pub use pose3d::{KEYPOINT_COUNT, Pose3dFrame, Pose3dSequence, coco, h36m};
+pub use raiden_avatar::BoneRole;
 
 /// Explicit crop applied before filtering and segmentation.
 #[derive(Debug, Clone, Copy, PartialEq)]

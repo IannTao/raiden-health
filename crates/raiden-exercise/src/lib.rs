@@ -26,6 +26,7 @@ use raiden_pose::keypoint::Pose;
 
 pub mod biceps_curl;
 pub mod custom;
+pub mod generic;
 pub mod lateral_raise;
 pub mod reverse_lunge;
 pub mod standing_press;
@@ -710,14 +711,14 @@ pub const CUSTOM_EXERCISE_SPEC: ExerciseSpec = ExerciseSpec {
             },
         },
         MetricSpec {
-            name: "左右对称度",
+            name: "动作贴合度",
             direction: MetricDirection::HigherIsBetter,
             unit: "%",
             trend: MetricTrendText {
                 insufficient: "组数还少，暂时看不出变化 –",
-                improving: "左右越来越接近 ↑",
+                improving: "起落越来越贴合示范曲线 ↑",
                 stable: "整体比较稳定 →",
-                slipping: "左右差异略有增加，可以多留意 ↓",
+                slipping: "略有偏离，下次可以跟着示范的起落节奏 ↓",
             },
         },
         MetricSpec {

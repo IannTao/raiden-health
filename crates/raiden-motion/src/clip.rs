@@ -20,6 +20,36 @@ use crate::solver::SolvedPose;
 pub const SCHEMA_VERSION: u32 = 1;
 /// Number of normalized-phase samples in a [`KinematicTemplate`] reference curve.
 pub const PHASE_SAMPLE_COUNT: usize = 65;
+/// Minimum primary-driver amplitude (radians, about 20 degrees) for the
+/// generic camera counter to treat a template as distinguishable from jitter.
+pub const GENERIC_MIN_AMPLITUDE_RAD: f32 = 0.35;
+/// Minimum gap between the hysteresis peak/valley thresholds.
+pub const GENERIC_MIN_HYSTERESIS_GAP_RAD: f32 = 0.15;
+/// Shortest cycle the generic counter accepts (very fast clips are ambiguous).
+pub const GENERIC_MIN_CYCLE_SECONDS: f32 = 0.30;
+/// Longest cycle the generic counter accepts (longer clips are not rep cycles).
+pub const GENERIC_MAX_CYCLE_SECONDS: f32 = 30.0;
+/// Core roles the generic 2D camera mappings can measure from COCO-17 points.
+pub const GENERIC_2D_ROLES: [BoneRole; 13] = [
+    BoneRole::Hips,
+    BoneRole::Spine,
+    BoneRole::Chest,
+    BoneRole::Neck,
+    BoneRole::Head,
+    BoneRole::LeftUpperArm,
+    BoneRole::RightUpperArm,
+    BoneRole::LeftForeArm,
+    BoneRole::RightForeArm,
+    BoneRole::LeftThigh,
+    BoneRole::RightThigh,
+    BoneRole::LeftShin,
+    BoneRole::RightShin,
+];
+
+/// Whether `role` has a deterministic 2D COCO-17 angle mapping.
+pub fn has_generic_2d_mapping(role: BoneRole) -> bool {
+    GENERIC_2D_ROLES.contains(&role)
+}
 
 /// One canonical-pose keyframe with root motion.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -235,6 +265,42 @@ impl KinematicTemplate {
             phase_sample_count: PHASE_SAMPLE_COUNT,
             drivers,
         }
+    }
+
+    /// Picks the best driver that the generic 2D camera counter can actually
+    /// measure and whose amplitude/hysteresis is strong enough to distinguish
+    /// a real repetition from noise. Returns `None` for a missing, flat or
+    /// low-discrimination template.
+    pub fn generic_driver(&self) -> Option<&KinematicDriver> {
+        if !self.cycle_seconds.is_finite()
+            || !(GENERIC_MIN_CYCLE_SECONDS..=GENERIC_MAX_CYCLE_SECONDS)
+                .contains(&self.cycle_seconds)
+        {
+            return None;
+        }
+        self.drivers.iter().find(|driver| {
+            has_generic_2d_mapping(driver.role)
+                && driver.amplitude_rad.is_finite()
+                && driver.amplitude_rad >= GENERIC_MIN_AMPLITUDE_RAD
+                && driver.peak_angle_rad.is_finite()
+                && driver.valley_angle_rad.is_finite()
+                && driver.peak_angle_rad > driver.valley_angle_rad
+                && driver.peak_threshold_rad.is_finite()
+                && driver.valley_threshold_rad.is_finite()
+                && driver.peak_threshold_rad - driver.valley_threshold_rad
+                    >= GENERIC_MIN_HYSTERESIS_GAP_RAD
+                && driver.valley_threshold_rad >= driver.valley_angle_rad - 1e-3
+                && driver.peak_threshold_rad <= driver.peak_angle_rad + 1e-3
+                && driver.reference_curve.len() >= 2
+                && driver.reference_curve.iter().all(|value| value.is_finite())
+                && curve_range(&driver.reference_curve) >= GENERIC_MIN_AMPLITUDE_RAD
+        })
+    }
+
+    /// Whether the template is valid and discriminative enough for generic
+    /// camera-based counting and phase hints.
+    pub fn is_generic_usable(&self) -> bool {
+        self.validate().is_ok() && self.generic_driver().is_some()
     }
 
     /// Validates the template fields and reference curves.
@@ -558,6 +624,12 @@ impl MotionClip {
             fs::read_to_string(path).map_err(|error| MotionError::ClipIo(error.to_string()))?;
         Self::from_json(&json)
     }
+}
+
+fn curve_range(curve: &[f32]) -> f32 {
+    let minimum = curve.iter().copied().fold(f32::INFINITY, f32::min);
+    let maximum = curve.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+    (maximum - minimum).max(0.0)
 }
 
 fn parse_f32(value: &Value) -> Option<f32> {

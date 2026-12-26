@@ -233,8 +233,8 @@ fn rep_rule_copy(exercise: raiden_exercise::ExerciseId) -> &'static str {
              每组结束后自动进入组间休息。"
         }
         raiden_exercise::ExerciseId::Custom(_) => {
-            "自定义动作目前以无识别伴练模式运行：每完成一次点一次「完成一次」，做完这一组点\
-             「完成本组（Enter）」。只记录完成组数、完成次数与训练时长。"
+            "跟着示范完成一次完整起落计为 1 次；幅度略小或节奏偏快时会给出温和轻提示。\
+             无识别伴练模式下则每完成一次点一次「完成一次」，做完这一组点「完成本组（Enter）」。"
         }
         _ => {
             "下蹲过最低点后站回直立算 1 次。肩、髋、膝、踝任意一处离开画面超过 \
@@ -249,7 +249,7 @@ fn counting_status(exercise: raiden_exercise::ExerciseId) -> &'static str {
     match exercise {
         raiden_exercise::ExerciseId::BicepsCurl => "计数中 · 手臂伸直准备弯举",
         raiden_exercise::ExerciseId::LateralRaise => "计数中 · 手臂垂在身体两侧",
-        raiden_exercise::ExerciseId::Custom(_) => "无识别伴练 · 按自己的节奏完成",
+        raiden_exercise::ExerciseId::Custom(_) => "计数中 · 跟随示范完成起落",
         _ => "计数中 · 站稳后下蹲",
     }
 }

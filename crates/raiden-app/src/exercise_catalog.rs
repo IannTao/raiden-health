@@ -22,9 +22,11 @@ pub const CUSTOM_DELETED_NOTICE: &str =
 /// Confirmation prompt before deleting a custom action.
 pub const CUSTOM_DELETE_CONFIRM: &str =
     "再点一次确认删除；只移除这个自定义动作的本机文件，不会删除训练记录。";
-/// Clear explanation shown wherever a custom action starts training.
-pub const CUSTOM_DEMO_ONLY_NOTICE: &str =
-    "自定义动作目前以无识别伴练模式运行：不使用摄像头计数，每完成一次手动点「完成一次」。";
+/// Clear explanation shown wherever a custom action falls back to companion mode.
+pub const CUSTOM_DEMO_ONLY_NOTICE: &str = "自定义动作目前以无识别伴练模式运行：动作曲线区分度不足或未启用摄像头计数，每完成一次手动点「完成一次」。";
+/// Clear explanation shown when a custom action uses camera counting.
+pub const CUSTOM_CAMERA_NOTICE: &str =
+    "自定义动作已启用摄像头自动计数：跟着 3D 示范完成完整起落，幅度和节奏会通过温和轻提示呈现。";
 
 /// Copy shown on a card whose analyzer and 3D demonstration do not exist yet.
 /// Every V1 exercise is available after #41; the constant is kept for any
@@ -73,6 +75,9 @@ pub struct CustomActionCard {
     pub completed_runs: usize,
     /// Whether the library can start it now (always true once loaded).
     pub trainable: bool,
+    /// Whether the embedded template is discriminative enough for camera
+    /// automatic counting.
+    pub camera_counting: bool,
 }
 
 /// The five V1 action cards, in registry order.
@@ -104,14 +109,20 @@ pub fn custom_action_cards(
             tempo_seconds: loaded.metadata.tempo_seconds,
             completed_runs: history.completed_runs(loaded.metadata.id),
             trainable: true,
+            camera_counting: custom.supports_camera_counting(loaded.metadata.id),
         })
         .collect()
 }
 
 /// Short summary line for a custom card.
 pub fn custom_meta_label(card: &CustomActionCard) -> String {
+    let mode_label = if card.camera_counting {
+        "摄像头自动计数"
+    } else {
+        "无识别伴练模式"
+    };
     format!(
-        "本地自定义动作 · 无识别伴练模式 · 参考节拍 {} 秒 / 次",
+        "本地自定义动作 · {mode_label} · 参考节拍 {} 秒 / 次",
         card.tempo_seconds
     )
 }
@@ -333,6 +344,7 @@ mod tests {
         assert_eq!(card.default_reps, 15);
         assert_eq!(card.completed_runs, 1);
         assert!(card.trainable);
+        assert!(!card.camera_counting);
         assert!(custom_meta_label(card).contains("无识别伴练模式"));
         assert!(custom_defaults_label(card).contains("4 组 × 15 次"));
         // Built-in cards are unchanged by the presence of a custom action.

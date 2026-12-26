@@ -157,12 +157,21 @@ fn setup(
         ))
         .with_children(|root| {
             let exercise = workout.exercise_id();
+            let custom_notice = if exercise.is_custom() {
+                if companion || !custom.supports_camera_counting(exercise) {
+                    crate::exercise_catalog::CUSTOM_DEMO_ONLY_NOTICE
+                } else {
+                    crate::exercise_catalog::CUSTOM_CAMERA_NOTICE
+                }
+            } else {
+                ""
+            };
             root.spawn(top_bar(
                 &state,
                 active,
                 companion,
                 custom.name_zh(exercise),
-                exercise.is_custom(),
+                custom_notice,
             ));
             root.spawn(bottom_bar());
         });
@@ -190,7 +199,7 @@ fn top_bar(
     program: DemoProgram,
     companion: bool,
     exercise_name: String,
-    custom_exercise: bool,
+    custom_notice: &'static str,
 ) -> impl Bundle {
     (
         Node {
@@ -241,15 +250,7 @@ fn top_bar(
                                 13.0,
                                 theme::ACCENT,
                             ),
-                            ui::text(
-                                if custom_exercise {
-                                    crate::exercise_catalog::CUSTOM_DEMO_ONLY_NOTICE
-                                } else {
-                                    ""
-                                },
-                                12.5,
-                                theme::TEXT_MUTED,
-                            ),
+                            ui::text(custom_notice, 12.5, theme::TEXT_MUTED),
                         ],
                     ),
                     (
