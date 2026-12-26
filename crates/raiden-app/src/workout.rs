@@ -21,6 +21,7 @@ use raiden_flow::{
     DayConfig, DayExercise, DayExerciseOutcome, DayFlow, FlowEvent, FlowPrompt, Stage,
 };
 use raiden_history::{Feel, RecordMode, TrainingRecord};
+use raiden_motion::clip::KinematicTemplate;
 use raiden_plan::PlanExercise;
 use raiden_pose::Pose;
 use raiden_squat::SquatConfig;
@@ -63,6 +64,21 @@ fn create_analyzer(id: ExerciseId, target_reps: u8) -> Option<Box<dyn ExerciseAn
         _ => {
             raiden_squat::create_analyzer(id, SquatConfig::default().with_target_reps(target_reps))
         }
+    }
+}
+
+/// Resolves the analyzer for `id`, using the generic template analyzer for a
+/// custom exercise whose loaded template is valid and discriminative.
+fn create_analyzer_for(
+    id: ExerciseId,
+    target_reps: u8,
+    template: Option<&KinematicTemplate>,
+) -> Option<Box<dyn ExerciseAnalyzer>> {
+    match id {
+        ExerciseId::Custom(_) => template.and_then(|template| {
+            raiden_exercise::generic::create_analyzer(id, template.clone(), target_reps)
+        }),
+        _ => create_analyzer(id, target_reps),
     }
 }
 
@@ -340,6 +356,10 @@ pub struct WorkoutState {
     /// User-visible names of the exercises in this day, including local
     /// custom action names kept in sync from [`crate::custom_exercises`].
     exercise_names: std::collections::HashMap<ExerciseId, String>,
+    /// Valid, discriminative kinematic templates of loaded custom exercises,
+    /// injected by the app before a session starts. A custom exercise without
+    /// an entry stays in no-recognition companion mode.
+    custom_templates: std::collections::HashMap<ExerciseId, KinematicTemplate>,
 }
 
 // Manual Debug: the trait-object analyzer has no Debug impl, and the full
@@ -381,6 +401,7 @@ impl Default for WorkoutState {
             plan_baseline: None,
             plan_result: None,
             exercise_names: std::collections::HashMap::new(),
+            custom_templates: std::collections::HashMap::new(),
         }
     }
 }
@@ -413,18 +434,45 @@ impl WorkoutState {
         self.begin_quick_start_in_mode(quick_start, auto_countdown, RecordMode::Assessed);
     }
 
+    /// Registers usable custom kinematic templates before a session starts.
+    /// Templates that are invalid or lack discrimination are ignored so the
+    /// custom exercise falls back to companion mode.
+    pub fn set_custom_templates(
+        &mut self,
+        templates: impl IntoIterator<Item = (ExerciseId, KinematicTemplate)>,
+    ) {
+        self.custom_templates.clear();
+        for (id, template) in templates {
+            self.register_custom_template(id, template);
+        }
+    }
+
+    /// Registers one usable custom template (used by tests and direct entry
+    /// points that already resolved the library).
+    pub fn register_custom_template(&mut self, id: ExerciseId, template: KinematicTemplate) {
+        if id.is_custom() && template.is_generic_usable() {
+            self.custom_templates.insert(id, template);
+        }
+    }
+
+    /// Loaded discriminative template for a custom exercise, if any.
+    pub fn custom_template(&self, id: ExerciseId) -> Option<&KinematicTemplate> {
+        self.custom_templates.get(&id)
+    }
+
     /// Starts a fresh practice in the requested mode. `demo_only` is the
     /// no-recognition companion entry (#30); it skips the station check and
-    /// records only completed sets/reps.
+    /// records only completed sets/reps. A custom exercise stays assessed only
+    /// when a valid, discriminative kinematic template is registered.
     pub fn begin_quick_start_in_mode(
         &mut self,
         quick_start: QuickStart,
         auto_countdown: bool,
         mode: RecordMode,
     ) {
-        // Custom exercises have no camera analyzer in Phase 1: they always
-        // enter the no-recognition companion mode with a clear explanation.
-        let mode = if quick_start.exercise().is_custom() {
+        let mode = if quick_start.exercise().is_custom()
+            && self.custom_template(quick_start.exercise()).is_none()
+        {
             RecordMode::DemoOnly
         } else {
             mode
@@ -447,13 +495,16 @@ impl WorkoutState {
     /// the plan's inter-exercise rest and the selected mode per slot.
     pub fn begin_plan_day(&mut self, plan: &PlanLaunch, auto_countdown: bool) {
         // Built-in slots keep their dedicated analyzers; custom action slots
-        // automatically switch to no-recognition companion mode.
+        // use their generic template analyzer when usable, otherwise they
+        // switch to no-recognition companion mode.
         let exercises: Vec<DayExercise> = plan
             .day
             .exercises
             .iter()
             .map(|slot: &PlanExercise| {
-                let mode = if slot.exercise_id.is_custom() {
+                let mode = if slot.exercise_id.is_custom()
+                    && self.custom_template(slot.exercise_id).is_none()
+                {
                     RecordMode::DemoOnly
                 } else {
                     RecordMode::Assessed
@@ -904,7 +955,14 @@ impl WorkoutState {
         if self.is_demo_only() {
             return;
         }
-        self.analyzer = create_analyzer(self.exercise_id, self.target_reps());
+        self.analyzer = if self.exercise_id.is_custom() {
+            let template = self.custom_template(self.exercise_id).cloned();
+            template.and_then(|template| {
+                create_analyzer_for(self.exercise_id, self.target_reps(), Some(&template))
+            })
+        } else {
+            create_analyzer_for(self.exercise_id, self.target_reps(), None)
+        };
     }
 
     /// Whether this practice runs the no-recognition companion mode (#30).
@@ -1502,10 +1560,11 @@ fn start_launch(
     if state.flow.is_some() {
         return;
     }
-    let (quick, mut mode, plan) = launch.take_launch(session.quick_start());
-    if quick.exercise().is_custom() {
-        mode = RecordMode::DemoOnly;
-    }
+    let (quick, mode, plan) = launch.take_launch(session.quick_start());
+    // A custom exercise with a valid, discriminative template keeps the
+    // requested mode (assessed with camera); otherwise the flow below falls
+    // back to no-recognition companion mode with a clear explanation.
+    state.set_custom_templates(custom.usable_templates());
     let names: Vec<(ExerciseId, String)> = match plan.as_ref() {
         Some(plan) => plan
             .day
@@ -1856,6 +1915,116 @@ mod tests {
     fn next_set(state: &mut WorkoutState) {
         state.mark_station_ready();
         state.start_set();
+    }
+
+    const CUSTOM_VALLEY: f32 = 0.20;
+    const CUSTOM_AMPLITUDE: f32 = 1.30;
+
+    fn custom_template(cycle_seconds: f32) -> KinematicTemplate {
+        let curve = (0..raiden_motion::PHASE_SAMPLE_COUNT)
+            .map(|index| {
+                let phase = index as f32 / (raiden_motion::PHASE_SAMPLE_COUNT - 1) as f32;
+                CUSTOM_VALLEY
+                    + CUSTOM_AMPLITUDE * 0.5 * (1.0 - (std::f32::consts::TAU * phase).cos())
+            })
+            .collect();
+        KinematicTemplate {
+            cycle_seconds,
+            phase_sample_count: raiden_motion::PHASE_SAMPLE_COUNT,
+            drivers: vec![raiden_motion::KinematicDriver {
+                role: raiden_motion::BoneRole::LeftUpperArm,
+                amplitude_rad: CUSTOM_AMPLITUDE,
+                peak_angle_rad: CUSTOM_VALLEY + CUSTOM_AMPLITUDE,
+                valley_angle_rad: CUSTOM_VALLEY,
+                peak_threshold_rad: CUSTOM_VALLEY + 0.75 * CUSTOM_AMPLITUDE,
+                valley_threshold_rad: CUSTOM_VALLEY + 0.25 * CUSTOM_AMPLITUDE,
+                reference_curve: curve,
+            }],
+        }
+    }
+
+    fn custom_pose(angle: f32) -> Pose {
+        let mut pose = standing();
+        let shoulder = pose.get(KeypointKind::LeftShoulder);
+        let elbow = Keypoint::new(
+            shoulder.x + angle.sin() * 0.20,
+            shoulder.y + angle.cos() * 0.20,
+            0.95,
+        );
+        pose.set(KeypointKind::LeftElbow, elbow);
+        pose.set(
+            KeypointKind::LeftWrist,
+            Keypoint {
+                x: elbow.x,
+                y: elbow.y + 0.18,
+                ..elbow
+            },
+        );
+        pose
+    }
+
+    fn feed_custom_reps(
+        state: &mut WorkoutState,
+        cycles: usize,
+        cycle_seconds: f32,
+        amplitude_scale: f32,
+    ) -> (Vec<PendingLiveCue>, Vec<PendingVoice>) {
+        let frame_ms = 33_u64;
+        let mut timestamp = Duration::ZERO;
+        let mut cues = Vec::new();
+        let mut voices = Vec::new();
+        let feed = |state: &mut WorkoutState,
+                    timestamp: Duration,
+                    angle: f32,
+                    cues: &mut Vec<PendingLiveCue>,
+                    voices: &mut Vec<PendingVoice>| {
+            state.advance(timestamp, Some(&custom_pose(angle)), false);
+            if let Some(cue) = state.take_pending_cue() {
+                cues.push(cue);
+            }
+            while let Some(voice) = state.take_pending_voice() {
+                voices.push(voice);
+            }
+        };
+        for _ in 0..2 {
+            feed(state, timestamp, CUSTOM_VALLEY, &mut cues, &mut voices);
+            timestamp += Duration::from_millis(frame_ms);
+        }
+        let frames = ((cycle_seconds / 0.033).round() as usize).max(4);
+        for _ in 0..cycles {
+            for frame in 1..=frames {
+                let phase = frame as f32 / frames as f32;
+                let angle = CUSTOM_VALLEY
+                    + CUSTOM_AMPLITUDE
+                        * amplitude_scale
+                        * 0.5
+                        * (1.0 - (std::f32::consts::TAU * phase).cos());
+                feed(state, timestamp, angle, &mut cues, &mut voices);
+                timestamp += Duration::from_millis(frame_ms);
+            }
+        }
+        for _ in 0..4 {
+            feed(state, timestamp, CUSTOM_VALLEY, &mut cues, &mut voices);
+            timestamp += Duration::from_millis(frame_ms);
+        }
+        (cues, voices)
+    }
+
+    fn custom_active_state(cycle_seconds: f32, target_reps: u8) -> (WorkoutState, ExerciseId) {
+        let custom_id = ExerciseId::custom("demo_move").expect("custom id");
+        let mut state = WorkoutState::default();
+        state.register_custom_template(custom_id, custom_template(cycle_seconds));
+        state.set_exercise_names([(custom_id, "我的示范动作".to_string())]);
+        state.begin_quick_start_in_mode(
+            QuickStart::new(custom_id, 1, target_reps, 60),
+            false,
+            RecordMode::Assessed,
+        );
+        assert!(!state.is_demo_only());
+        state.finish_demonstration();
+        state.mark_station_ready();
+        state.start_set();
+        (state, custom_id)
     }
 
     #[test]
@@ -3030,6 +3199,220 @@ mod tests {
         assert_eq!(record.exercise_id(), custom_id);
         assert_eq!(record.mode(), RecordMode::DemoOnly);
         assert_eq!(record.sets()[0].reps, 15);
+    }
+
+    #[test]
+    fn a_plan_day_uses_the_generic_analyzer_for_a_custom_slot_with_a_usable_template() {
+        let custom_id = ExerciseId::custom("demo_move").expect("custom id");
+        let day = raiden_plan::PlanDay::with_inter_exercise_rest(
+            vec![raiden_plan::PlanExercise::new(custom_id, 1, 2, 60)],
+            60,
+        );
+        let launch = PlanLaunch::new("custom_only", "自定义计划", 0, day);
+        let mut state = WorkoutState::default();
+        state.register_custom_template(custom_id, custom_template(2.0));
+        state.begin_plan_day(&launch, false);
+        assert!(!state.is_demo_only());
+        assert_eq!(state.exercise_id(), custom_id);
+        state.finish_demonstration();
+        state.mark_station_ready();
+        state.start_set();
+        assert!(state.analyzer.is_some());
+        feed_custom_reps(&mut state, 2, 2.0, 1.0);
+        assert_eq!(state.reps(), 2);
+        assert!(state.is_awaiting_save());
+        let record = state.training_record(3, 1_000, 1_100).expect("plan record");
+        assert_eq!(record.exercise_id(), custom_id);
+        assert_eq!(record.mode(), RecordMode::Assessed);
+        assert_eq!(record.sets()[0].reps, 2);
+    }
+
+    #[test]
+    fn a_custom_exercise_with_a_low_discrimination_template_falls_back_to_companion_mode() {
+        let custom_id = ExerciseId::custom("demo_move").expect("custom id");
+        let mut weak = custom_template(2.0);
+        weak.drivers[0].amplitude_rad = 0.10;
+        let mut state = WorkoutState::default();
+        state.register_custom_template(custom_id, weak);
+        state.begin_quick_start_in_mode(
+            QuickStart::new(custom_id, 1, 10, 60),
+            false,
+            RecordMode::Assessed,
+        );
+        assert!(state.is_demo_only());
+        assert!(state.custom_template(custom_id).is_none());
+        state.finish_demonstration();
+        assert_eq!(state.stage(), Some(Stage::Training));
+        assert!(state.analyzer.is_none());
+    }
+
+    #[test]
+    fn a_custom_exercise_with_a_usable_template_counts_five_reps_assessed_and_records_them() {
+        let (mut state, custom_id) = custom_active_state(2.0, 5);
+        assert!(!state.is_demo_only());
+        assert!(state.analyzer.is_some());
+        let (cues, voices) = feed_custom_reps(&mut state, 5, 2.0, 1.0);
+        assert_eq!(state.reps(), 5, "five complete cycles must count 5/5");
+        assert!(state.is_awaiting_save());
+        let record = state
+            .training_record(1, 1_000, 1_100)
+            .expect("custom assessed record");
+        assert_eq!(record.exercise_id(), custom_id);
+        assert_eq!(record.mode(), RecordMode::Assessed);
+        assert_eq!(record.completed_sets(), 1);
+        let set = &record.sets()[0];
+        assert_eq!(set.reps, 5);
+        assert_eq!(set.target_reps, 5);
+        assert!(set.values[0] > 0.90, "{:?}", set.values);
+        assert!(set.values[1] >= 0.0 && set.values[1] <= 1.0);
+        assert!(set.average_phase_seconds[0] > 0.0);
+        assert!(set.average_phase_seconds[1] > 0.0);
+        assert!(cues.is_empty(), "a clean full set needs no live cue");
+        assert!(
+            voices.iter().any(|voice| {
+                voice.priority == SpeechPriority::RepCount && voice.text == rep_count_text(3)
+            }),
+            "a counted custom rep still feeds the shared rep-count voice"
+        );
+    }
+
+    #[test]
+    fn a_usable_custom_exercise_can_switch_to_companion_mode_mid_practice() {
+        let (mut state, _) = custom_active_state(2.0, 10);
+        assert!(!state.is_demo_only());
+        assert!(state.switch_to_demo_only());
+        assert!(state.is_demo_only());
+        assert!(state.analyzer.is_none());
+        state.finish_demonstration();
+    }
+
+    #[test]
+    fn fast_custom_reps_count_and_trigger_the_gentle_tempo_cue_through_the_arbiter() {
+        let (mut state, _) = custom_active_state(2.0, 10);
+        let (cues, _) = feed_custom_reps(&mut state, 3, 0.9, 1.0);
+        assert_eq!(state.reps(), 3, "fast reps still count");
+        let cue = cues
+            .iter()
+            .find(|cue| cue.text.contains("节奏偏快，试着放慢控制"))
+            .expect("fast reps must produce a tempo cue");
+        assert_eq!(cue.issue, LiveIssue::DescentTooFast);
+        assert_eq!(cue.priority, CuePriority::Correction);
+        let visible = state.live_cue().expect("the cue is on screen");
+        assert_eq!(visible.text, cue.text);
+    }
+
+    #[test]
+    fn shallow_custom_reps_do_not_count_and_trigger_the_gentle_amplitude_cue() {
+        let (mut state, custom_id) = custom_active_state(2.0, 10);
+        let (cues, _) = feed_custom_reps(&mut state, 3, 2.0, 0.45);
+        assert_eq!(state.reps(), 0, "half-range cycles must not count");
+        let cue = cues
+            .iter()
+            .find(|cue| cue.text.contains("动作幅度略小"))
+            .expect("shallow cycles must produce an amplitude cue");
+        assert_eq!(cue.issue, LiveIssue::ShallowDepth);
+        let summary = state.end_set().expect("manual end still summarizes");
+        assert_eq!(summary.exercise_id, custom_id);
+        assert_eq!(summary.reps, 0);
+        assert_eq!(summary.attempts, 3);
+    }
+
+    #[test]
+    fn losing_the_custom_body_uses_the_gentle_full_body_copy() {
+        let (mut state, _) = custom_active_state(2.0, 10);
+        state.advance(Duration::ZERO, None, false);
+        state.advance(Duration::from_millis(400), None, false);
+        assert!(state.take_pending_cue().is_none());
+        state.advance(Duration::from_millis(600), None, false);
+        let cue = state.take_pending_cue().expect("full-body loss cue");
+        assert_eq!(cue.issue, LiveIssue::FullBodyLost);
+        assert!(cue.text.contains("全身请保持在画面内"));
+    }
+
+    #[test]
+    fn custom_camera_replay_through_video_file_source_counts_syncs_and_writes_history() {
+        use raiden_pose::camera::{CameraError, CameraSource, VideoFileCameraSource};
+
+        let directory = tempdir().unwrap();
+        let frame_path = directory.path().join("frame.png");
+        image::RgbImage::from_pixel(1, 1, image::Rgb([24, 48, 72]))
+            .save(&frame_path)
+            .expect("tiny replay frame");
+        let frame_ms = 33_u64;
+        let frames_per_cycle = ((2.0_f32 / 0.033_f32).round() as usize).max(4);
+        let cycle_count = 5_usize;
+        let total_frames = 2 + cycle_count * frames_per_cycle + 4;
+        let mut manifest_frames = Vec::with_capacity(total_frames);
+        for index in 0..total_frames {
+            manifest_frames.push(format!(
+                "{{\"path\":\"frame.png\",\"timestamp_ms\":{}}}",
+                index as u64 * frame_ms
+            ));
+        }
+        let manifest_path = directory.path().join("frames.json");
+        std::fs::write(
+            &manifest_path,
+            format!("{{\"frames\":[{}]}}", manifest_frames.join(",")),
+        )
+        .unwrap();
+
+        let (mut state, custom_id) = custom_active_state(2.0, 5);
+        let mut source = VideoFileCameraSource::open(&manifest_path).expect("open replay manifest");
+        let mut voices = Vec::new();
+        let mut frames_seen = 0_usize;
+        while let Ok(frame) = source.next_frame() {
+            assert_eq!(
+                frame.timestamp,
+                Duration::from_millis(frames_seen as u64 * frame_ms)
+            );
+            let angle = if frames_seen < 2 {
+                CUSTOM_VALLEY
+            } else {
+                let local = frames_seen - 2;
+                if local < cycle_count * frames_per_cycle {
+                    let frame_in_cycle = (local % frames_per_cycle) + 1;
+                    let phase = frame_in_cycle as f32 / frames_per_cycle as f32;
+                    CUSTOM_VALLEY
+                        + CUSTOM_AMPLITUDE * 0.5 * (1.0 - (std::f32::consts::TAU * phase).cos())
+                } else {
+                    CUSTOM_VALLEY
+                }
+            };
+            let pose = custom_pose(angle);
+            assert!(pose.get(KeypointKind::LeftElbow).confidence > 0.30);
+            state.advance(frame.timestamp, Some(&pose), false);
+            while let Some(voice) = state.take_pending_voice() {
+                voices.push(voice);
+            }
+            frames_seen += 1;
+        }
+        assert_eq!(frames_seen, total_frames);
+        assert_eq!(source.next_frame().unwrap_err(), CameraError::EndOfStream);
+        assert_eq!(state.reps(), 5);
+        assert!(state.is_awaiting_save());
+        assert!(
+            voices
+                .iter()
+                .any(|voice| voice.priority == SpeechPriority::RepCount)
+        );
+
+        let record = state
+            .training_record(7, 1_000, 1_120)
+            .expect("replayed custom record");
+        assert_eq!(record.exercise_id(), custom_id);
+        assert_eq!(record.mode(), RecordMode::Assessed);
+        assert_eq!(record.sets()[0].reps, 5);
+        let store_path = directory.path().join("session.json");
+        let store = SessionStoreResource(SessionStore::new(&store_path));
+        let mut history = TrainingHistory::new();
+        let write = save_record(&mut history, &store, record);
+        assert_eq!(write, HistoryWrite::Saved);
+        let loaded = SessionStore::new(&store_path).load_history();
+        assert_eq!(loaded.dropped, 0);
+        assert_eq!(loaded.history.len(), 1);
+        let saved = loaded.history.latest().expect("saved custom record");
+        assert_eq!(saved.exercise_id(), custom_id);
+        assert_eq!(saved.sets()[0].reps, 5);
     }
 
     #[test]

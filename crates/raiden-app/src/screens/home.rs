@@ -692,8 +692,13 @@ fn spawn_quick_start_card(
 fn quick_meta_label(quick: QuickStart, custom: &CustomExercises) -> String {
     match custom.metadata(quick.exercise()) {
         Some(metadata) => format!(
-            "自定义动作 · 参考节拍 {} 秒 / 次 · 无识别伴练模式",
-            metadata.tempo_seconds
+            "自定义动作 · 参考节拍 {} 秒 / 次 · {}",
+            metadata.tempo_seconds,
+            if custom.supports_camera_counting(quick.exercise()) {
+                "摄像头自动计数"
+            } else {
+                "无识别伴练模式"
+            }
         ),
         None => quick.exercise_meta_label(),
     }
@@ -1149,8 +1154,13 @@ fn spawn_trend_card(
                         theme::TEXT_MUTED,
                     ));
                     if trend.exercise.is_custom() {
+                        let custom_note = if custom.supports_camera_counting(trend.exercise) {
+                            exercise_catalog::CUSTOM_CAMERA_NOTICE
+                        } else {
+                            "自定义动作目前以无识别伴练模式记录，暂无姿态趋势；无识别伴练同样计入训练总量。"
+                        };
                         card.spawn(ui::paragraph(
-                            "自定义动作目前以无识别伴练模式记录，暂无姿态趋势；无识别伴练同样计入训练总量。",
+                            custom_note,
                             13.0,
                             theme::TEXT_MUTED,
                         ));
@@ -1290,7 +1300,11 @@ fn sync_start_button(
     let hint = if custom_missing {
         "这个自定义动作已经不在本机，请重新导入，或在下方选择其他动作。".to_string()
     } else if quick.exercise().is_custom() {
-        exercise_catalog::CUSTOM_DEMO_ONLY_NOTICE.to_string()
+        if custom.supports_camera_counting(quick.exercise()) {
+            exercise_catalog::CUSTOM_CAMERA_NOTICE.to_string()
+        } else {
+            exercise_catalog::CUSTOM_DEMO_ONLY_NOTICE.to_string()
+        }
     } else {
         quick
             .start_block_reason()

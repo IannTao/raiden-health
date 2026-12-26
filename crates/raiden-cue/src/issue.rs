@@ -112,6 +112,16 @@ impl LiveIssue {
             (ExerciseId::LateralRaise, Self::ShallowDepth) => {
                 "这次侧平举还可以再抬高一点，在舒适范围内抬到接近肩高。"
             }
+            (ExerciseId::Custom(_), Self::FullBodyLost) => {
+                "全身请保持在画面内：请让肩膀、髋部、膝盖和脚踝都留在画面里。"
+            }
+            (ExerciseId::Custom(_), Self::DescentTooFast) => {
+                "节奏偏快，试着放慢控制，把动作做完整。"
+            }
+            (ExerciseId::Custom(_), Self::KneeInward) => {
+                "动作起落还可以更贴近示范曲线，试着跟随 3D 示范的节奏。"
+            }
+            (ExerciseId::Custom(_), Self::ShallowDepth) => "动作幅度略小，可以再充分一点。",
             _ => self.text_zh(),
         }
     }
@@ -313,6 +323,25 @@ mod tests {
                 .text_zh_for(ExerciseId::LateralRaise)
                 .contains("抬臂")
         );
+    }
+
+    #[test]
+    fn a_custom_exercise_keeps_the_global_priority_and_speaks_gentle_generic_copy() {
+        let custom = ExerciseId::custom("demo_move").expect("valid custom id");
+        let full_body = LiveIssue::FullBodyLost.text_zh_for(custom);
+        let fast = LiveIssue::DescentTooFast.text_zh_for(custom);
+        let amplitude = LiveIssue::ShallowDepth.text_zh_for(custom);
+        assert!(full_body.contains("全身请保持在画面内"));
+        assert!(fast.contains("节奏偏快，试着放慢控制"));
+        assert!(amplitude.contains("动作幅度略小"));
+        for issue in LiveIssue::ALL {
+            let text = issue.text_zh_for(custom);
+            assert!(!text.trim().is_empty());
+            for banned in ["标准", "错误", "不达标", "诊断", "治疗", "处方", "医疗"]
+            {
+                assert!(!text.contains(banned), "{text:?} contains {banned}");
+            }
+        }
     }
 
     #[test]

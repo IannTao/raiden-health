@@ -10,7 +10,7 @@ use std::path::Path;
 
 use bevy::prelude::Resource;
 use raiden_exercise::{CustomExercise, ExerciseId, RepRange};
-use raiden_motion::clip::MotionClip;
+use raiden_motion::clip::{KinematicTemplate, MotionClip};
 use raiden_store::{CustomExerciseError, CustomExerciseStore, LoadedCustomExercise};
 
 use crate::avatar::pose::ClipPoseTrack;
@@ -98,6 +98,32 @@ impl CustomExercises {
     /// Metadata of a loaded custom exercise.
     pub fn metadata(&self, id: ExerciseId) -> Option<&CustomExercise> {
         self.get(id).map(|loaded| &loaded.metadata)
+    }
+
+    /// Kinematic template embedded in a loaded custom exercise clip.
+    pub fn kinematic_template(&self, id: ExerciseId) -> Option<&KinematicTemplate> {
+        self.clip(id)?.kinematic_template.as_ref()
+    }
+
+    /// Whether the custom exercise has a valid, discriminative template that
+    /// the generic camera counter can measure from 2D keypoints.
+    pub fn supports_camera_counting(&self, id: ExerciseId) -> bool {
+        self.kinematic_template(id)
+            .is_some_and(KinematicTemplate::is_generic_usable)
+    }
+
+    /// Every loaded custom exercise whose template is usable for generic
+    /// camera counting, keyed by its stable custom id.
+    pub fn usable_templates(&self) -> Vec<(ExerciseId, KinematicTemplate)> {
+        self.exercises
+            .iter()
+            .filter_map(|loaded| {
+                let template = loaded.clip.kinematic_template.as_ref()?;
+                template
+                    .is_generic_usable()
+                    .then(|| (loaded.metadata.id, template.clone()))
+            })
+            .collect()
     }
 
     /// Clip of a loaded custom exercise.
@@ -202,7 +228,9 @@ impl Default for CustomExercises {
 mod tests {
     use std::collections::BTreeMap;
 
-    use raiden_motion::clip::{MotionClip, MotionKeyframe};
+    use raiden_motion::clip::{
+        KinematicDriver, KinematicTemplate, MotionClip, MotionKeyframe, PHASE_SAMPLE_COUNT,
+    };
 
     use super::*;
 
@@ -265,6 +293,73 @@ mod tests {
         library.delete(metadata.id).unwrap();
         assert!(library.list().is_empty());
         assert!(CustomExercises::load_at(&root).list().is_empty());
+    }
+
+    #[test]
+    fn a_usable_template_enables_camera_counting_without_changing_demo_only_library_data() {
+        let directory = tempfile::tempdir().unwrap();
+        let root = directory.path().join("custom-exercises");
+        let mut library = CustomExercises::load_at(&root);
+        let id = ExerciseId::custom("camera_move").unwrap();
+        let metadata = CustomExercise::new(
+            id,
+            "摄像头动作",
+            2,
+            10,
+            2,
+            ["慢慢完成动作"],
+            false,
+            1_700_000_000,
+        )
+        .unwrap();
+        let mut usable_clip = clip("camera_move");
+        let curve = (0..PHASE_SAMPLE_COUNT)
+            .map(|index| {
+                let phase = index as f32 / (PHASE_SAMPLE_COUNT - 1) as f32;
+                0.2 + 0.65 * 0.5 * (1.0 - (std::f32::consts::TAU * phase).cos())
+            })
+            .collect::<Vec<_>>();
+        usable_clip.kinematic_template = Some(KinematicTemplate {
+            cycle_seconds: 2.0,
+            phase_sample_count: PHASE_SAMPLE_COUNT,
+            drivers: vec![KinematicDriver {
+                role: raiden_motion::BoneRole::LeftUpperArm,
+                amplitude_rad: 1.3,
+                peak_angle_rad: 1.5,
+                valley_angle_rad: 0.2,
+                peak_threshold_rad: 0.2 + 0.75 * 1.3,
+                valley_threshold_rad: 0.2 + 0.25 * 1.3,
+                reference_curve: curve,
+            }],
+        });
+        library.save(&metadata, &usable_clip).unwrap();
+        assert!(library.supports_camera_counting(id));
+        assert_eq!(library.usable_templates().len(), 1);
+        assert_eq!(library.usable_templates()[0].0, id);
+
+        let weak_id = ExerciseId::custom("weak_move").unwrap();
+        let weak_metadata = CustomExercise::new(
+            weak_id,
+            "曲线较弱动作",
+            2,
+            10,
+            2,
+            Vec::<String>::new(),
+            false,
+            1_700_000_001,
+        )
+        .unwrap();
+        let mut weak_clip = clip("weak_move");
+        weak_clip.kinematic_template = Some(KinematicTemplate {
+            cycle_seconds: 2.0,
+            phase_sample_count: PHASE_SAMPLE_COUNT,
+            drivers: Vec::new(),
+        });
+        library.save(&weak_metadata, &weak_clip).unwrap();
+        assert!(!library.supports_camera_counting(weak_id));
+        assert_eq!(library.usable_templates().len(), 1);
+        // Built-ins still never have custom templates.
+        assert!(!library.supports_camera_counting(ExerciseId::GobletSquat));
     }
 
     #[test]

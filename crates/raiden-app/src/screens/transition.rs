@@ -78,17 +78,20 @@ fn setup(mut commands: Commands, state: Res<WorkoutState>, custom: Res<CustomExe
     let Some(next) = state.next_exercise() else {
         return;
     };
-    let demo_only = state.is_demo_only() || next.is_custom();
+    let camera_ready = next.is_custom() && custom.supports_camera_counting(next);
+    let demo_only = state.is_demo_only() || (next.is_custom() && !camera_ready);
     let name = custom.name_zh(next);
-    let placement_line = if next.is_custom() {
+    let placement_line = if next.is_custom() && !camera_ready {
         "自定义动作以无识别伴练模式运行，不需要打开摄像头；站在屏幕前 2–3 米，跟着 3D 示范按自己的节奏完成。".to_string()
+    } else if camera_ready {
+        "自定义动作已启用摄像头自动计数；站在镜头前 2–3 米处，让全身保持在画面内，跟着 3D 示范完成动作。".to_string()
     } else {
         format!(
             "{CAMERA_HINT}{}。站到镜头前 2–3 米处，让人形参考框包住头顶到脚踝。",
             next.spec().camera_position.label_zh()
         )
     };
-    let next_step_line = if next.is_custom() {
+    let next_step_line = if next.is_custom() && !camera_ready {
         "倒计时结束后会先播放这个动作的开场示范，然后直接开始无识别伴练。"
     } else {
         "倒计时结束后会先播放这个动作的开场示范，再做一次站位自检，然后才开始第一组。"
