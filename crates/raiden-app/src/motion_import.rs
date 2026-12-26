@@ -175,6 +175,15 @@ impl MotionImportState {
         self.notice = None;
     }
 
+    /// Shows a new action-list notice (used by the video import flow #99 to
+    /// confirm saves or cancelled drafts with the same dismissible banner).
+    pub fn show_notice(&mut self, text: impl Into<String>, is_error: bool) {
+        self.notice = Some(MotionImportNotice {
+            text: text.into(),
+            is_error,
+        });
+    }
+
     /// Clears stale notices right before opening a new dialog.
     pub fn begin_picking(&mut self) {
         self.notice = None;

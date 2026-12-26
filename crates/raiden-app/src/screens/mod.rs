@@ -18,7 +18,8 @@ mod settings_voice;
 mod shell;
 mod station_check;
 mod summary;
-mod transition;
+pub(crate) mod transition;
+pub(crate) mod video_import;
 pub(crate) mod workout_companion;
 mod workout_preview;
 
@@ -48,6 +49,8 @@ pub enum Screen {
     /// (#31). Immersive: the demonstration stage fills the page and the copy
     /// panel sits on the right, so the shell is hidden.
     ExerciseDetail,
+    /// Three-step local video import with live 3D preview and micro trims (#99).
+    VideoImport,
     Demonstration,
     StationCheck,
     WorkoutPreview,
@@ -89,6 +92,7 @@ impl Screen {
             Self::SafetyGate
             | Self::Onboarding
             | Self::ExerciseDetail
+            | Self::VideoImport
             | Self::Demonstration
             | Self::StationCheck
             | Self::WorkoutPreview
@@ -104,10 +108,13 @@ impl Screen {
     }
 
     /// Whether this page shows the shared 3D demonstration stage (camera,
-    /// lighting, floor and animated character). Both pages reuse the same
+    /// lighting, floor and animated character). All three pages reuse the same
     /// `avatar` systems; only their UI and clock behaviour differ.
     pub const fn shows_3d_stage(self) -> bool {
-        matches!(self, Self::ExerciseDetail | Self::Demonstration)
+        matches!(
+            self,
+            Self::ExerciseDetail | Self::VideoImport | Self::Demonstration
+        )
     }
 
     /// Whether this page belongs to the immersive workout flow that
@@ -224,6 +231,7 @@ pub fn plugin(app: &mut App) {
     fullscreen::plugin(app);
     demonstration::plugin(app);
     exercise_detail::plugin(app);
+    video_import::plugin(app);
     station_check::plugin(app);
     workout_companion::plugin(app);
     workout_preview::plugin(app);
@@ -266,6 +274,7 @@ mod tests {
             Screen::SafetyGate,
             Screen::Onboarding,
             Screen::ExerciseDetail,
+            Screen::VideoImport,
             Screen::Demonstration,
             Screen::StationCheck,
             Screen::WorkoutPreview,
@@ -278,9 +287,10 @@ mod tests {
     }
 
     #[test]
-    fn only_the_two_3d_pages_share_the_demo_stage() {
+    fn only_the_three_3d_pages_share_the_demo_stage() {
         assert!(Screen::Demonstration.shows_3d_stage());
         assert!(Screen::ExerciseDetail.shows_3d_stage());
+        assert!(Screen::VideoImport.shows_3d_stage());
         for screen in [
             Screen::SafetyGate,
             Screen::Onboarding,
@@ -318,6 +328,7 @@ mod tests {
             Screen::History,
             Screen::Settings,
             Screen::ExerciseDetail,
+            Screen::VideoImport,
         ] {
             assert!(!screen.is_workout_flow(), "{screen:?}");
         }

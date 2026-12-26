@@ -133,6 +133,23 @@ fn workout_page_scrolls_both_fixed_panels_independently() {
 }
 
 #[test]
+fn video_import_page_mounts_scroll_regions_and_pins_the_viewport() {
+    let text = source("src/screens/video_import.rs");
+    assert!(
+        text.contains("scroll::spawn_region"),
+        "the video import steps must use the shared vertical scroll region"
+    );
+    assert!(
+        text.contains("width: vw(100)") && text.contains("height: vh(100)"),
+        "the import page root must be pinned to the viewport"
+    );
+    assert!(
+        text.contains("DespawnOnExit(Screen::VideoImport)"),
+        "the import page must release every entity on exit"
+    );
+}
+
+#[test]
 fn no_screen_uses_the_global_multi_root_wheel_system() {
     for file in [
         "src/ui.rs",
