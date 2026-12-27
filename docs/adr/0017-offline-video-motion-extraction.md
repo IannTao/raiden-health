@@ -112,12 +112,90 @@ MMPose `TopdownPoseEstimator3D` / `SimCC3DLabel` 解码：
   `OcclusionTooLong` 中文诊断与问题区间；
 - 取消：独立 `Cancelled` 事件，不作为错误。
 
+### 7. GPU Execution Provider 与自动回退（#108）
+
+- `ort` 仍使用 `load-dynamic`，只启用 `cuda` / `directml` 两个纯 Rust 类型 feature
+  （不会链接或下载任何新二进制/依赖），运行时通过 `ort_runtime.rs` 统一发现
+  `onnxruntime.dll`。
+- 运行时 DLL 查找优先级：`RAIDEN_ORT_DYLIB` → `RAIDEN_ORT_RUNTIME_DIR` →
+  `%APPDATA%\raiden-health\onnxruntime\` → `%LOCALAPPDATA%\raiden-health\onnxruntime\`
+  → 工作目录/`assets/runtime/` → 可执行文件目录及其 `runtime/`、`assets/runtime/`
+  → 源码 `assets/runtime/`。
+- **仓库与 release 仍只提交 CPU 版 `assets/runtime/onnxruntime.dll`，不提交 GPU 大
+  DLL。** GPU 运行时由用户在本机离线准备：将官方 MIT 许可的
+  `Microsoft.ML.OnnxRuntime.DirectML`（或 `onnxruntime-win-x64-gpu`）的
+  `onnxruntime.dll` 及同目录伴随 DLL（`onnxruntime_providers_shared.dll`、
+  `DirectML.dll` / `onnxruntime_providers_cuda.dll` 等，视包而定）放到上述外置
+  runtime 目录。运行时用 `LOAD_WITH_ALTERED_SEARCH_PATH` 预加载同目录伴随 DLL
+  并保持进程期常驻，无需污染全局 `PATH`；绝不联网下载。CUDA 模式还需本机已安装
+  与运行时匹配的 CUDA/cuDNN 动态库位于 `PATH` 或同目录。
+- 环境变量 `RAIDEN_POSE3D_EP=auto|cuda|dml|directml|cpu`（忽略大小写与首尾空白，
+  默认 `auto`）：`auto` 按可用性依次尝试 CUDA → DirectML → CPU；显式 `cuda`/`dml`
+  只尝试指定 GPU EP 再回退 CPU；`cpu` 强制 CPU；无法识别的值输出中文提示并确定
+  回退 CPU。
+- 会话创建时对候选 EP 使用 `error_on_failure` 逐个尝试，注册失败、DLL 缺失、
+  显存不足或模型提交失败都记录原因并进入下一个候选，最终落到 CPU；只有 CPU
+  也失败（如模型损坏）才返回 `EXTRACT_MODEL_LOAD`。推理期间 GPU 会话报错
+  （OOM/设备丢失等）时自动重建 CPU 会话并重跑当前帧，状态更新为回退后的中文说明。
+- 状态文案：`GPU · CUDA` / `GPU · DirectML` / `CPU` 徽标与「已启用 GPU 加速
+  （CUDA/DirectML）」「未检测到可用 GPU 加速，已回退 CPU（原因…）」
+  「已按设置使用 CPU 解析（RAIDEN_POSE3D_EP=cpu）」。
+
+### 8. 流水线吞吐优化与可观测性（#108）
+
+- 解码线程与推理线程通过容量为 4 的有界 `crossbeam_channel` 解耦，背压将待处理
+  帧限制在常量内存（4×1080p RGB 约 25 MiB）。
+- `Pose3dPreprocessor` 按 crop 预计算可分离的 x/y 双线性采样表，复用同一块
+  `[1,3,384,288]` `f32` 缓冲，并通过 `TensorRef::from_array_view` 零拷贝送入 ORT；
+  旧 `crop_and_normalize_pose3d` 保留为分配式兼容封装。
+- 2D 候选模型（RTMPose-s）固定运行在 CPU；`POSE2D_DETECTION_INTERVAL_FRAMES = 6`
+  每 6 帧刷新一次全帧 + 左右窗口检测，其余帧复用 `PersonTracker` 当前平滑框，
+  消除每帧 3 次 2D 推理开销，同时保持主目标跟踪稳定。
+- `ExtractionProgress` 新增 `acceleration: AccelerationStatus` 与
+  `throughput: ThroughputEstimate { fps, eta_seconds }`，`ExtractionStats` 记录最终
+  `acceleration`；导入页第 2 步在原有滚动容器内新增「加速后端」与「实时吞吐 / 预计
+  剩余」两行。`compute_throughput` 由已处理帧数与推理耗时纯函数计算，单测覆盖。
+- 取消仍通过原子标志 + 唤醒通道在每个解码/推理帧边界检查；Worker 返回前 drop
+  解码器、双 ONNX 会话、tensor 缓冲与位姿缓冲，随后才发送终态事件，确保释放显存/
+  内存。
+
 ## 验收
 
 - 单测（进 CI，无真实模型/真实视频）：模拟帧序列 + mock 推理器覆盖区间裁剪、
   帧率重采样、取消立即中止、低置信度/无人体/严重遮挡/缺失模型/损坏模型/
-  损坏视频的中文错误路径；`cargo deny --all-features check`、`cargo machete`
-  通过。
+  损坏视频的中文错误路径；#108 新增 EP 环境变量解析（大小写/非法值）、候选顺序、
+  GPU 初始化失败自动回退 CPU、推理期回退状态、有界队列背压、取消释放、
+  FPS/ETA 计算与中文进度文案单测；`cargo deny --all-features check`、
+  `cargo machete` 通过。
+- **#108 开发机 RTX 4090 实测（2026-12-28，离线，不提交视频/模型/DLL）**：
+  本机在 `%APPDATA%\raiden-health\onnxruntime\` 离线放置官方 MIT 许可的
+  `Microsoft.ML.OnnxRuntime.DirectML` 1.24.4 win-x64 运行时（`onnxruntime.dll` +
+  `onnxruntime_providers_shared.dll`，配合系统 `DirectML.dll`），仓库与 release 的
+  提交内容不变；参考视频 12 秒 30 FPS 切片（361 帧）：
+  - **GPU（DirectML，`RAIDEN_POSE3D_EP=auto`）**：安静环境端到端 8.46 s / 48.2 fps
+    （机器同时有外部编译负载时同一代码 15.0 s / 27.1 fps，仍满足 ≤15 s；无窗口
+    进程吞吐与机器负载相关）；
+  - **强制 CPU（`RAIDEN_POSE3D_EP=cpu` + 随包 CPU 运行时）**：无外部负载时 84.8 s /
+    4.3 fps，外部编译负载下 129.1 s / 2.8 fps；相对 GPU 加速比 **10.0×**（负载下
+    8.6×），满足 ≥5× 且 GPU ≤15 s；
+  - **显存/内存与释放**：GPU 推理峰值显存较基线 +854 MiB，进程退出后残留 ≈0 MiB，
+    取消后保持进程存活时峰值 808 MiB 全部释放回基线；工作集峰值 GPU 803 MiB /
+    CPU 813 MiB；GPU 取消后保持进程时工作集从 799 MiB 降至 218 MiB（释放约
+    581 MiB），取消响应 199 ms（< 500 ms）；本地 `.rmotion` 均通过
+    `MotionClip::validate()`，零 NaN/反折/反向膝，接缝 0.000°；
+  - **一致性**：CPU 与 GPU 产出均为 57 关键帧、主驱动关节 `LeftForeArm`、周期
+    1.8667 s、最大 `hip_drop` 0.31455 m、平均置信度 0.7611；逐帧 17 骨旋转四元数
+    平均误差 0.0038°、最大 0.0548°；`LeftForeArm` 关节角曲线相关系数 1.000000、
+    最大曲线误差 0.0000°；
+  - **回退**：强制 CPU 完整 12 s 解析通过；在仅含 CPU EP 的随包运行时上设置
+    `RAIDEN_POSE3D_EP=dml` 完整 5 s 切片通过且状态为「未检测到可用 GPU 加速，已回退
+    CPU（ONNX Runtime 运行时未包含 DirectML 执行后端）」；`RAIDEN_POSE3D_EP=cuda`
+    （仅 DirectML 运行时）与非法值 `RAIDEN_POSE3D_EP=bogus` 均回退 CPU 并在进度中给
+    出中文说明；
+  - **GUI 冒烟**：临时 `APPDATA` + `RAIDEN_CAMERA_SOURCE=fault:no-camera` +
+    `RAIDEN_NO_FULLSCREEN=1` 运行 19 s：解析进度页显示 `GPU · DirectML` 并完成解析，
+    进入 3D 预览页后 0 ERROR/panic，debug 渲染平滑 35 FPS（≥30）；抽检本机另一段
+    视频 10–15 s 切片 GPU 151 帧 3.12 s / 71.2 fps，同样通过校验。
 - 开发机真实参考视频只读验收（不入库、文档不写本机绝对路径）：验证 WMF
   元数据读取与 seek 切片，并在本机临时目录放置 Apache-2.0 RTMW3D-X ONNX
   后跑通「WMF 抽帧 → 3D 推理 → `raiden-motion` → `.rmotion`」，校验
@@ -141,9 +219,14 @@ MMPose `TopdownPoseEstimator3D` / `SimCC3DLabel` 解码：
 ## Consequences
 
 - `raiden-motion-extract` 依赖系统 Media Foundation 与已提交的 MIT
-  `onnxruntime.dll`，Windows 之外平台无法抽帧（非 Windows 返回中文不支持提示）；
+  `onnxruntime.dll`（CPU 版），Windows 之外平台无法抽帧（非 Windows 返回中文不支持提示）；
+- 提交的 CPU `onnxruntime.dll` 默认走 CPU；用户在本机离线放置官方 GPU/DirectML
+  运行时到 `%APPDATA%\raiden-health\onnxruntime\` 后自动启用 DirectML（或 CUDA，
+  若运行时含 CUDA EP 且 CUDA/cuDNN DLL 可加载），无 GPU 或组件缺失时零崩溃回退 CPU；
 - 3D 模型需用户本机准备；未放置模型时导入页会看到清晰中文放置指引，离线可用性
   不受影响；
-- RTMW3D-X CPU 推理较慢（约 0.3 s/帧量级），因此导入流程采用后台 Worker、
-  区间裁剪与可取消设计，避免阻塞主线程；
+- RTMW3D-X CPU 推理较慢（约 0.3 s/帧量级）；#108 启用 GPU EP 后 RTX 4090 的 DirectML
+  吞吐提升到约 50 fps（12 秒 30 FPS 切片端到端约 8 秒），并要求无 GPU 时仍保持稳定
+  CPU 回退与中文状态提示；导入流程仍采用后台 Worker、区间裁剪与可取消设计，避免
+  阻塞主线程；
 - 单目 3D 为相对姿态推断，对严重遮挡/远景/多人干扰依赖覆盖率诊断与片段选择。

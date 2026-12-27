@@ -16,6 +16,7 @@
 //! dropped before the terminal `Cancelled` event is sent.
 
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
@@ -27,11 +28,16 @@ use raiden_motion::{MotionOptions, Pose3dFrame, Pose3dSequence, build_motion_cli
 use crate::cancel::CancellationToken;
 use crate::error::ExtractionError;
 use crate::model::{ModelOrigin, require_model_dir};
+use crate::ort_runtime::AccelerationStatus;
 use crate::pose3d_engine::{FrameEstimator, Pose3dEngine};
 use crate::video::{ExtractSpec, ExtractedFrame, RawVideoReader, Resampler, VideoMetadata};
 
 /// Default target frame rate for video extraction.
 pub const DEFAULT_TARGET_FPS: f32 = 30.0;
+/// Bounded decoder-to-inference frame queue capacity. A small bound caps memory
+/// use (4 × 1080p RGB ≈ 25 MiB) while still overlapping WMF decode with GPU
+/// inference.
+pub const FRAME_QUEUE_CAPACITY: usize = 4;
 
 /// Request passed to the background extraction worker.
 #[derive(Debug, Clone)]
@@ -103,6 +109,45 @@ impl ExtractionStage {
     }
 }
 
+/// Live throughput and ETA snapshot reported during pose inference.
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
+pub struct ThroughputEstimate {
+    /// Processed pose frames per second since pose inference started.
+    pub fps: f32,
+    /// Estimated remaining seconds for the remaining frames (`None` when unknown
+    /// or while still warming up).
+    pub eta_seconds: Option<f32>,
+}
+
+/// Computes live throughput and ETA from processed frames and elapsed wall time.
+pub fn compute_throughput(
+    processed_frames: usize,
+    total_frames: usize,
+    elapsed: Duration,
+) -> ThroughputEstimate {
+    if processed_frames == 0 || elapsed == Duration::ZERO {
+        return ThroughputEstimate::default();
+    }
+    let seconds = elapsed.as_secs_f64();
+    if !seconds.is_finite() || seconds <= 0.0 {
+        return ThroughputEstimate::default();
+    }
+    let fps = processed_frames as f64 / seconds;
+    if !fps.is_finite() || fps <= 0.0 {
+        return ThroughputEstimate::default();
+    }
+    let remaining = total_frames.saturating_sub(processed_frames);
+    let eta_seconds = Some(if remaining == 0 {
+        0.0
+    } else {
+        (remaining as f64 / fps) as f32
+    });
+    ThroughputEstimate {
+        fps: fps as f32,
+        eta_seconds,
+    }
+}
+
 /// One progress update from the worker.
 #[derive(Debug, Clone, PartialEq)]
 pub struct ExtractionProgress {
@@ -117,6 +162,11 @@ pub struct ExtractionProgress {
     pub total_frames: usize,
     /// Short Chinese progress detail for the UI.
     pub message: String,
+    /// Actual inference backend (`GPU · CUDA` / `GPU · DirectML` / `CPU`) and
+    /// Chinese status message.
+    pub acceleration: AccelerationStatus,
+    /// Live processing throughput and ETA.
+    pub throughput: ThroughputEstimate,
 }
 
 /// Terminal or progress event sent over the worker channel.
@@ -171,6 +221,8 @@ pub struct ExtractionStats {
     pub filter_coverage: f32,
     /// Keypoint cells filled by interpolation/smoothing.
     pub interpolated_samples: usize,
+    /// Actual inference backend and Chinese status used for this extraction.
+    pub acceleration: AccelerationStatus,
 }
 
 /// Successful extraction result.
@@ -346,6 +398,19 @@ enum DecoderMessage {
     End,
 }
 
+type SharedAcceleration = Arc<Mutex<AccelerationStatus>>;
+
+fn read_shared_acceleration(shared: &SharedAcceleration) -> AccelerationStatus {
+    shared
+        .lock()
+        .unwrap_or_else(|poison| poison.into_inner())
+        .clone()
+}
+
+#[allow(
+    clippy::too_many_arguments,
+    reason = "progress event carries stage/fractions/frame counts/message/accelerator/throughput"
+)]
 fn emit_progress(
     events: &Sender<ExtractionEvent>,
     stage: ExtractionStage,
@@ -354,6 +419,8 @@ fn emit_progress(
     frame_index: usize,
     total_frames: usize,
     message: impl Into<String>,
+    acceleration: &AccelerationStatus,
+    throughput: ThroughputEstimate,
 ) {
     let _ = events.send(ExtractionEvent::Progress(ExtractionProgress {
         stage,
@@ -362,6 +429,8 @@ fn emit_progress(
         frame_index,
         total_frames,
         message: message.into(),
+        acceleration: acceleration.clone(),
+        throughput,
     }));
 }
 
@@ -371,6 +440,7 @@ fn decoder_thread<RF>(
     cancel: CancellationToken,
     events: Sender<ExtractionEvent>,
     frames: Sender<DecoderMessage>,
+    shared_acceleration: SharedAcceleration,
 ) where
     RF: FnOnce(&Path) -> Result<Box<dyn RawVideoReader>, ExtractionError>,
 {
@@ -422,6 +492,7 @@ fn decoder_thread<RF>(
             }
         };
         let fraction = resampler.progress_fraction();
+        let acceleration = read_shared_acceleration(&shared_acceleration);
         emit_progress(
             &events,
             ExtractionStage::Decoding,
@@ -436,6 +507,8 @@ fn decoder_thread<RF>(
                 metadata.source_fps,
                 request.target_fps
             ),
+            &acceleration,
+            ThroughputEstimate::default(),
         );
         select! {
             send(frames, DecoderMessage::Frame(frame)) -> sent => {
@@ -463,6 +536,7 @@ where
     EF: FnOnce(&ExtractionRequest) -> Result<Box<dyn FrameEstimator>, ExtractionError>,
 {
     let start = Instant::now();
+    let pending_acceleration = AccelerationStatus::pending();
     emit_progress(
         events,
         ExtractionStage::Preparing,
@@ -471,6 +545,8 @@ where
         0,
         0,
         "校验离线 3D 姿态模型目录与文件完整性",
+        &pending_acceleration,
+        ThroughputEstimate::default(),
     );
     if let Err(error) = (ExtractSpec {
         start_sec: f64::from(request.start_sec),
@@ -491,6 +567,8 @@ where
     if cancel.is_cancelled() {
         return WorkerOutcome::Cancelled;
     }
+    let acceleration = estimator.acceleration_status();
+    let shared_acceleration: SharedAcceleration = Arc::new(Mutex::new(acceleration.clone()));
     emit_progress(
         events,
         ExtractionStage::Decoding,
@@ -499,12 +577,15 @@ where
         0,
         0,
         "准备视频区间切片与目标帧率调度",
+        &acceleration,
+        ThroughputEstimate::default(),
     );
 
-    let (frame_tx, frame_rx) = bounded::<DecoderMessage>(3);
+    let (frame_tx, frame_rx) = bounded::<DecoderMessage>(FRAME_QUEUE_CAPACITY);
     let decoder_token = cancel.clone();
     let decoder_events = events.clone();
     let decoder_request = request.clone();
+    let decoder_shared = Arc::clone(&shared_acceleration);
     let decoder = thread::Builder::new()
         .name("raiden-motion-decode".to_string())
         .spawn(move || {
@@ -514,9 +595,11 @@ where
                 decoder_token,
                 decoder_events,
                 frame_tx,
+                decoder_shared,
             );
         })
         .expect("spawn video decoder thread");
+    let pose_started = Instant::now();
 
     let cancel_wake = cancel.wake_receiver();
     let mut metadata: Option<VideoMetadata> = None;
@@ -563,6 +646,8 @@ where
                                 request.end_sec,
                                 total_frames
                             ),
+                            &read_shared_acceleration(&shared_acceleration),
+                            ThroughputEstimate::default(),
                         );
                     }
                     Ok(DecoderMessage::Frame(frame)) => {
@@ -608,6 +693,20 @@ where
                         }
                         processed_frames += 1;
                         let fraction = processed_frames as f32 / total_frames.max(1) as f32;
+                        let status = estimator.acceleration_status();
+                        {
+                            let mut shared = shared_acceleration
+                                .lock()
+                                .unwrap_or_else(|poison| poison.into_inner());
+                            if *shared != status {
+                                *shared = status.clone();
+                            }
+                        }
+                        let throughput = compute_throughput(
+                            processed_frames,
+                            total_frames,
+                            pose_started.elapsed(),
+                        );
                         emit_progress(
                             events,
                             ExtractionStage::PoseInference,
@@ -621,6 +720,8 @@ where
                                 total_frames,
                                 poses.len()
                             ),
+                            &status,
+                            throughput,
                         );
                     }
                     Ok(DecoderMessage::Error(error)) => {
@@ -659,6 +760,7 @@ where
         });
     }
 
+    let final_acceleration = estimator.acceleration_status();
     emit_progress(
         events,
         ExtractionStage::Solving,
@@ -667,6 +769,8 @@ where
         processed_frames,
         total_frames,
         "滤波、单周期切分、骨骼求解与循环混合",
+        &final_acceleration,
+        ThroughputEstimate::default(),
     );
     if cancel.is_cancelled() {
         return WorkerOutcome::Cancelled;
@@ -746,6 +850,7 @@ where
         clamped_knees: result.solver_report.clamped_knees,
         filter_coverage: result.filter_report.coverage,
         interpolated_samples: result.filter_report.interpolated_samples,
+        acceleration: final_acceleration.clone(),
     };
     emit_progress(
         events,
@@ -758,17 +863,24 @@ where
             "已生成 .rmotion：周期 {:.2} 秒，{} 个关键帧",
             stats.cycle_seconds, stats.keyframe_count
         ),
+        &final_acceleration,
+        ThroughputEstimate::default(),
     );
     WorkerOutcome::Completed(Box::new(ExtractionOutput { clip, stats }))
 }
 
 #[cfg(test)]
 mod tests {
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
     use super::*;
     use glam::Vec3;
     use raiden_motion::{CropRange, coco};
 
-    use crate::video::{ExtractSpec, MockVideoReader};
+    use crate::ort_runtime::{
+        AccelerationBackend, ExecutionProviderPreference, build_acceleration_status,
+    };
+    use crate::video::{ExtractSpec, MockVideoReader, RawFrame};
 
     struct SyntheticEstimator {
         mode: MockMode,
@@ -1125,5 +1237,212 @@ mod tests {
             }
             other => panic!("expected unsupported-format error, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn throughput_fps_and_eta_are_computed_from_processed_frames() {
+        let estimate = compute_throughput(100, 300, Duration::from_secs_f32(2.0));
+        assert!((estimate.fps - 50.0).abs() < 1e-3, "fps={}", estimate.fps);
+        assert!(
+            (estimate.eta_seconds.expect("eta") - 4.0).abs() < 1e-3,
+            "eta={:?}",
+            estimate.eta_seconds
+        );
+        let done = compute_throughput(300, 300, Duration::from_secs(6));
+        assert_eq!(done.eta_seconds, Some(0.0));
+        let zero = compute_throughput(0, 300, Duration::from_secs(1));
+        assert_eq!(zero, ThroughputEstimate::default());
+        assert_eq!(zero.fps, 0.0);
+        assert_eq!(zero.eta_seconds, None);
+    }
+
+    struct CountingReader {
+        inner: Box<dyn RawVideoReader>,
+        reads: Arc<AtomicUsize>,
+    }
+
+    impl RawVideoReader for CountingReader {
+        fn metadata(&self) -> VideoMetadata {
+            self.inner.metadata()
+        }
+
+        fn seek(&mut self, time_sec: f64) -> Result<(), ExtractionError> {
+            self.inner.seek(time_sec)
+        }
+
+        fn read_frame(&mut self) -> Result<Option<RawFrame>, ExtractionError> {
+            self.reads.fetch_add(1, Ordering::SeqCst);
+            self.inner.read_frame()
+        }
+    }
+
+    struct TimedEstimator {
+        status: AccelerationStatus,
+        delay: Duration,
+        dropped: Arc<AtomicBool>,
+    }
+
+    impl Drop for TimedEstimator {
+        fn drop(&mut self) {
+            self.dropped.store(true, Ordering::SeqCst);
+        }
+    }
+
+    impl FrameEstimator for TimedEstimator {
+        fn estimate(
+            &mut self,
+            frame: &ExtractedFrame,
+        ) -> Result<Option<Pose3dFrame>, ExtractionError> {
+            std::thread::sleep(self.delay);
+            Ok(Some(synthetic_curl_pose(
+                frame.index,
+                frame.timestamp_sec,
+                0.95,
+            )))
+        }
+
+        fn acceleration_status(&self) -> AccelerationStatus {
+            self.status.clone()
+        }
+    }
+
+    fn gpu_status() -> AccelerationStatus {
+        build_acceleration_status(
+            AccelerationBackend::DirectMl,
+            ExecutionProviderPreference::Auto,
+            None,
+            &[],
+        )
+    }
+
+    #[test]
+    fn bounded_pipeline_applies_backpressure_and_reports_gpu_throughput() {
+        let dir = tempfile::tempdir().unwrap();
+        let video = dir.path().join("fake.mp4");
+        std::fs::write(&video, b"not read by mock").unwrap();
+        let mut request = ExtractionRequest::new(&video, 0.0, 10.0);
+        request.motion.crop = Some(CropRange::Seconds {
+            start_sec: 0.0,
+            end_sec: 10.0,
+        });
+        let reads = Arc::new(AtomicUsize::new(0));
+        let dropped = Arc::new(AtomicBool::new(false));
+        let reads_for_reader = Arc::clone(&reads);
+        let dropped_for_estimator = Arc::clone(&dropped);
+        let task = ExtractionTask::spawn_with_factories(
+            request,
+            move |_path| {
+                Ok(Box::new(CountingReader {
+                    inner: Box::new(mock_reader_for_duration(30.0)),
+                    reads: reads_for_reader,
+                }) as Box<dyn RawVideoReader>)
+            },
+            move |_req| {
+                Ok(Box::new(TimedEstimator {
+                    status: gpu_status(),
+                    delay: Duration::from_millis(25),
+                    dropped: dropped_for_estimator,
+                }) as Box<dyn FrameEstimator>)
+            },
+        );
+        let mut first_gpu_progress = None;
+        let started = Instant::now();
+        while started.elapsed() < Duration::from_millis(400) {
+            match task.try_recv() {
+                Ok(ExtractionEvent::Progress(progress))
+                    if progress.stage == ExtractionStage::PoseInference =>
+                {
+                    if first_gpu_progress.is_none() {
+                        first_gpu_progress = Some(progress);
+                    }
+                }
+                Ok(ExtractionEvent::Failed(error)) => panic!("unexpected failure: {error}"),
+                Ok(_) => {}
+                Err(_) => {}
+            }
+            if first_gpu_progress.is_some() && reads.load(Ordering::SeqCst) >= 8 {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let decoded = reads.load(Ordering::SeqCst);
+        assert!(
+            (1..=64).contains(&decoded),
+            "decoder must be blocked by the bounded queue, decoded {decoded} of 300 frames"
+        );
+        let progress = first_gpu_progress.expect("pose inference progress event");
+        assert_eq!(progress.acceleration.backend, AccelerationBackend::DirectMl);
+        assert_eq!(progress.acceleration.badge_zh(), "GPU · DirectML");
+        assert!(progress.acceleration.message_zh.contains("GPU 加速"));
+        assert!(progress.throughput.fps > 0.0);
+        assert!(progress.throughput.eta_seconds.is_some());
+        task.cancel();
+        let terminal = loop {
+            let event = task.recv().expect("terminal event");
+            if event.is_terminal() {
+                break event;
+            }
+        };
+        assert!(matches!(terminal, ExtractionEvent::Cancelled));
+        assert!(
+            dropped.load(Ordering::SeqCst),
+            "estimator must be dropped before cancellation is reported"
+        );
+        task.join();
+    }
+
+    #[test]
+    fn cancellation_mid_inference_returns_within_budget_and_drops_estimator() {
+        let dir = tempfile::tempdir().unwrap();
+        let video = dir.path().join("fake.mp4");
+        std::fs::write(&video, b"not read by mock").unwrap();
+        let mut request = ExtractionRequest::new(&video, 0.0, 20.0);
+        request.motion.crop = Some(CropRange::Seconds {
+            start_sec: 0.0,
+            end_sec: 20.0,
+        });
+        let dropped = Arc::new(AtomicBool::new(false));
+        let dropped_for_estimator = Arc::clone(&dropped);
+        let task = ExtractionTask::spawn_with_factories(
+            request,
+            |_path| Ok(Box::new(mock_reader_for_duration(30.0)) as Box<dyn RawVideoReader>),
+            move |_req| {
+                Ok(Box::new(TimedEstimator {
+                    status: AccelerationStatus::cpu_for_tests(),
+                    delay: Duration::from_millis(20),
+                    dropped: dropped_for_estimator,
+                }) as Box<dyn FrameEstimator>)
+            },
+        );
+        loop {
+            match task.recv().unwrap() {
+                ExtractionEvent::Progress(progress)
+                    if progress.stage == ExtractionStage::PoseInference =>
+                {
+                    break;
+                }
+                ExtractionEvent::Failed(error) => panic!("unexpected failure: {error}"),
+                _ => {}
+            }
+        }
+        let requested_at = Instant::now();
+        task.cancel();
+        let terminal = loop {
+            let event = task.recv().expect("terminal event");
+            if event.is_terminal() {
+                break event;
+            }
+        };
+        let latency = requested_at.elapsed();
+        assert!(matches!(terminal, ExtractionEvent::Cancelled));
+        assert!(
+            latency < Duration::from_millis(500),
+            "cancellation latency {latency:?} exceeded 500 ms"
+        );
+        assert!(
+            dropped.load(Ordering::SeqCst),
+            "estimator (and its ONNX session) must be dropped before Cancelled"
+        );
+        task.join();
     }
 }

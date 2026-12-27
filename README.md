@@ -416,6 +416,24 @@ crates/
   模型路径优先级：设置目录 → `RAIDEN_POSE3D_DIR` → `%APPDATA%\raiden-health\pose3d\`
   → `<cwd>/assets/pose3d/` → 安装目录 → 源码目录；启动前校验文件存在与最小体积，
   缺失或损坏返回中文放置指引，运行期绝不联网。
+- **GPU 加速与自动回退（#108）**：通过 `RAIDEN_POSE3D_EP=auto|cuda|dml|cpu`
+  选择执行后端（默认 `auto`，按 CUDA → DirectML → CPU 尝试；无法识别的值回退 CPU）。
+  `ort` 保持 `load-dynamic`，仓库与 release 只提交 CPU 版运行时、不提交任何 GPU
+  大 DLL。需要 GPU 加速时，由用户在本机离线放置官方 MIT 许可的
+  `Microsoft.ML.OnnxRuntime.DirectML`（或 `onnxruntime-win-x64-gpu`）运行时的
+  `onnxruntime.dll` 及同目录伴随 DLL（例如 `onnxruntime_providers_shared.dll`、
+  `DirectML.dll`）到 `%APPDATA%\raiden-health\onnxruntime\`（或
+  `%LOCALAPPDATA%\raiden-health\onnxruntime\`），也可用
+  `RAIDEN_ORT_RUNTIME_DIR` / `RAIDEN_ORT_DYLIB` 指向外置目录/单个 DLL。GPU 注册、
+  初始化失败或推理期间 OOM/设备丢失会自动平滑回退 CPU，界面与日志显示中文状态；
+  运行期绝不联网下载 DLL 或模型。
+- **流水线吞吐（#108）**：WMF 解码线程与 3D 推理线程通过容量 4 的有界
+  `crossbeam_channel` 重叠 I/O 与计算并施加背压；裁剪/缩放/NCHW 归一化预计算映射
+  并复用 tensor 缓冲（`TensorRef` 零拷贝送入 ORT）；2D 候选框检测每 6 帧刷新一次，
+  非关键帧复用平滑跟踪框，避免每帧 3 次全帧人体检测。Worker 进度事件与第 2 步
+  「后台解析」进度页展示当前实际加速后端（`GPU · CUDA` / `GPU · DirectML` /
+  `CPU`）、中文状态说明、实时处理 `fps` 与预计剩余时间 `ETA`；取消后立即 drop
+  ONNX 会话与缓冲，释放显存/内存。
 - **模型体积策略**：RTMW3D-X ONNX 约 352 MiB，过大而不提交仓库/不打包进 release；
   需在本机离线放置
   `rtmw3d-x_8xb64_cocktail14-384x288-b0a0eab7_20240626.onnx`（或别名
@@ -426,9 +444,10 @@ crates/
   画面中心/置信度/跨帧 IoU 与中心连续性选择并平滑主目标；对无人体、低置信度、
   严重遮挡、缺失/损坏模型与损坏视频均输出清晰中文诊断。
 - **后台 Worker**：`ExtractionTask::spawn(ExtractionRequest)` 用后台线程 +
-  `crossbeam_channel` 回报 `Preparing / Decoding / PoseInference / Solving` 阶段与
-  百分比进度；`cancel()` 立即中止并释放 Media Foundation 解码器、ONNX 会话与内存，
-  终态发送 `Completed` / `Cancelled` / `Failed` 事件，不阻塞 UI 主线程。
+  `crossbeam_channel` 回报 `Preparing / Decoding / PoseInference / Solving` 阶段、
+  百分比进度、实际加速后端、实时 `fps` 与 `ETA`；`cancel()` 立即中止并释放 Media
+  Foundation 解码器、ONNX 会话与内存，终态发送 `Completed` / `Cancelled` /
+  `Failed` 事件，不阻塞 UI 主线程。
 - **开发者实测工具**（不参与打包）：
 
   ```powershell
@@ -440,6 +459,9 @@ crates/
   cargo run --release -p raiden-motion-extract --example extract_video -- `
     --video <本地视频.mp4> --start 10 --end 22 --output "$env:TEMP\clip.rmotion" `
     --model-dir <含 RTMW3D-X ONNX 的本地目录>
+
+  # 强制 CPU / 指定 DirectML 做 GPU 对比（默认 auto）
+  $env:RAIDEN_POSE3D_EP = 'cpu'   # 或 'dml' / 'cuda' / 'auto'
   ```
 
   视频、抽帧图片、模型与 `.rmotion` 都只保存在本机临时/用户目录，绝不提交仓库。

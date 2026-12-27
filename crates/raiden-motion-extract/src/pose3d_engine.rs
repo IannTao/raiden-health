@@ -18,18 +18,22 @@
 //! frame and two overlapping horizontal windows. The [`PersonTracker`] selects
 //! the main subject by area + centre + temporal continuity.
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use glam::Vec3;
 use ort::session::Session;
-use ort::value::Tensor;
+use ort::value::TensorRef;
 use raiden_motion::{KEYPOINT_COUNT, Pose3dFrame};
 use raiden_pose::Pose;
 use raiden_pose::simcc::{SourceMapping, decode_simcc, unletterbox};
+use tracing::warn;
 
 use crate::error::ExtractionError;
 use crate::model::{ModelOrigin, TWO_D_POSE_MODEL_FILE, ValidatedModel, locate_two_d_pose_model};
-use crate::ort_runtime::shared_environment;
+use crate::ort_runtime::{
+    AccelerationStatus, EpPreferenceResolution, build_cpu_session, create_accelerated_session,
+    ep_preference_from_env, runtime_fallback_status, shared_environment,
+};
 use crate::tracker::{BBox, Candidate, PersonTracker, candidate_from_pose};
 use crate::video::ExtractedFrame;
 
@@ -242,84 +246,194 @@ pub fn project_to_canonical(
     (positions, confidences)
 }
 
+#[derive(Debug, Clone, Copy, Default)]
+struct AxisTap {
+    low: usize,
+    high: usize,
+    frac: f32,
+    valid: bool,
+}
+
+/// Reusable top-down crop + bilinear resize + CHW normalisation buffer for the
+/// RTMW3D-X `[1, 3, 384, 288]` input.
+///
+/// The per-frame allocations of the original path were 1.3 MiB of `f32` plus
+/// 110k bilinear coordinate transforms. This struct precomputes separable
+/// x/y taps per crop and writes into one reused tensor buffer that is passed
+/// to ONNX Runtime as a borrowed `TensorRef` (no copy).
+pub struct Pose3dPreprocessor {
+    tensor: Vec<f32>,
+    x_taps: [AxisTap; POSE3D_INPUT_WIDTH],
+    y_taps: [AxisTap; POSE3D_INPUT_HEIGHT],
+    prepared_crop: Option<CropTransform>,
+    prepared_size: (u32, u32),
+}
+
+impl Default for Pose3dPreprocessor {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl Pose3dPreprocessor {
+    pub fn new() -> Self {
+        Self {
+            tensor: vec![0.0_f32; 3 * POSE3D_INPUT_WIDTH * POSE3D_INPUT_HEIGHT],
+            x_taps: [AxisTap::default(); POSE3D_INPUT_WIDTH],
+            y_taps: [AxisTap::default(); POSE3D_INPUT_HEIGHT],
+            prepared_crop: None,
+            prepared_size: (0, 0),
+        }
+    }
+
+    fn prepare(&mut self, source_width: u32, source_height: u32, crop: CropTransform) {
+        if self.prepared_crop == Some(crop) && self.prepared_size == (source_width, source_height) {
+            return;
+        }
+        let max_x = source_width.saturating_sub(1) as f32;
+        let max_y = source_height.saturating_sub(1) as f32;
+        for (out_x, tap) in self.x_taps.iter_mut().enumerate() {
+            let local_x = out_x as f32 + 0.5;
+            let source_x =
+                crop.center_x + (local_x / POSE3D_INPUT_WIDTH as f32 - 0.5) * crop.scale_w;
+            if source_x < -0.5 || source_x > source_width as f32 + 0.5 {
+                *tap = AxisTap {
+                    valid: false,
+                    ..AxisTap::default()
+                };
+                continue;
+            }
+            let clamped = source_x.clamp(0.0, max_x);
+            let low = clamped.floor() as usize;
+            let high = (low + 1).min(max_x as usize);
+            *tap = AxisTap {
+                low,
+                high,
+                frac: clamped - low as f32,
+                valid: true,
+            };
+        }
+        for (out_y, tap) in self.y_taps.iter_mut().enumerate() {
+            let local_y = out_y as f32 + 0.5;
+            let source_y =
+                crop.center_y + (local_y / POSE3D_INPUT_HEIGHT as f32 - 0.5) * crop.scale_h;
+            if source_y < -0.5 || source_y > source_height as f32 + 0.5 {
+                *tap = AxisTap {
+                    valid: false,
+                    ..AxisTap::default()
+                };
+                continue;
+            }
+            let clamped = source_y.clamp(0.0, max_y);
+            let low = clamped.floor() as usize;
+            let high = (low + 1).min(max_y as usize);
+            *tap = AxisTap {
+                low,
+                high,
+                frac: clamped - low as f32,
+                valid: true,
+            };
+        }
+        self.prepared_crop = Some(crop);
+        self.prepared_size = (source_width, source_height);
+    }
+
+    /// Fills the reused CHW tensor for one frame and returns a borrow of it.
+    pub fn fill(
+        &mut self,
+        rgb: &[u8],
+        source_width: u32,
+        source_height: u32,
+        crop: CropTransform,
+    ) -> Result<&[f32], ExtractionError> {
+        let width = source_width as usize;
+        let height = source_height as usize;
+        if width == 0 || height == 0 || rgb.len() != width * height * 3 {
+            return Err(ExtractionError::VideoDecodeFailed {
+                detail: "3D 姿态预处理输入尺寸不匹配".to_string(),
+            });
+        }
+        self.prepare(source_width, source_height, crop);
+        let pixel_count = POSE3D_INPUT_WIDTH * POSE3D_INPUT_HEIGHT;
+        let inv_std = [
+            1.0 / POSE3D_STD_RGB[0],
+            1.0 / POSE3D_STD_RGB[1],
+            1.0 / POSE3D_STD_RGB[2],
+        ];
+        let offset = [
+            -POSE3D_MEAN_RGB[0] / POSE3D_STD_RGB[0],
+            -POSE3D_MEAN_RGB[1] / POSE3D_STD_RGB[1],
+            -POSE3D_MEAN_RGB[2] / POSE3D_STD_RGB[2],
+        ];
+        let Self {
+            tensor,
+            x_taps,
+            y_taps,
+            ..
+        } = self;
+        for (out_y, y_tap) in y_taps.iter().enumerate() {
+            let row = out_y * POSE3D_INPUT_WIDTH;
+            if !y_tap.valid {
+                for x in 0..POSE3D_INPUT_WIDTH {
+                    let index = row + x;
+                    tensor[index] = offset[0];
+                    tensor[pixel_count + index] = offset[1];
+                    tensor[2 * pixel_count + index] = offset[2];
+                }
+                continue;
+            }
+            let row_low = y_tap.low * width * 3;
+            let row_high = y_tap.high * width * 3;
+            let fy = y_tap.frac;
+            let one_minus_fy = 1.0 - fy;
+            for (out_x, x_tap) in x_taps.iter().enumerate() {
+                let index = row + out_x;
+                if !x_tap.valid {
+                    tensor[index] = offset[0];
+                    tensor[pixel_count + index] = offset[1];
+                    tensor[2 * pixel_count + index] = offset[2];
+                    continue;
+                }
+                let low_x = x_tap.low * 3;
+                let high_x = x_tap.high * 3;
+                let i00 = row_low + low_x;
+                let i10 = row_low + high_x;
+                let i01 = row_high + low_x;
+                let i11 = row_high + high_x;
+                let fx = x_tap.frac;
+                let one_minus_fx = 1.0 - fx;
+                let w00 = one_minus_fx * one_minus_fy;
+                let w10 = fx * one_minus_fy;
+                let w01 = one_minus_fx * fy;
+                let w11 = fx * fy;
+                for channel in 0..3 {
+                    let sample = rgb[i00 + channel] as f32 * w00
+                        + rgb[i10 + channel] as f32 * w10
+                        + rgb[i01 + channel] as f32 * w01
+                        + rgb[i11 + channel] as f32 * w11;
+                    tensor[channel * pixel_count + index] =
+                        sample * inv_std[channel] + offset[channel];
+                }
+            }
+        }
+        Ok(&self.tensor)
+    }
+}
+
 /// Crop and normalise an RGB frame into a `[1, 3, 384, 288]` CHW tensor.
+///
+/// Convenience allocating wrapper around [`Pose3dPreprocessor`] retained for
+/// tests and one-off callers; the hot engine loop reuses one preprocessor.
 pub fn crop_and_normalize_pose3d(
     rgb: &[u8],
     source_width: u32,
     source_height: u32,
     crop: CropTransform,
 ) -> Result<Vec<f32>, ExtractionError> {
-    let width = source_width as usize;
-    let height = source_height as usize;
-    if width == 0 || height == 0 || rgb.len() != width * height * 3 {
-        return Err(ExtractionError::VideoDecodeFailed {
-            detail: "3D 姿态预处理输入尺寸不匹配".to_string(),
-        });
-    }
-    let pixel_count = POSE3D_INPUT_WIDTH * POSE3D_INPUT_HEIGHT;
-    let mut tensor = vec![0.0_f32; 3 * pixel_count];
-    for out_y in 0..POSE3D_INPUT_HEIGHT {
-        for out_x in 0..POSE3D_INPUT_WIDTH {
-            let local_x = out_x as f32 + 0.5;
-            let local_y = out_y as f32 + 0.5;
-            let source_x =
-                crop.center_x + (local_x / POSE3D_INPUT_WIDTH as f32 - 0.5) * crop.scale_w;
-            let source_y =
-                crop.center_y + (local_y / POSE3D_INPUT_HEIGHT as f32 - 0.5) * crop.scale_h;
-            let index = out_y * POSE3D_INPUT_WIDTH + out_x;
-            if source_x < -0.5
-                || source_y < -0.5
-                || source_x > source_width as f32 + 0.5
-                || source_y > source_height as f32 + 0.5
-            {
-                for channel in 0..3 {
-                    tensor[channel * pixel_count + index] =
-                        (0.0 - POSE3D_MEAN_RGB[channel]) / POSE3D_STD_RGB[channel];
-                }
-                continue;
-            }
-            let clamped_x = source_x.clamp(0.0, source_width as f32 - 1.0);
-            let clamped_y = source_y.clamp(0.0, source_height as f32 - 1.0);
-            let (r, g, b) = sample_bilinear(rgb, width, height, clamped_x, clamped_y);
-            let rgb_pixel = [r, g, b];
-            for channel in 0..3 {
-                tensor[channel * pixel_count + index] =
-                    (rgb_pixel[channel] - POSE3D_MEAN_RGB[channel]) / POSE3D_STD_RGB[channel];
-            }
-        }
-    }
-    Ok(tensor)
-}
-
-fn sample_bilinear(rgb: &[u8], width: usize, height: usize, x: f32, y: f32) -> (f32, f32, f32) {
-    let x0 = x.floor() as usize;
-    let y0 = y.floor() as usize;
-    let x1 = (x0 + 1).min(width - 1);
-    let y1 = (y0 + 1).min(height - 1);
-    let fx = x - x0 as f32;
-    let fy = y - y0 as f32;
-    let at = |x: usize, y: usize| {
-        let index = (y * width + x) * 3;
-        (
-            rgb[index] as f32,
-            rgb[index + 1] as f32,
-            rgb[index + 2] as f32,
-        )
-    };
-    let (r00, g00, b00) = at(x0, y0);
-    let (r10, g10, b10) = at(x1, y0);
-    let (r01, g01, b01) = at(x0, y1);
-    let (r11, g11, b11) = at(x1, y1);
-    let blend = |a: f32, b: f32, c: f32, d: f32| {
-        let top = a + (b - a) * fx;
-        let bottom = c + (d - c) * fx;
-        top + (bottom - top) * fy
-    };
-    (
-        blend(r00, r10, r01, r11),
-        blend(g00, g10, g01, g11),
-        blend(b00, b10, b01, b11),
-    )
+    let mut preprocessor = Pose3dPreprocessor::new();
+    Ok(preprocessor
+        .fill(rgb, source_width, source_height, crop)?
+        .to_vec())
 }
 
 /// Letterbox mapping used for the 2D RTMPose-s candidate model.
@@ -330,58 +444,19 @@ struct Letterbox {
     scale: f32,
 }
 
-fn letterbox_two_d(rgb: &[u8], width: u32, height: u32) -> (Vec<f32>, Letterbox) {
-    let width = width.max(1) as f32;
-    let height = height.max(1) as f32;
-    let target_width = TWO_D_INPUT_WIDTH as f32;
-    let target_height = TWO_D_INPUT_HEIGHT as f32;
-    let scale = (target_width / width).min(target_height / height);
-    let content_width = (width * scale).clamp(1.0, target_width);
-    let content_height = (height * scale).clamp(1.0, target_height);
-    let offset_x = (target_width - content_width) * 0.5;
-    let offset_y = (target_height - content_height) * 0.5;
-    let pixel_count = TWO_D_INPUT_WIDTH * TWO_D_INPUT_HEIGHT;
-    let mut tensor = vec![0.0_f32; 3 * pixel_count];
-    for target_y in 0..TWO_D_INPUT_HEIGHT {
-        for target_x in 0..TWO_D_INPUT_WIDTH {
-            let local_x = target_x as f32 + 0.5 - offset_x;
-            let local_y = target_y as f32 + 0.5 - offset_y;
-            let index = target_y * TWO_D_INPUT_WIDTH + target_x;
-            if local_x < 0.0
-                || local_y < 0.0
-                || local_x >= content_width
-                || local_y >= content_height
-            {
-                for channel in 0..3 {
-                    tensor[channel * pixel_count + index] =
-                        (0.0 - TWO_D_MEAN_BGR[channel]) / TWO_D_STD_BGR[channel];
-                }
-                continue;
-            }
-            let source_x = (local_x / scale).clamp(0.0, width - 1.0);
-            let source_y = (local_y / scale).clamp(0.0, height - 1.0);
-            let (r, g, b) =
-                sample_bilinear(rgb, width as usize, height as usize, source_x, source_y);
-            let bgr = [b, g, r];
-            for channel in 0..3 {
-                tensor[channel * pixel_count + index] =
-                    (bgr[channel] - TWO_D_MEAN_BGR[channel]) / TWO_D_STD_BGR[channel];
-            }
-        }
-    }
-    (
-        tensor,
-        Letterbox {
-            offset_x,
-            offset_y,
-            scale,
-        },
-    )
+struct TwoDLetterboxPlan {
+    width: u32,
+    height: u32,
+    letterbox: Letterbox,
+    x_taps: [AxisTap; TWO_D_INPUT_WIDTH],
+    y_taps: [AxisTap; TWO_D_INPUT_HEIGHT],
 }
 
 struct TwoDPoseEngine {
     session: Session,
     input_name: String,
+    buffer: Vec<f32>,
+    plan: Option<TwoDLetterboxPlan>,
 }
 
 impl TwoDPoseEngine {
@@ -389,21 +464,14 @@ impl TwoDPoseEngine {
         path: &Path,
         environment: &ort::environment::Environment,
     ) -> Result<Self, ExtractionError> {
-        let session = Session::builder(environment)
-            .map_err(|error| ExtractionError::ModelLoadFailed {
-                detail: format!("创建 2D 人体检测会话失败：{error}"),
-            })?
-            .with_intra_threads(2)
-            .map_err(|error| ExtractionError::ModelLoadFailed {
-                detail: format!("配置 2D 人体检测线程失败：{error}"),
-            })?
-            .commit_from_file(path)
-            .map_err(|error| ExtractionError::ModelLoadFailed {
+        let session = build_cpu_session(environment, path, 2).map_err(|error| {
+            ExtractionError::ModelLoadFailed {
                 detail: format!(
                     "无法加载 2D 人体检测模型 {}（可能损坏）：{error}",
                     path.display()
                 ),
-            })?;
+            }
+        })?;
         let input_name = session
             .inputs()
             .first()
@@ -412,16 +480,168 @@ impl TwoDPoseEngine {
         Ok(Self {
             session,
             input_name,
+            buffer: vec![0.0_f32; 3 * TWO_D_INPUT_WIDTH * TWO_D_INPUT_HEIGHT],
+            plan: None,
         })
     }
 
+    fn prepare_letterbox(&mut self, width: u32, height: u32) {
+        if self
+            .plan
+            .as_ref()
+            .is_some_and(|plan| plan.width == width && plan.height == height)
+        {
+            return;
+        }
+        let width_f = width.max(1) as f32;
+        let height_f = height.max(1) as f32;
+        let target_width = TWO_D_INPUT_WIDTH as f32;
+        let target_height = TWO_D_INPUT_HEIGHT as f32;
+        let scale = (target_width / width_f).min(target_height / height_f);
+        let content_width = (width_f * scale).clamp(1.0, target_width);
+        let content_height = (height_f * scale).clamp(1.0, target_height);
+        let offset_x = (target_width - content_width) * 0.5;
+        let offset_y = (target_height - content_height) * 0.5;
+        let max_x = width.saturating_sub(1) as f32;
+        let max_y = height.saturating_sub(1) as f32;
+        let mut x_taps = [AxisTap::default(); TWO_D_INPUT_WIDTH];
+        for (x, tap) in x_taps.iter_mut().enumerate() {
+            let local_x = x as f32 + 0.5 - offset_x;
+            if local_x < 0.0 || local_x >= content_width {
+                *tap = AxisTap {
+                    valid: false,
+                    ..AxisTap::default()
+                };
+                continue;
+            }
+            let source_x = (local_x / scale).clamp(0.0, max_x);
+            let low = source_x.floor() as usize;
+            let high = (low + 1).min(max_x as usize);
+            *tap = AxisTap {
+                low,
+                high,
+                frac: source_x - low as f32,
+                valid: true,
+            };
+        }
+        let mut y_taps = [AxisTap::default(); TWO_D_INPUT_HEIGHT];
+        for (y, tap) in y_taps.iter_mut().enumerate() {
+            let local_y = y as f32 + 0.5 - offset_y;
+            if local_y < 0.0 || local_y >= content_height {
+                *tap = AxisTap {
+                    valid: false,
+                    ..AxisTap::default()
+                };
+                continue;
+            }
+            let source_y = (local_y / scale).clamp(0.0, max_y);
+            let low = source_y.floor() as usize;
+            let high = (low + 1).min(max_y as usize);
+            *tap = AxisTap {
+                low,
+                high,
+                frac: source_y - low as f32,
+                valid: true,
+            };
+        }
+        self.plan = Some(TwoDLetterboxPlan {
+            width,
+            height,
+            letterbox: Letterbox {
+                offset_x,
+                offset_y,
+                scale,
+            },
+            x_taps,
+            y_taps,
+        });
+    }
+
+    fn fill_letterbox(
+        &mut self,
+        rgb: &[u8],
+        width: u32,
+        height: u32,
+    ) -> Result<Letterbox, ExtractionError> {
+        if width == 0 || height == 0 || rgb.len() != width as usize * height as usize * 3 {
+            return Err(ExtractionError::VideoDecodeFailed {
+                detail: "2D 人体检测预处理输入尺寸不匹配".to_string(),
+            });
+        }
+        self.prepare_letterbox(width, height);
+        let source_width = width as usize;
+        let pixel_count = TWO_D_INPUT_WIDTH * TWO_D_INPUT_HEIGHT;
+        let inv_std = [
+            1.0 / TWO_D_STD_BGR[0],
+            1.0 / TWO_D_STD_BGR[1],
+            1.0 / TWO_D_STD_BGR[2],
+        ];
+        let offset = [
+            -TWO_D_MEAN_BGR[0] / TWO_D_STD_BGR[0],
+            -TWO_D_MEAN_BGR[1] / TWO_D_STD_BGR[1],
+            -TWO_D_MEAN_BGR[2] / TWO_D_STD_BGR[2],
+        ];
+        let plan = self.plan.as_ref().expect("letterbox plan prepared above");
+        let buffer = &mut self.buffer;
+        for (out_y, y_tap) in plan.y_taps.iter().enumerate() {
+            let row = out_y * TWO_D_INPUT_WIDTH;
+            if !y_tap.valid {
+                for x in 0..TWO_D_INPUT_WIDTH {
+                    let index = row + x;
+                    buffer[index] = offset[0];
+                    buffer[pixel_count + index] = offset[1];
+                    buffer[2 * pixel_count + index] = offset[2];
+                }
+                continue;
+            }
+            let row_low = y_tap.low * source_width * 3;
+            let row_high = y_tap.high * source_width * 3;
+            let fy = y_tap.frac;
+            let one_minus_fy = 1.0 - fy;
+            for (out_x, x_tap) in plan.x_taps.iter().enumerate() {
+                let index = row + out_x;
+                if !x_tap.valid {
+                    buffer[index] = offset[0];
+                    buffer[pixel_count + index] = offset[1];
+                    buffer[2 * pixel_count + index] = offset[2];
+                    continue;
+                }
+                let low_x = x_tap.low * 3;
+                let high_x = x_tap.high * 3;
+                let i00 = row_low + low_x;
+                let i10 = row_low + high_x;
+                let i01 = row_high + low_x;
+                let i11 = row_high + high_x;
+                let fx = x_tap.frac;
+                let one_minus_fx = 1.0 - fx;
+                let w00 = one_minus_fx * one_minus_fy;
+                let w10 = fx * one_minus_fy;
+                let w01 = one_minus_fx * fy;
+                let w11 = fx * fy;
+                // BGR channel order matches MMPose RTMPose preprocessing.
+                for channel in 0..3 {
+                    let source_offset = 2 - channel;
+                    let sample = rgb[i00 + source_offset] as f32 * w00
+                        + rgb[i10 + source_offset] as f32 * w10
+                        + rgb[i01 + source_offset] as f32 * w01
+                        + rgb[i11 + source_offset] as f32 * w11;
+                    buffer[channel * pixel_count + index] =
+                        sample * inv_std[channel] + offset[channel];
+                }
+            }
+        }
+        Ok(plan.letterbox)
+    }
+
     fn estimate(&mut self, rgb: &[u8], width: u32, height: u32) -> Result<Pose, ExtractionError> {
-        let (input, letterbox) = letterbox_two_d(rgb, width, height);
-        let tensor =
-            Tensor::from_array(([1usize, 3, TWO_D_INPUT_HEIGHT, TWO_D_INPUT_WIDTH], input))
-                .map_err(|error| ExtractionError::InferenceFailed {
-                    detail: format!("创建 2D 姿态输入张量失败：{error}"),
-                })?;
+        let letterbox = self.fill_letterbox(rgb, width, height)?;
+        let tensor = TensorRef::from_array_view((
+            [1usize, 3, TWO_D_INPUT_HEIGHT, TWO_D_INPUT_WIDTH],
+            self.buffer.as_slice(),
+        ))
+        .map_err(|error| ExtractionError::InferenceFailed {
+            detail: format!("创建 2D 姿态输入张量失败：{error}"),
+        })?;
         let outputs = self
             .session
             .run(ort::inputs![self.input_name.as_str() => tensor])
@@ -551,8 +771,20 @@ fn deduplicate_candidates(mut candidates: Vec<Candidate>) -> Vec<Candidate> {
     kept
 }
 
+/// How often the 2D proposal model refreshes the tracked bounding box.
+///
+/// Detection runs three 192×256 inferences (full frame + two horizontal
+/// windows). Running it on every frame was pure CPU overhead once the 3D model
+/// moved to DirectML; refreshing every 6 frames (0.2 s at 30 FPS) keeps the
+/// crop stable while eliminating ~83% of proposal work. The smoothed tracker
+/// box is reused for the intervening frames.
+pub const POSE2D_DETECTION_INTERVAL_FRAMES: usize = 6;
+
 struct Rtmw3dSession {
     session: Session,
+    status: AccelerationStatus,
+    model_path: PathBuf,
+    threads: usize,
     input_name: String,
     output_names: (String, String, String),
     use_indices: bool,
@@ -562,22 +794,32 @@ impl Rtmw3dSession {
     fn load(
         path: &Path,
         environment: &ort::environment::Environment,
+        preference: &EpPreferenceResolution,
     ) -> Result<Self, ExtractionError> {
-        let session = Session::builder(environment)
-            .map_err(|error| ExtractionError::ModelLoadFailed {
-                detail: format!("创建 3D 姿态模型会话失败：{error}"),
-            })?
-            .with_intra_threads(2)
-            .map_err(|error| ExtractionError::ModelLoadFailed {
-                detail: format!("配置 3D 姿态模型线程失败：{error}"),
-            })?
-            .commit_from_file(path)
-            .map_err(|error| ExtractionError::ModelLoadFailed {
-                detail: format!(
-                    "无法加载 3D 姿态模型 {}（文件可能损坏或已被截断）：{error}",
-                    path.display()
-                ),
-            })?;
+        let threads = 2;
+        let (session, status) = create_accelerated_session(
+            environment,
+            path,
+            threads,
+            preference.preference,
+            preference.notice_zh.as_deref(),
+            true,
+        )
+        .map_err(|error| ExtractionError::ModelLoadFailed {
+            detail: format!(
+                "无法加载 3D 姿态模型 {}（文件可能损坏或已被截断）：{error}",
+                path.display()
+            ),
+        })?;
+        Self::from_parts(session, status, path.to_path_buf(), threads)
+    }
+
+    fn from_parts(
+        session: Session,
+        status: AccelerationStatus,
+        model_path: PathBuf,
+        threads: usize,
+    ) -> Result<Self, ExtractionError> {
         let input_name = session
             .inputs()
             .first()
@@ -609,18 +851,65 @@ impl Rtmw3dSession {
         };
         Ok(Self {
             session,
+            status,
+            model_path,
+            threads,
             input_name,
             output_names,
             use_indices: !named,
         })
     }
 
+    fn status(&self) -> AccelerationStatus {
+        self.status.clone()
+    }
+
     fn estimate(
         &mut self,
-        tensor_data: Vec<f32>,
+        tensor_data: &[f32],
         crop: CropTransform,
     ) -> Result<Pose3dFrame, ExtractionError> {
-        let tensor = Tensor::from_array((
+        match self.run_once(tensor_data, crop) {
+            Ok(frame) => Ok(frame),
+            Err(error) if self.status.backend.is_gpu() => {
+                warn!(
+                    "3D 姿态 GPU 推理失败，正在自动回退 CPU：{}",
+                    error.message_zh()
+                );
+                self.demote_to_cpu(&error.message_zh())?;
+                self.run_once(tensor_data, crop)
+            }
+            Err(error) => Err(error),
+        }
+    }
+
+    fn demote_to_cpu(&mut self, failure_detail: &str) -> Result<(), ExtractionError> {
+        let environment =
+            shared_environment().map_err(|detail| ExtractionError::ModelLoadFailed { detail })?;
+        let cpu_session =
+            build_cpu_session(&environment, &self.model_path, self.threads).map_err(|detail| {
+                ExtractionError::ModelLoadFailed {
+                    detail: format!("GPU 回退 CPU 会话创建失败：{detail}"),
+                }
+            })?;
+        let next_status = runtime_fallback_status(&self.status, failure_detail);
+        warn!("{}", next_status.message_zh);
+        let rebuilt = Self::from_parts(
+            cpu_session,
+            next_status,
+            self.model_path.clone(),
+            self.threads,
+        )?;
+        *self = rebuilt;
+        Ok(())
+    }
+
+    fn run_once(
+        &mut self,
+        tensor_data: &[f32],
+        crop: CropTransform,
+    ) -> Result<Pose3dFrame, ExtractionError> {
+        let tensor = TensorRef::from_array_view((
             [1usize, 3, POSE3D_INPUT_HEIGHT, POSE3D_INPUT_WIDTH],
             tensor_data,
         ))
@@ -695,6 +984,8 @@ pub struct Pose3dEngine {
     pose3d: Rtmw3dSession,
     pose2d: Option<TwoDPoseEngine>,
     tracker: PersonTracker,
+    preprocessor: Pose3dPreprocessor,
+    frames_since_detection: usize,
     _environment: ort::environment::Environment,
 }
 
@@ -705,7 +996,8 @@ impl Pose3dEngine {
         let _ = origin;
         let environment =
             shared_environment().map_err(|detail| ExtractionError::ModelLoadFailed { detail })?;
-        let pose3d = Rtmw3dSession::load(model.pose_file(), &environment)?;
+        let preference = ep_preference_from_env();
+        let pose3d = Rtmw3dSession::load(model.pose_file(), &environment, &preference)?;
         let pose2d_path = locate_two_d_pose_model(Some(model.dir()));
         let pose2d = match pose2d_path {
             Some(path) => Some(TwoDPoseEngine::load(&path, &environment)?),
@@ -715,6 +1007,8 @@ impl Pose3dEngine {
             pose3d,
             pose2d,
             tracker: PersonTracker::default(),
+            preprocessor: Pose3dPreprocessor::new(),
+            frames_since_detection: 0,
             _environment: environment,
         })
     }
@@ -722,6 +1016,11 @@ impl Pose3dEngine {
     /// Exposes how the 3D model was discovered (for diagnostics/UI).
     pub fn two_d_model_available(&self) -> bool {
         self.pose2d.is_some()
+    }
+
+    /// Actual inference backend and Chinese status for logs/UI.
+    pub fn accelerator_status(&self) -> AccelerationStatus {
+        self.pose3d.status()
     }
 
     /// Runs single-person proposal + tracking + 3D inference for one frame.
@@ -732,9 +1031,23 @@ impl Pose3dEngine {
         height: u32,
         timestamp_sec: f64,
     ) -> Result<Option<Pose3dFrame>, ExtractionError> {
-        let candidates = match &mut self.pose2d {
-            Some(pose2d) => pose2d.detect_candidates(rgb, width, height)?,
-            None => Vec::new(),
+        let detect_now = self.pose2d.is_some()
+            && (self.tracker.current().is_none()
+                || self.frames_since_detection >= POSE2D_DETECTION_INTERVAL_FRAMES);
+        if self.pose2d.is_some() {
+            self.frames_since_detection = if detect_now {
+                1
+            } else {
+                self.frames_since_detection + 1
+            };
+        }
+        let candidates = if detect_now {
+            match &mut self.pose2d {
+                Some(pose2d) => pose2d.detect_candidates(rgb, width, height)?,
+                None => Vec::new(),
+            }
+        } else {
+            Vec::new()
         };
         let selected = if candidates.is_empty() && self.tracker.current().is_none() {
             // Last-resort full-frame proposal when the 2D helper model is
@@ -749,6 +1062,8 @@ impl Pose3dEngine {
                 width as f32,
                 height as f32,
             )
+        } else if !detect_now && let Some(current) = self.tracker.current() {
+            Some(current)
         } else {
             self.tracker
                 .select(&candidates, width as f32, height as f32)
@@ -757,7 +1072,7 @@ impl Pose3dEngine {
             return Ok(None);
         };
         let crop = CropTransform::from_bbox(bbox, width, height);
-        let tensor_data = crop_and_normalize_pose3d(rgb, width, height, crop)?;
+        let tensor_data = self.preprocessor.fill(rgb, width, height, crop)?;
         let mut frame = self.pose3d.estimate(tensor_data, crop)?;
         frame.timestamp = timestamp_sec;
         Ok(Some(frame))
@@ -768,11 +1083,20 @@ impl Pose3dEngine {
 /// estimators, consumed by the background worker.
 pub trait FrameEstimator: Send {
     fn estimate(&mut self, frame: &ExtractedFrame) -> Result<Option<Pose3dFrame>, ExtractionError>;
+
+    /// Actual inference backend + Chinese status shown in progress events/UI.
+    fn acceleration_status(&self) -> AccelerationStatus {
+        AccelerationStatus::cpu_for_tests()
+    }
 }
 
 impl FrameEstimator for Pose3dEngine {
     fn estimate(&mut self, frame: &ExtractedFrame) -> Result<Option<Pose3dFrame>, ExtractionError> {
         self.estimate_frame(&frame.rgb, frame.width, frame.height, frame.timestamp_sec)
+    }
+
+    fn acceleration_status(&self) -> AccelerationStatus {
+        Pose3dEngine::accelerator_status(self)
     }
 }
 
@@ -895,6 +1219,33 @@ mod tests {
         let (x, y) = crop.input_to_source(144.0, 192.0);
         assert!((x - 400.0).abs() < 1e-3);
         assert!((y - 400.0).abs() < 1e-3);
+    }
+
+    #[test]
+    fn preprocessor_reuses_tensor_buffer_and_matches_allocating_wrapper() {
+        let width = 64u32;
+        let height = 48u32;
+        let mut rgb = vec![0u8; (width * height * 3) as usize];
+        for (index, byte) in rgb.iter_mut().enumerate() {
+            *byte = (index * 37 % 251) as u8;
+        }
+        let first_crop = CropTransform::from_bbox(BBox::new(8.0, 4.0, 48.0, 40.0), width, height);
+        let second_crop = CropTransform::from_bbox(BBox::new(0.0, 0.0, 64.0, 48.0), width, height);
+        let mut preprocessor = Pose3dPreprocessor::new();
+        let buffer_ptr = preprocessor
+            .fill(&rgb, width, height, first_crop)
+            .unwrap()
+            .as_ptr();
+        let expected = crop_and_normalize_pose3d(&rgb, width, height, first_crop).unwrap();
+        let actual = preprocessor.fill(&rgb, width, height, first_crop).unwrap();
+        assert_eq!(buffer_ptr, actual.as_ptr(), "tensor buffer must be reused");
+        assert_eq!(actual.len(), 3 * POSE3D_INPUT_WIDTH * POSE3D_INPUT_HEIGHT);
+        assert_eq!(actual, expected.as_slice());
+
+        let expected_second = crop_and_normalize_pose3d(&rgb, width, height, second_crop).unwrap();
+        let actual_second = preprocessor.fill(&rgb, width, height, second_crop).unwrap();
+        assert_eq!(buffer_ptr, actual_second.as_ptr());
+        assert_eq!(actual_second, expected_second.as_slice());
     }
 
     #[test]
