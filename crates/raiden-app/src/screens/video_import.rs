@@ -112,10 +112,14 @@ enum VideoImportAction {
     ReturnToActions,
     OpenVideoPicker,
     ToggleManualRange,
+    ToggleCollectionMode,
     StartExtraction,
     CancelExtraction,
     RetryExtraction,
     DiscardDraft,
+    SelectCandidate(usize),
+    ToggleCandidate(usize),
+    SelectRep(usize),
     ResetLoop,
     SetsMinus,
     SetsPlus,
@@ -441,6 +445,34 @@ fn spawn_select_panel(parent: &mut ChildSpawnerCommands<'_>, state: &VideoImport
                                         ),
                                         VideoImportAction::ToggleManualRange,
                                         observe(on_action),
+                                    ),
+                                    ui::text(
+                                        if state.collection_mode_enabled() {
+                                            video_import::LABEL_COLLECTION_MODE
+                                        } else {
+                                            video_import::LABEL_SINGLE_CLIP_MODE
+                                        },
+                                        13.5,
+                                        theme::ACCENT,
+                                    ),
+                                    (
+                                        ui::button(
+                                            if state.collection_mode_enabled() {
+                                                video_import::LABEL_TOGGLE_SINGLE_MODE
+                                            } else {
+                                                video_import::LABEL_TOGGLE_COLLECTION_MODE
+                                            },
+                                            13.5,
+                                            ui::ButtonPalette::secondary(),
+                                            px(260)
+                                        ),
+                                        VideoImportAction::ToggleCollectionMode,
+                                        observe(on_action),
+                                    ),
+                                    ui::paragraph(
+                                        video_import::LABEL_COLLECTION_HINT,
+                                        12.5,
+                                        theme::TEXT_MUTED,
                                     ),
                                     (
                                         ui::paragraph("", 12.5, theme::TEXT_MUTED),
@@ -908,6 +940,25 @@ fn spawn_preview_form(parent: &mut ChildSpawnerCommands<'_>, state: &VideoImport
     let tips = draft
         .map(|draft| draft.tips_raw.clone())
         .unwrap_or_default();
+    let collection_state = state.collection().cloned();
+    let collection_stats_line = state.collection_stats().map(|stats| {
+        format!(
+            "解析耗时 {:.1} 秒 · 加速后端 {} · {}",
+            stats.elapsed.as_secs_f32(),
+            stats.acceleration.badge_zh(),
+            stats.acceleration.message_zh
+        )
+    });
+    let save_label = collection_state
+        .as_ref()
+        .map(|collection| {
+            format!(
+                "{}（{}）",
+                video_import::LABEL_SAVE_CHECKED_PREFIX,
+                collection.checked_count()
+            )
+        })
+        .unwrap_or_else(|| video_import::LABEL_SAVE_DRAFT.to_string());
     parent
         .spawn((
             Node {
@@ -946,6 +997,12 @@ fn spawn_preview_form(parent: &mut ChildSpawnerCommands<'_>, state: &VideoImport
                     ..default()
                 },
                 |form| {
+                    if let Some(collection) = &collection_state {
+                        spawn_collection_candidates(form, collection);
+                        if let Some(line) = &collection_stats_line {
+                            form.spawn(ui::paragraph(line.clone(), 12.0, theme::TEXT_FAINT));
+                        }
+                    }
                     form.spawn(ui::text(
                         video_import::STEP3_TITLE,
                         19.0,
@@ -1049,18 +1106,187 @@ fn spawn_preview_form(parent: &mut ChildSpawnerCommands<'_>, state: &VideoImport
                         observe(on_action),
                     ),
                     (
-                        ui::button(
-                            video_import::LABEL_SAVE_DRAFT,
-                            14.0,
-                            ui::ButtonPalette::primary(),
-                            percent(66)
-                        ),
+                        ui::button(save_label, 14.0, ui::ButtonPalette::primary(), percent(66)),
                         VideoImportAction::ConfirmSave,
                         observe(on_action),
                     ),
                 ],
             ));
         });
+}
+
+fn spawn_collection_candidates(
+    form: &mut ChildSpawnerCommands<'_>,
+    collection: &video_import::CollectionState,
+) {
+    form.spawn(ui::text(
+        video_import::LABEL_CANDIDATE_LIST_TITLE,
+        17.0,
+        theme::ACCENT,
+    ));
+    form.spawn(ui::paragraph(
+        video_import::collection_summary_line(&collection.collection),
+        12.5,
+        theme::TEXT_MUTED,
+    ));
+    for (index, candidate) in collection.candidates.iter().enumerate() {
+        let cluster = &collection.collection.clusters[candidate.cluster_index];
+        let selected = index == collection.selected;
+        let checkbox_label = if candidate.checked {
+            video_import::LABEL_CHECKED
+        } else {
+            video_import::LABEL_UNCHECKED
+        };
+        let preview_label = if selected {
+            video_import::LABEL_PREVIEW_CURRENT
+        } else {
+            video_import::LABEL_PREVIEW_SWITCH
+        };
+        let quality_line = cluster
+            .best_reps
+            .first()
+            .map(video_import::rep_quality_line)
+            .unwrap_or_default();
+        form.spawn((
+            Node {
+                width: percent(100),
+                flex_direction: FlexDirection::Column,
+                row_gap: px(4),
+                padding: UiRect::all(px(10)),
+                border: UiRect::all(px(1)),
+                border_radius: BorderRadius::all(px(10)),
+                ..default()
+            },
+            BackgroundColor(if selected {
+                theme::SURFACE_ALT
+            } else {
+                theme::SURFACE
+            }),
+            BorderColor::all(if selected {
+                theme::ACCENT
+            } else {
+                theme::SURFACE_BORDER
+            }),
+            children![
+                (
+                    Node {
+                        width: percent(100),
+                        flex_direction: FlexDirection::Row,
+                        align_items: AlignItems::Center,
+                        column_gap: px(6),
+                        flex_wrap: FlexWrap::Wrap,
+                        ..default()
+                    },
+                    children![
+                        (
+                            ui::button(
+                                checkbox_label,
+                                12.5,
+                                if candidate.checked {
+                                    ui::ButtonPalette::primary()
+                                } else {
+                                    ui::ButtonPalette::secondary()
+                                },
+                                px(96)
+                            ),
+                            VideoImportAction::ToggleCandidate(index),
+                            observe(on_action),
+                        ),
+                        (
+                            ui::button(
+                                preview_label,
+                                12.5,
+                                if selected {
+                                    ui::ButtonPalette::primary()
+                                } else {
+                                    ui::ButtonPalette::secondary()
+                                },
+                                px(84)
+                            ),
+                            VideoImportAction::SelectCandidate(index),
+                            observe(on_action),
+                        ),
+                        ui::flex_paragraph(
+                            video_import::candidate_title_line(cluster),
+                            13.0,
+                            theme::TEXT_PRIMARY,
+                        ),
+                    ],
+                ),
+                ui::paragraph(
+                    video_import::candidate_spans_line(cluster),
+                    12.0,
+                    theme::TEXT_MUTED,
+                ),
+                ui::paragraph(quality_line, 12.0, theme::ACCENT),
+                if let Some(hint) = &candidate.similar_existing {
+                    ui::paragraph(hint.clone(), 12.0, theme::WARNING)
+                } else {
+                    ui::paragraph(String::new(), 12.0, theme::TEXT_FAINT)
+                },
+            ],
+        ));
+    }
+    if let Some(cluster) = collection.selected_cluster() {
+        let selected_rep = collection.selected_rep();
+        let mut buttons: Vec<(String, usize, bool)> = Vec::new();
+        for rank in 0..cluster.best_reps.len() {
+            buttons.push((
+                format!("第 {} 高分", rank + 1),
+                rank,
+                selected_rep.is_some_and(|rep| rep.rank == rank),
+            ));
+        }
+        form.spawn((
+            Node {
+                width: percent(100),
+                flex_direction: FlexDirection::Column,
+                row_gap: px(6),
+                padding: UiRect::all(px(10)),
+                border: UiRect::all(px(1)),
+                border_radius: BorderRadius::all(px(10)),
+                ..default()
+            },
+            BackgroundColor(theme::SURFACE_ALT),
+            BorderColor::all(theme::SURFACE_BORDER),
+            children![
+                ui::text(video_import::LABEL_REP_SECTION_TITLE, 14.0, theme::ACCENT),
+                if let Some(rep) = selected_rep {
+                    ui::paragraph(video_import::rep_quality_line(rep), 12.0, theme::TEXT_MUTED)
+                } else {
+                    ui::paragraph(String::new(), 12.0, theme::TEXT_MUTED)
+                },
+                (
+                    Node {
+                        width: percent(100),
+                        flex_direction: FlexDirection::Row,
+                        flex_wrap: FlexWrap::Wrap,
+                        column_gap: px(6),
+                        row_gap: px(6),
+                        ..default()
+                    },
+                    Children::spawn(SpawnIter(buttons.into_iter().map(
+                        |(label, rank, selected)| {
+                            (
+                                ui::button(
+                                    label,
+                                    12.5,
+                                    if selected {
+                                        ui::ButtonPalette::primary()
+                                    } else {
+                                        ui::ButtonPalette::secondary()
+                                    },
+                                    px(90),
+                                ),
+                                VideoImportAction::SelectRep(rank),
+                                observe(on_action),
+                            )
+                        }
+                    ))),
+                ),
+            ],
+        ));
+    }
 }
 
 fn loop_trim_section() -> impl Bundle {
@@ -1286,10 +1512,12 @@ fn poll_video_picker(
 fn poll_extraction_worker(
     mut state: ResMut<VideoImportState>,
     mut dirty: ResMut<VideoImportUiDirty>,
+    library: Res<CustomExercises>,
 ) {
     let before_phase = state.phase();
     let before_failure = state.failure().is_some();
     let before_draft = state.draft().is_some();
+    let before_collection = state.collection().is_some();
     let before_acceleration = state
         .progress()
         .map(|progress| progress.acceleration.clone());
@@ -1299,6 +1527,11 @@ fn poll_extraction_worker(
     }
     for event in events {
         state.apply_event(event);
+    }
+    if state.collection().is_some()
+        && (!before_collection || before_draft != state.draft().is_some())
+    {
+        state.refresh_similar_hints(&library);
     }
     if let Some(progress) = state.progress()
         && progress.acceleration.ready
@@ -1317,7 +1550,25 @@ fn poll_extraction_worker(
         dirty.0 = true;
     }
     if state.phase() == VideoImportPhase::Previewing && !before_draft {
-        if let Some(draft) = state.draft() {
+        if let Some(collection) = state.collection() {
+            if let Some(stats) = collection.stats.as_ref() {
+                info!(
+                    "长合集解析完成：动作段 {} 个，去重后 {} 个唯一动作，重复候选 {} 次，跳过休息/讲解 {:.1} 秒，低置信度 {:.1} 秒，加速后端 {} · {}",
+                    stats.candidate_segments_before_dedup,
+                    stats.unique_action_count,
+                    stats.total_rep_candidates,
+                    stats.filtered_rest_seconds,
+                    stats.filtered_low_confidence_seconds,
+                    stats.acceleration.badge_zh(),
+                    stats.acceleration.message_zh
+                );
+            } else {
+                info!(
+                    "长合集解析完成：{}",
+                    video_import::collection_summary_line(&collection.collection)
+                );
+            }
+        } else if let Some(draft) = state.draft() {
             if let Some(stats) = state.stats() {
                 info!(
                     "视频解析完成：{} 个关键帧，单周期 {:.2} 秒，平均置信度 {:.3}，主关节 {}，加速后端 {} · {}",
@@ -1342,6 +1593,24 @@ fn poll_extraction_worker(
 }
 
 fn apply_dev_overrides(state: &mut VideoImportState) {
+    if let Ok(value) = std::env::var("RAIDEN_VIDEO_IMPORT_SELECT_CANDIDATE")
+        && let Ok(index) = value.trim().parse::<usize>()
+    {
+        state.select_candidate(index);
+    }
+    if let Ok(value) = std::env::var("RAIDEN_VIDEO_IMPORT_REP_RANK")
+        && let Ok(rank) = value.trim().parse::<usize>()
+        && let Err(message) = state.select_rep_rank(rank)
+    {
+        warn!("代表周期切换未应用：{message}");
+    }
+    if let Ok(value) = std::env::var("RAIDEN_VIDEO_IMPORT_UNCHECKED") {
+        for part in value.split(',') {
+            if let Ok(index) = part.trim().parse::<usize>() {
+                state.set_candidate_checked(index, false);
+            }
+        }
+    }
     if let Ok(name) = std::env::var("RAIDEN_VIDEO_IMPORT_NAME")
         && !name.trim().is_empty()
     {
@@ -1396,12 +1665,17 @@ fn auto_save_if_requested(
     apply_dev_overrides(&mut state);
     state.mark_auto_save_done();
     let timestamp = chrono::Local::now().timestamp();
-    match state.save_draft(&mut library, timestamp) {
-        Ok(id) => {
+    match state.confirm_save(&mut library, timestamp) {
+        Ok(ids) => {
             if let Some(notice) = state.notice().map(str::to_string) {
                 motion_import.show_notice(notice, false);
             }
-            info!("已导入并保存本地自定义动作：{}", id.as_str());
+            let joined = ids
+                .iter()
+                .map(|id| id.as_str())
+                .collect::<Vec<_>>()
+                .join("、");
+            info!("已导入并保存本地自定义动作：{joined}");
             dirty.0 = true;
         }
         Err(message) => warn!("自动保存导入动作未完成：{message}"),
@@ -1502,6 +1776,28 @@ fn on_action(
             state.set_manual_range_enabled(next);
             dirty.0 = true;
         }
+        VideoImportAction::ToggleCollectionMode => {
+            commit_inputs(&mut state, &inputs);
+            state.toggle_collection_mode();
+            dirty.0 = true;
+        }
+        VideoImportAction::SelectCandidate(index) => {
+            commit_inputs(&mut state, &inputs);
+            state.select_candidate(index);
+            dirty.0 = true;
+        }
+        VideoImportAction::ToggleCandidate(index) => {
+            commit_inputs(&mut state, &inputs);
+            state.toggle_candidate_checked(index);
+            dirty.0 = true;
+        }
+        VideoImportAction::SelectRep(rank) => {
+            commit_inputs(&mut state, &inputs);
+            if let Err(message) = state.select_rep_rank(rank) {
+                info!("{message}");
+            }
+            dirty.0 = true;
+        }
         VideoImportAction::StartExtraction => {
             commit_inputs(&mut state, &inputs);
             match state.begin_extraction() {
@@ -1556,12 +1852,17 @@ fn on_action(
         VideoImportAction::ConfirmSave => {
             commit_inputs(&mut state, &inputs);
             let timestamp = chrono::Local::now().timestamp();
-            match state.save_draft(&mut library, timestamp) {
-                Ok(id) => {
+            match state.confirm_save(&mut library, timestamp) {
+                Ok(ids) => {
                     if let Some(notice) = state.notice().map(str::to_string) {
                         motion_import.show_notice(notice, false);
                     }
-                    info!("已导入并保存本地自定义动作：{}", id.as_str());
+                    let joined = ids
+                        .iter()
+                        .map(|id| id.as_str())
+                        .collect::<Vec<_>>()
+                        .join("、");
+                    info!("已导入并保存本地自定义动作：{joined}");
                     dirty.0 = true;
                 }
                 Err(message) => info!("{message}"),
@@ -1825,22 +2126,44 @@ fn dynamic_text(kind: DynamicText, state: &VideoImportState, timeline: &DemoCloc
                 }
             },
         ),
-        DynamicText::DraftMeta => match state.draft() {
-            Some(draft) => {
-                let confidence = state
-                    .stats()
-                    .map(|stats| format!(" · 平均置信度 {:.2}", stats.average_confidence))
-                    .unwrap_or_default();
-                format!(
-                    "来源 {} · 原片 {} 关键帧 · {:.1} FPS · 当前单周期 {:.2} 秒{confidence}",
-                    draft.source_name,
-                    draft.base_frame_count(),
-                    draft.base_clip.fps,
-                    draft.preview_clip.cycle_seconds
-                )
+        DynamicText::DraftMeta => {
+            if let Some(collection) = state.collection() {
+                if let (Some(candidate), Some(cluster), Some(rep)) = (
+                    collection.selected_candidate(),
+                    collection.selected_cluster(),
+                    collection.selected_rep(),
+                ) {
+                    format!(
+                        "当前预览：{} · 第 {}/{} 高分候选周期 · 原片 {} 关键帧 · 当前单周期 {:.2} 秒 · 质量指数 {:.2}",
+                        video_import::candidate_title_line(cluster),
+                        rep.rank + 1,
+                        cluster.best_reps.len(),
+                        candidate.draft.base_frame_count(),
+                        candidate.draft.preview_clip.cycle_seconds,
+                        rep.quality.quality
+                    )
+                } else {
+                    String::new()
+                }
+            } else {
+                match state.draft() {
+                    Some(draft) => {
+                        let confidence = state
+                            .stats()
+                            .map(|stats| format!(" · 平均置信度 {:.2}", stats.average_confidence))
+                            .unwrap_or_default();
+                        format!(
+                            "来源 {} · 原片 {} 关键帧 · {:.1} FPS · 当前单周期 {:.2} 秒{confidence}",
+                            draft.source_name,
+                            draft.base_frame_count(),
+                            draft.base_clip.fps,
+                            draft.preview_clip.cycle_seconds
+                        )
+                    }
+                    None => String::new(),
+                }
             }
-            None => String::new(),
-        },
+        }
         DynamicText::LoopSummary => state
             .draft()
             .map(video_import::loop_range_caption)
@@ -1879,19 +2202,40 @@ fn dynamic_text(kind: DynamicText, state: &VideoImportState, timeline: &DemoCloc
             .and_then(|draft| draft.save_error.clone())
             .unwrap_or_default(),
         DynamicText::SavedSummary => {
-            if state.last_saved_name().is_empty() {
+            if let Some(collection) = state.collection()
+                && !collection.saved_ids.is_empty()
+            {
+                format!(
+                    "已保存到本机自定义动作库：{} 个动作（{}）。",
+                    collection.saved_ids.len(),
+                    collection.saved_names.join("、")
+                )
+            } else if state.last_saved_name().is_empty() {
                 "已保存到本机自定义动作库。".to_string()
             } else {
                 format!("已保存到本机自定义动作库：{}。", state.last_saved_name())
             }
         }
-        DynamicText::SavedDetail => match state.last_saved() {
-            Some(id) => format!(
-                "动作编号 {} · 重启应用后仍然保留，可在动作清单里继续查看或安排训练日。",
-                id.as_str()
-            ),
-            None => "重启应用后仍然保留，可在动作清单里继续查看或安排训练日。".to_string(),
-        },
+        DynamicText::SavedDetail => {
+            if let Some(collection) = state.collection()
+                && !collection.saved_ids.is_empty()
+            {
+                let ids = collection
+                    .saved_ids
+                    .iter()
+                    .map(|id| id.as_str())
+                    .collect::<Vec<_>>()
+                    .join("、");
+                format!("动作编号 {ids} · 重启应用后仍然保留，可在动作清单里继续查看或安排训练日。")
+            } else if let Some(id) = state.last_saved() {
+                format!(
+                    "动作编号 {} · 重启应用后仍然保留，可在动作清单里继续查看或安排训练日。",
+                    id.as_str()
+                )
+            } else {
+                "重启应用后仍然保留，可在动作清单里继续查看或安排训练日。".to_string()
+            }
+        }
         DynamicText::PlayLabel => {
             if timeline.0.is_playing() {
                 video_import::LABEL_PAUSE.to_string()

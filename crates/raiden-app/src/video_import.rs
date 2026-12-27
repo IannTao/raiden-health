@@ -7,25 +7,33 @@
 //! window-free unit tests. The screen module only renders this state and
 //! forwards user actions to the pure methods here.
 
+use std::collections::BTreeMap;
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, Receiver, TryRecvError};
 
 use bevy::prelude::Resource;
 use crossbeam_channel::TryRecvError as EventTryRecvError;
+use raiden_avatar::CORE_BONES;
 use raiden_exercise::custom::{
     CUSTOM_NAME_CHARS_MAX, CUSTOM_REPS_MAX, CUSTOM_REPS_MIN, CUSTOM_SETS_MAX, CUSTOM_SETS_MIN,
     CUSTOM_TEMPO_MAX, CUSTOM_TEMPO_MIN, CUSTOM_TIP_CHARS_MAX, CUSTOM_TIPS_MAX,
 };
 use raiden_exercise::{CustomExercise, ExerciseId, valid_custom_slug};
-use raiden_motion::clip::{KinematicTemplate, MotionClip};
+use raiden_motion::clip::{KinematicTemplate, MotionClip, MotionKeyframe};
+use raiden_motion::collection::{
+    DEFAULT_LIBRARY_HINT_SIMILARITY, ExerciseCollection, ExerciseFingerprint, RepCandidate,
+    best_library_match, fingerprint_from_clip, fingerprint_from_template, format_time_range,
+};
+use raiden_motion::geometry::core_index;
 use raiden_motion::segment::loop_blend_keyframes;
 use raiden_motion_extract::{
-    AccelerationStatus, ExtractionError, ExtractionEvent, ExtractionOutput, ExtractionProgress,
-    ExtractionRequest, ExtractionStage, ExtractionStats, ExtractionTask, ThroughputEstimate,
-    VideoMetadata,
+    AccelerationStatus, CollectionOutput, CollectionStats, ExtractionError, ExtractionEvent,
+    ExtractionMode, ExtractionOutput, ExtractionProgress, ExtractionRequest, ExtractionStage,
+    ExtractionStats, ExtractionTask, ThroughputEstimate, VideoMetadata,
 };
 
-use crate::avatar::pose::ClipPoseTrack;
+use crate::avatar::pose::{ClipPoseTrack, PoseTrack, ProceduralPoseTrack};
 use crate::custom_exercises::CustomExercises;
 
 /// Button label added to the action list beside the `.rmotion` import (#101).
@@ -64,6 +72,22 @@ pub const LABEL_AUTO_RANGE: &str = "当前：自动单周期切分（整段视�
 pub const LABEL_MANUAL_RANGE: &str = "当前：手动填写起止秒数";
 pub const LABEL_TOGGLE_MANUAL_RANGE: &str = "改为手动填写起止秒数";
 pub const LABEL_TOGGLE_AUTO_RANGE: &str = "恢复自动单周期切分";
+pub const LABEL_COLLECTION_MODE: &str = "当前：长合集自动切分 · 重复动作聚类去重";
+pub const LABEL_SINGLE_CLIP_MODE: &str = "当前：单动作短视频（单个周期）";
+pub const LABEL_TOGGLE_COLLECTION_MODE: &str = "改为长合集自动切分去重";
+pub const LABEL_TOGGLE_SINGLE_MODE: &str = "改为单动作短视频";
+pub const LABEL_COLLECTION_HINT: &str = "长合集模式会自动跳过讲解与休息段，把跨组重复的同一动作聚类去重，并为每个动作挑选高分代表周期；约 1 分钟以上视频默认开启。";
+pub const LABEL_CANDIDATE_LIST_TITLE: &str = "去重后的唯一动作候选";
+pub const LABEL_REP_SECTION_TITLE: &str = "同动作候选周期（高分优先）";
+pub const LABEL_SAVE_CHECKED_PREFIX: &str = "保存勾选的动作";
+pub const LABEL_NO_CHECKED: &str = "请先勾选要保存的候选动作。";
+pub const LABEL_SAVED_COLLECTION_PREFIX: &str = "已保存到本机自定义动作库";
+pub const LABEL_PREVIEW_CURRENT: &str = "当前预览";
+pub const LABEL_PREVIEW_SWITCH: &str = "切换预览";
+pub const LABEL_CHECKED: &str = "☑ 已勾选";
+pub const LABEL_UNCHECKED: &str = "☐ 未勾选";
+/// Videos at or above this duration default to long-collection mode.
+pub const LONG_VIDEO_COLLECTION_THRESHOLD_SECONDS: f32 = 60.0;
 pub const LABEL_RESET_LOOP: &str = "恢复整段循环";
 pub const LABEL_TOGGLE_MIRROR: &str = "切换左右镜像";
 pub const LABEL_PAUSE: &str = "暂停";
@@ -278,6 +302,123 @@ impl VideoPreviewDraft {
     }
 }
 
+/// One deduplicated candidate in the long-collection preview list.
+#[derive(Debug, Clone)]
+pub struct CollectionCandidate {
+    /// 0-based cluster index inside [`CollectionState::collection`].
+    pub cluster_index: usize,
+    /// Whether this unique action is checked for batch save.
+    pub checked: bool,
+    /// Currently selected Top-K representative rep rank.
+    pub selected_rep_rank: usize,
+    /// Gentle hint when a similar exercise already exists locally.
+    pub similar_existing: Option<String>,
+    /// Similarity score of the local hint (0 when none).
+    pub similar_similarity: f32,
+    /// Editable preview draft for the currently selected rep.
+    pub draft: VideoPreviewDraft,
+}
+
+/// Collection-mode preview state.
+#[derive(Debug, Clone)]
+pub struct CollectionState {
+    /// Deduplicated analysis result (clusters, occurrences, best reps).
+    pub collection: ExerciseCollection,
+    /// Long-video worker diagnostics when available.
+    pub stats: Option<CollectionStats>,
+    /// One editable candidate per unique exercise cluster.
+    pub candidates: Vec<CollectionCandidate>,
+    /// Index into `candidates` currently shown on the 3D stage.
+    pub selected: usize,
+    /// Custom-exercise ids saved in the last batch.
+    pub saved_ids: Vec<ExerciseId>,
+    /// Display names corresponding to `saved_ids`.
+    pub saved_names: Vec<String>,
+    /// Source video display name only (never a full path).
+    pub source_name: String,
+}
+
+impl CollectionState {
+    /// Currently selected candidate.
+    pub fn selected_candidate(&self) -> Option<&CollectionCandidate> {
+        self.candidates.get(self.selected)
+    }
+
+    /// Cluster addressed by the selected candidate.
+    pub fn selected_cluster(&self) -> Option<&raiden_motion::collection::ActionCluster> {
+        let candidate = self.selected_candidate()?;
+        self.collection.clusters.get(candidate.cluster_index)
+    }
+
+    /// Selected representative rep metadata for the active candidate.
+    pub fn selected_rep(&self) -> Option<&RepCandidate> {
+        let candidate = self.selected_candidate()?;
+        let cluster = self.collection.clusters.get(candidate.cluster_index)?;
+        cluster.best_reps.get(candidate.selected_rep_rank)
+    }
+
+    /// Number of checked candidates.
+    pub fn checked_count(&self) -> usize {
+        self.candidates
+            .iter()
+            .filter(|candidate| candidate.checked)
+            .count()
+    }
+}
+
+/// Formats the dedup summary line shown above the candidate list.
+pub fn collection_summary_line(collection: &ExerciseCollection) -> String {
+    let report = &collection.activity_report;
+    format!(
+        "动作段 {} 个 → 去重后 {} 个唯一动作 · 估算重复 {} 次 · 有效动作 {:.1} 秒 · 跳过休息/讲解 {:.1} 秒 · 低置信度 {:.1} 秒",
+        report.candidate_segments_before_dedup,
+        report.unique_action_count,
+        report.total_rep_candidates,
+        report.active_seconds,
+        report.filtered_rest_seconds,
+        report.filtered_low_confidence_seconds
+    )
+}
+
+/// Formats one cluster's headline (`候选动作 1 · 出现 3 组，约 30 次`).
+pub fn candidate_title_line(cluster: &raiden_motion::collection::ActionCluster) -> String {
+    format!(
+        "{} · 出现 {} 组，约 {} 次",
+        cluster.suggested_name,
+        cluster.occurrences.len(),
+        cluster.total_reps_estimate
+    )
+}
+
+/// Formats all occurrence time spans for a cluster.
+pub fn candidate_spans_line(cluster: &raiden_motion::collection::ActionCluster) -> String {
+    let spans = cluster
+        .occurrences
+        .iter()
+        .map(|occurrence| {
+            format!(
+                "{}–{}",
+                format_time_range(occurrence.start_sec),
+                format_time_range(occurrence.end_sec)
+            )
+        })
+        .collect::<Vec<_>>()
+        .join("、");
+    format!("时间段：{spans}")
+}
+
+/// Formats the selected representative rep's quality line.
+pub fn rep_quality_line(rep: &RepCandidate) -> String {
+    format!(
+        "代表周期 第 {} 高分 · 质量指数 {:.2} · 首尾接缝 {:.1}° · 关键点置信度 平均 {:.2} / 最低 {:.2}",
+        rep.rank + 1,
+        rep.quality.quality,
+        rep.quality.seam_angle_degrees,
+        rep.quality.mean_confidence,
+        rep.quality.min_confidence
+    )
+}
+
 /// Three-step video import state machine shared by the import page and tests.
 #[derive(Resource)]
 pub struct VideoImportState {
@@ -295,6 +436,9 @@ pub struct VideoImportState {
     failure: Option<ExtractionFailure>,
     draft: Option<VideoPreviewDraft>,
     stats: Option<ExtractionStats>,
+    collection_mode: bool,
+    collection: Option<CollectionState>,
+    collection_stats: Option<CollectionStats>,
     preview_track: Option<ClipPoseTrack>,
     preview_revision: u64,
     applied_clock_revision: u64,
@@ -323,6 +467,9 @@ impl Default for VideoImportState {
             failure: None,
             draft: None,
             stats: None,
+            collection_mode: false,
+            collection: None,
+            collection_stats: None,
             preview_track: None,
             preview_revision: 0,
             applied_clock_revision: 0,
@@ -387,14 +534,50 @@ impl VideoImportState {
         self.failure.as_ref()
     }
 
-    /// Preview draft while in step 3.
+    /// Preview draft while in step 3 (selected collection candidate in collection mode).
     pub fn draft(&self) -> Option<&VideoPreviewDraft> {
+        self.active_draft()
+    }
+
+    /// Extraction statistics of the last completed single-clip run.
+    pub fn stats(&self) -> Option<&ExtractionStats> {
+        self.stats.as_ref()
+    }
+
+    /// Long-collection preview state, when in collection mode.
+    pub fn collection(&self) -> Option<&CollectionState> {
+        self.collection.as_ref()
+    }
+
+    /// Long-collection worker diagnostics, when available.
+    pub fn collection_stats(&self) -> Option<&CollectionStats> {
+        self.collection_stats.as_ref()
+    }
+
+    /// Whether long-collection auto-dedup mode is selected for the next extraction.
+    pub fn collection_mode_enabled(&self) -> bool {
+        self.collection_mode
+    }
+
+    fn active_draft(&self) -> Option<&VideoPreviewDraft> {
+        if let Some(collection) = &self.collection
+            && let Some(candidate) = collection.candidates.get(collection.selected)
+        {
+            return Some(&candidate.draft);
+        }
         self.draft.as_ref()
     }
 
-    /// Extraction statistics of the last completed run.
-    pub fn stats(&self) -> Option<&ExtractionStats> {
-        self.stats.as_ref()
+    fn active_draft_mut(&mut self) -> Option<&mut VideoPreviewDraft> {
+        if self.collection.is_some() {
+            let collection = self.collection.as_mut()?;
+            let selected = collection.selected;
+            return collection
+                .candidates
+                .get_mut(selected)
+                .map(|candidate| &mut candidate.draft);
+        }
+        self.draft.as_mut()
     }
 
     /// Live pose track consumed by the shared 3D avatar stage.
@@ -513,6 +696,7 @@ impl VideoImportState {
             source_fps: metadata.source_fps,
         });
         self.manual_range = false;
+        self.collection_mode = duration >= LONG_VIDEO_COLLECTION_THRESHOLD_SECONDS;
         self.range_start_sec = 0.0;
         self.range_end_sec = duration;
         self.range_start_text = format_seconds_input(0.0);
@@ -521,6 +705,19 @@ impl VideoImportState {
         self.range_error = None;
         self.notice = None;
         Ok(())
+    }
+
+    /// Toggles long-collection auto-dedup mode vs single-clip mode.
+    pub fn set_collection_mode_enabled(&mut self, enabled: bool) {
+        if self.phase == VideoImportPhase::Selecting {
+            self.collection_mode = enabled;
+        }
+    }
+
+    /// Toggles long-collection auto-dedup mode.
+    pub fn toggle_collection_mode(&mut self) {
+        let next = !self.collection_mode;
+        self.set_collection_mode_enabled(next);
     }
 
     /// Toggles automatic single-cycle segmentation vs manual slice seconds.
@@ -594,12 +791,25 @@ impl VideoImportState {
         self.failure = None;
         self.draft = None;
         self.stats = None;
+        self.collection = None;
+        self.collection_stats = None;
         self.preview_track = None;
         self.last_saved = None;
         self.last_saved_name.clear();
         self.notice = None;
         self.auto_save_done = false;
-        Ok(ExtractionRequest::new(video.path, start_sec, end_sec))
+        Ok(
+            ExtractionRequest::new(video.path, start_sec, end_sec)
+                .with_mode(self.extraction_mode()),
+        )
+    }
+
+    fn extraction_mode(&self) -> ExtractionMode {
+        if self.collection_mode {
+            ExtractionMode::Collection
+        } else {
+            ExtractionMode::SingleClip
+        }
     }
 
     /// Retries a failed extraction with the same video and validated range.
@@ -647,13 +857,15 @@ impl VideoImportState {
             trim_error: None,
             save_error: None,
         };
-        self.phase = VideoImportPhase::Previewing;
+        self.phase = VideoImportPhase::Selecting;
         self.file_error = None;
         self.range_error = None;
         self.progress = None;
         self.cancelling = false;
         self.failure = None;
         self.stats = None;
+        self.collection = None;
+        self.collection_stats = None;
         self.last_saved = None;
         self.last_saved_name.clear();
         self.notice = None;
@@ -709,6 +921,13 @@ impl VideoImportState {
                     self.complete_cancellation();
                 } else {
                     self.complete_extraction(*output);
+                }
+            }
+            ExtractionEvent::CollectionCompleted(output) => {
+                if self.cancelling {
+                    self.complete_cancellation();
+                } else {
+                    self.complete_collection_extraction(*output);
                 }
             }
             ExtractionEvent::Cancelled => self.complete_cancellation(),
@@ -793,6 +1012,8 @@ impl VideoImportState {
             save_error: None,
         };
         self.stats = Some(output.stats);
+        self.collection = None;
+        self.collection_stats = None;
         self.draft = Some(draft);
         self.preview_track = self.draft.as_ref().map(build_preview_track);
         self.preview_revision = self.preview_revision.wrapping_add(1);
@@ -801,6 +1022,184 @@ impl VideoImportState {
         self.cancelling = false;
         self.last_saved = None;
         self.last_saved_name.clear();
+    }
+
+    /// Builds the dedup candidate preview state from a completed collection run.
+    pub fn complete_collection_extraction(&mut self, output: CollectionOutput) {
+        if self.phase != VideoImportPhase::Extracting {
+            return;
+        }
+        let source_name = self
+            .video
+            .as_ref()
+            .map(|video| video.display_name.clone())
+            .unwrap_or_else(|| "本地视频.mp4".to_string());
+        let _ = self.preview_collection(source_name, output.collection, Some(output.stats));
+    }
+
+    /// Opens the dedup candidate preview from a ready collection result (also used
+    /// by tests and the developer acceptance switch).
+    pub fn preview_collection(
+        &mut self,
+        source_name: impl Into<String>,
+        collection: ExerciseCollection,
+        stats: Option<CollectionStats>,
+    ) -> Result<(), String> {
+        if collection.clusters.is_empty() {
+            let message = "没有可预览的动作候选。".to_string();
+            self.notice = Some(message.clone());
+            return Err(message);
+        }
+        let source_name = source_name.into();
+        let mut candidates = Vec::new();
+        for (cluster_index, cluster) in collection.clusters.iter().enumerate() {
+            let Some(rep) = cluster.best_reps.first() else {
+                continue;
+            };
+            let draft = draft_from_rep(&source_name, cluster, rep);
+            candidates.push(CollectionCandidate {
+                cluster_index,
+                checked: true,
+                selected_rep_rank: 0,
+                similar_existing: None,
+                similar_similarity: 0.0,
+                draft,
+            });
+        }
+        if candidates.is_empty() {
+            let message = "没有可预览的动作代表周期。".to_string();
+            self.notice = Some(message.clone());
+            return Err(message);
+        }
+        let selected = 0usize;
+        let first_track = build_preview_track(&candidates[selected].draft);
+        self.phase = VideoImportPhase::Previewing;
+        self.file_error = None;
+        self.range_error = None;
+        self.progress = None;
+        self.cancelling = false;
+        self.failure = None;
+        self.draft = None;
+        self.stats = None;
+        self.collection_stats = stats;
+        self.last_saved = None;
+        self.last_saved_name.clear();
+        self.notice = None;
+        self.preview_track = Some(first_track);
+        self.preview_revision = self.preview_revision.wrapping_add(1);
+        self.collection = Some(CollectionState {
+            collection,
+            stats: self.collection_stats.clone(),
+            candidates,
+            selected,
+            saved_ids: Vec::new(),
+            saved_names: Vec::new(),
+            source_name,
+        });
+        Ok(())
+    }
+
+    /// Selects one dedup candidate for live 3D preview.
+    pub fn select_candidate(&mut self, index: usize) {
+        let Some(collection) = self.collection.as_mut() else {
+            return;
+        };
+        if index >= collection.candidates.len() {
+            return;
+        }
+        collection.selected = index;
+        let track = build_preview_track(&collection.candidates[index].draft);
+        self.preview_track = Some(track);
+        self.preview_revision = self.preview_revision.wrapping_add(1);
+    }
+
+    /// Selects one of the Top-K representative repetitions for the active candidate.
+    pub fn select_rep_rank(&mut self, rank: usize) -> Result<(), String> {
+        let Some(collection) = self.collection.as_mut() else {
+            return Err("当前没有长合集候选周期可切换。".to_string());
+        };
+        let selected = collection.selected;
+        let Some(candidate) = collection.candidates.get_mut(selected) else {
+            return Err("当前没有选中的动作候选。".to_string());
+        };
+        let cluster_index = candidate.cluster_index;
+        let Some(cluster) = collection.collection.clusters.get(cluster_index) else {
+            return Err("候选动作已不存在。".to_string());
+        };
+        let total = cluster.best_reps.len();
+        if rank >= total {
+            let message = format!("该候选只有 {} 个高分代表周期。", total);
+            return Err(message);
+        }
+        let rep_clip = cluster.best_reps[rank].clip.clone();
+        let cycle_seconds = cluster.best_reps[rank].cycle_seconds;
+        candidate.selected_rep_rank = rank;
+        candidate.draft.base_clip = rep_clip.clone();
+        candidate.draft.preview_clip = rep_clip;
+        candidate.draft.loop_start_frame = 0;
+        candidate.draft.loop_end_frame =
+            candidate.draft.base_clip.keyframes.len().saturating_sub(1);
+        candidate.draft.tempo_seconds = cycle_seconds
+            .round()
+            .clamp(f32::from(CUSTOM_TEMPO_MIN), f32::from(CUSTOM_TEMPO_MAX))
+            as u8;
+        candidate.draft.trim_error = None;
+        candidate.draft.save_error = None;
+        let track = build_preview_track(&candidate.draft);
+        self.preview_track = Some(track);
+        self.preview_revision = self.preview_revision.wrapping_add(1);
+        Ok(())
+    }
+
+    /// Toggles one candidate's batch-save checkbox.
+    pub fn set_candidate_checked(&mut self, index: usize, checked: bool) {
+        if let Some(collection) = self.collection.as_mut()
+            && let Some(candidate) = collection.candidates.get_mut(index)
+        {
+            candidate.checked = checked;
+            candidate.draft.save_error = None;
+        }
+    }
+
+    /// Toggles one candidate's batch-save checkbox.
+    pub fn toggle_candidate_checked(&mut self, index: usize) {
+        let next = self
+            .collection
+            .as_ref()
+            .and_then(|collection| collection.candidates.get(index))
+            .map(|candidate| !candidate.checked)
+            .unwrap_or(false);
+        self.set_candidate_checked(index, next);
+    }
+
+    /// Refreshes gentle similarity hints against built-in and local custom exercises.
+    pub fn refresh_similar_hints(&mut self, library: &CustomExercises) {
+        let Some(collection) = self.collection.as_mut() else {
+            return;
+        };
+        let references = library_references(library);
+        if references.is_empty() {
+            return;
+        }
+        for candidate in &mut collection.candidates {
+            let Some(cluster) = collection.collection.clusters.get(candidate.cluster_index) else {
+                continue;
+            };
+            match best_library_match(
+                &cluster.fingerprint,
+                &references,
+                DEFAULT_LIBRARY_HINT_SIMILARITY,
+            ) {
+                Some(found) => {
+                    candidate.similar_existing = Some(found.hint_zh());
+                    candidate.similar_similarity = found.similarity;
+                }
+                None => {
+                    candidate.similar_existing = None;
+                    candidate.similar_similarity = 0.0;
+                }
+            }
+        }
     }
 
     /// Requests cooperative cancellation of the running worker.
@@ -828,6 +1227,8 @@ impl VideoImportState {
         self.failure = None;
         self.draft = None;
         self.stats = None;
+        self.collection = None;
+        self.collection_stats = None;
         self.preview_track = None;
         self.last_saved = None;
         self.last_saved_name.clear();
@@ -843,6 +1244,8 @@ impl VideoImportState {
         self.phase = VideoImportPhase::Selecting;
         self.draft = None;
         self.stats = None;
+        self.collection = None;
+        self.collection_stats = None;
         self.preview_track = None;
         self.preview_revision = self.preview_revision.wrapping_add(1);
         self.progress = None;
@@ -865,7 +1268,7 @@ impl VideoImportState {
 
     /// Updates the preview draft display name.
     pub fn set_name(&mut self, name: impl Into<String>) {
-        if let Some(draft) = self.draft.as_mut() {
+        if let Some(draft) = self.active_draft_mut() {
             draft.name_zh = name.into();
             draft.save_error = None;
         }
@@ -873,7 +1276,7 @@ impl VideoImportState {
 
     /// Updates the preview draft key-point text.
     pub fn set_tips_raw(&mut self, tips: impl Into<String>) {
-        if let Some(draft) = self.draft.as_mut() {
+        if let Some(draft) = self.active_draft_mut() {
             draft.tips_raw = tips.into();
             draft.save_error = None;
         }
@@ -881,7 +1284,7 @@ impl VideoImportState {
 
     /// Adjusts default sets and clamps into `1..=5`.
     pub fn adjust_sets(&mut self, delta: i16) {
-        if let Some(draft) = self.draft.as_mut() {
+        if let Some(draft) = self.active_draft_mut() {
             let next = (i16::from(draft.default_sets) + delta)
                 .clamp(i16::from(CUSTOM_SETS_MIN), i16::from(CUSTOM_SETS_MAX));
             draft.default_sets = next as u8;
@@ -891,7 +1294,7 @@ impl VideoImportState {
 
     /// Sets default sets directly with the same clamp.
     pub fn set_sets(&mut self, sets: u8) {
-        if let Some(draft) = self.draft.as_mut() {
+        if let Some(draft) = self.active_draft_mut() {
             draft.default_sets = sets.clamp(CUSTOM_SETS_MIN, CUSTOM_SETS_MAX);
             draft.save_error = None;
         }
@@ -899,7 +1302,7 @@ impl VideoImportState {
 
     /// Adjusts default target reps and clamps into `1..=99`.
     pub fn adjust_reps(&mut self, delta: i16) {
-        if let Some(draft) = self.draft.as_mut() {
+        if let Some(draft) = self.active_draft_mut() {
             let next = (i16::from(draft.default_reps) + delta)
                 .clamp(i16::from(CUSTOM_REPS_MIN), i16::from(CUSTOM_REPS_MAX));
             draft.default_reps = next as u8;
@@ -909,7 +1312,7 @@ impl VideoImportState {
 
     /// Sets default target reps directly with the same clamp.
     pub fn set_reps(&mut self, reps: u8) {
-        if let Some(draft) = self.draft.as_mut() {
+        if let Some(draft) = self.active_draft_mut() {
             draft.default_reps = reps.clamp(CUSTOM_REPS_MIN, CUSTOM_REPS_MAX);
             draft.save_error = None;
         }
@@ -917,7 +1320,7 @@ impl VideoImportState {
 
     /// Adjusts reference tempo seconds and clamps into `1..=30`.
     pub fn adjust_tempo(&mut self, delta: i16) {
-        if let Some(draft) = self.draft.as_mut() {
+        if let Some(draft) = self.active_draft_mut() {
             let next = (i16::from(draft.tempo_seconds) + delta)
                 .clamp(i16::from(CUSTOM_TEMPO_MIN), i16::from(CUSTOM_TEMPO_MAX));
             draft.tempo_seconds = next as u8;
@@ -927,7 +1330,7 @@ impl VideoImportState {
 
     /// Sets reference tempo seconds directly with the same clamp.
     pub fn set_tempo(&mut self, tempo: u8) {
-        if let Some(draft) = self.draft.as_mut() {
+        if let Some(draft) = self.active_draft_mut() {
             draft.tempo_seconds = tempo.clamp(CUSTOM_TEMPO_MIN, CUSTOM_TEMPO_MAX);
             draft.save_error = None;
         }
@@ -935,24 +1338,34 @@ impl VideoImportState {
 
     /// Toggles left/right mirroring on the live preview stage.
     pub fn toggle_mirror(&mut self) {
-        if let Some(draft) = self.draft.as_mut() {
+        let track = if let Some(draft) = self.active_draft_mut() {
             draft.mirrored = !draft.mirrored;
             draft.save_error = None;
-            self.preview_track = Some(build_preview_track(draft));
+            Some(build_preview_track(draft))
+        } else {
+            None
+        };
+        if let Some(track) = track {
+            self.preview_track = Some(track);
         }
     }
 
     /// Sets the mirror flag directly.
     pub fn set_mirrored(&mut self, mirrored: bool) {
-        if let Some(draft) = self.draft.as_mut() {
+        let track = if let Some(draft) = self.active_draft_mut() {
             draft.mirrored = mirrored;
-            self.preview_track = Some(build_preview_track(draft));
+            Some(build_preview_track(draft))
+        } else {
+            None
+        };
+        if let Some(track) = track {
+            self.preview_track = Some(track);
         }
     }
 
     /// Moves the loop start frame inside valid bounds and rebuilds the preview.
     pub fn adjust_loop_start(&mut self, delta: i32) {
-        let Some(draft) = self.draft.as_ref() else {
+        let Some(draft) = self.active_draft() else {
             return;
         };
         let max_start = draft
@@ -965,7 +1378,7 @@ impl VideoImportState {
 
     /// Moves the loop end frame inside valid bounds and rebuilds the preview.
     pub fn adjust_loop_end(&mut self, delta: i32) {
-        let Some(draft) = self.draft.as_ref() else {
+        let Some(draft) = self.active_draft() else {
             return;
         };
         let min_end = draft
@@ -979,49 +1392,52 @@ impl VideoImportState {
 
     /// Sets an explicit inclusive keyframe loop range and rebuilds the clip.
     pub fn set_loop_range(&mut self, start_frame: usize, end_frame: usize) -> Result<(), String> {
-        let Some(draft) = self.draft.as_mut() else {
-            return Err("当前没有可微调的预览动作。".to_string());
-        };
-        let last = draft.last_frame_index();
-        if start_frame >= end_frame
-            || end_frame > last
-            || end_frame - start_frame + 1 < MIN_LOOP_FRAMES
-        {
-            let message = format!(
-                "循环起止帧需满足：{} ≤ 起点 < 终点 ≤ {}，且至少保留 {} 帧。",
-                draft.loop_start_frame.min(last),
-                last,
-                MIN_LOOP_FRAMES
-            );
-            draft.trim_error = Some(message.clone());
-            return Err(message);
-        }
-        let trimmed = match trim_clip_for_loop(&draft.base_clip, start_frame, end_frame) {
-            Ok(clip) => clip,
-            Err(message) => {
+        let track = {
+            let Some(draft) = self.active_draft_mut() else {
+                return Err("当前没有可微调的预览动作。".to_string());
+            };
+            let last = draft.last_frame_index();
+            if start_frame >= end_frame
+                || end_frame > last
+                || end_frame - start_frame + 1 < MIN_LOOP_FRAMES
+            {
+                let message = format!(
+                    "循环起止帧需满足：{} ≤ 起点 < 终点 ≤ {}，且至少保留 {} 帧。",
+                    draft.loop_start_frame.min(last),
+                    last,
+                    MIN_LOOP_FRAMES
+                );
                 draft.trim_error = Some(message.clone());
                 return Err(message);
             }
+            let trimmed = match trim_clip_for_loop(&draft.base_clip, start_frame, end_frame) {
+                Ok(clip) => clip,
+                Err(message) => {
+                    draft.trim_error = Some(message.clone());
+                    return Err(message);
+                }
+            };
+            draft.trim_error = None;
+            draft.loop_start_frame = start_frame;
+            draft.loop_end_frame = end_frame;
+            draft.preview_clip = trimmed;
+            draft.tempo_seconds = draft
+                .preview_clip
+                .cycle_seconds
+                .round()
+                .clamp(f32::from(CUSTOM_TEMPO_MIN), f32::from(CUSTOM_TEMPO_MAX))
+                as u8;
+            draft.save_error = None;
+            build_preview_track(draft)
         };
-        draft.trim_error = None;
-        draft.loop_start_frame = start_frame;
-        draft.loop_end_frame = end_frame;
-        draft.preview_clip = trimmed;
-        draft.tempo_seconds = draft
-            .preview_clip
-            .cycle_seconds
-            .round()
-            .clamp(f32::from(CUSTOM_TEMPO_MIN), f32::from(CUSTOM_TEMPO_MAX))
-            as u8;
-        draft.save_error = None;
-        self.preview_track = Some(build_preview_track(draft));
+        self.preview_track = Some(track);
         self.preview_revision = self.preview_revision.wrapping_add(1);
         Ok(())
     }
 
     /// Resets the loop to the whole clip.
     pub fn reset_loop(&mut self) {
-        let Some(draft) = self.draft.as_ref() else {
+        let Some(draft) = self.active_draft() else {
             return;
         };
         let last = draft.last_frame_index();
@@ -1104,6 +1520,158 @@ impl VideoImportState {
         }
     }
 
+    /// Saves the active single-clip draft or all checked collection candidates.
+    pub fn confirm_save(
+        &mut self,
+        library: &mut CustomExercises,
+        created_at_unix_seconds: i64,
+    ) -> Result<Vec<ExerciseId>, String> {
+        if self.collection.is_some() {
+            self.save_checked_candidates(library, created_at_unix_seconds)
+        } else {
+            self.save_draft(library, created_at_unix_seconds)
+                .map(|id| vec![id])
+        }
+    }
+
+    /// Saves every checked collection candidate into the custom-exercise library.
+    pub fn save_checked_candidates(
+        &mut self,
+        library: &mut CustomExercises,
+        created_at_unix_seconds: i64,
+    ) -> Result<Vec<ExerciseId>, String> {
+        if self.phase != VideoImportPhase::Previewing {
+            let message = "当前没有待保存的导入动作。".to_string();
+            self.notice = Some(message.clone());
+            return Err(message);
+        }
+        let Some(source_name) = self
+            .collection
+            .as_ref()
+            .map(|collection| collection.source_name.clone())
+        else {
+            let message = "当前没有待保存的导入动作。".to_string();
+            self.notice = Some(message.clone());
+            return Err(message);
+        };
+        let entries: Vec<(usize, VideoPreviewDraft)> = self
+            .collection
+            .as_ref()
+            .map(|collection| {
+                collection
+                    .candidates
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, candidate)| candidate.checked)
+                    .map(|(index, candidate)| {
+                        let mut draft = candidate.draft.clone();
+                        draft.save_error = None;
+                        (index, draft)
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        if entries.is_empty() {
+            let message = LABEL_NO_CHECKED.to_string();
+            self.notice = Some(message.clone());
+            return Err(message);
+        }
+        struct PendingSave {
+            candidate_index: usize,
+            metadata: CustomExercise,
+            clip: MotionClip,
+        }
+        let mut pending: Vec<PendingSave> = Vec::new();
+        let mut reserved: HashSet<ExerciseId> = HashSet::new();
+        for (candidate_index, draft) in &entries {
+            let id = next_available_id_excluding(library, &source_name, &reserved);
+            let metadata = match CustomExercise::new(
+                id,
+                draft.name_zh.clone(),
+                draft.default_sets,
+                draft.default_reps,
+                draft.tempo_seconds,
+                draft.parsed_tips(),
+                draft.mirrored,
+                created_at_unix_seconds,
+            ) {
+                Ok(metadata) => metadata,
+                Err(reason) => {
+                    let message = format!("保存前信息校验未通过：{reason}。");
+                    if let Some(candidate) = self
+                        .collection
+                        .as_mut()
+                        .and_then(|collection| collection.candidates.get_mut(*candidate_index))
+                    {
+                        candidate.draft.save_error = Some(message.clone());
+                    }
+                    self.notice = Some(message.clone());
+                    return Err(message);
+                }
+            };
+            let mut stored_clip = draft.preview_clip.clone();
+            stored_clip
+                .metadata
+                .insert("exercise_id".to_string(), id.as_str().to_string());
+            stored_clip
+                .metadata
+                .insert("source_video_name".to_string(), draft.source_name.clone());
+            stored_clip.metadata.insert(
+                "collection_candidate_index".to_string(),
+                (candidate_index + 1).to_string(),
+            );
+            if let Err(error) = stored_clip.validate() {
+                let message = format!("保存前动作文件校验未通过：{error}。");
+                if let Some(candidate) = self
+                    .collection
+                    .as_mut()
+                    .and_then(|collection| collection.candidates.get_mut(*candidate_index))
+                {
+                    candidate.draft.save_error = Some(message.clone());
+                }
+                self.notice = Some(message.clone());
+                return Err(message);
+            }
+            reserved.insert(id);
+            pending.push(PendingSave {
+                candidate_index: *candidate_index,
+                metadata,
+                clip: stored_clip,
+            });
+        }
+        let mut saved_ids = Vec::with_capacity(pending.len());
+        let mut saved_names = Vec::with_capacity(pending.len());
+        for item in &pending {
+            if let Err(error) = library.save(&item.metadata, &item.clip) {
+                let message = format!("保存到本机自定义动作库未完成：{error}");
+                if let Some(candidate) = self
+                    .collection
+                    .as_mut()
+                    .and_then(|collection| collection.candidates.get_mut(item.candidate_index))
+                {
+                    candidate.draft.save_error = Some(message.clone());
+                }
+                self.notice = Some(message.clone());
+                return Err(message);
+            }
+            saved_ids.push(item.metadata.id);
+            saved_names.push(item.metadata.name_zh.clone());
+        }
+        let count = saved_ids.len();
+        let joined_names = saved_names.join("、");
+        if let Some(collection) = self.collection.as_mut() {
+            collection.saved_ids = saved_ids.clone();
+            collection.saved_names = saved_names.clone();
+        }
+        self.last_saved = saved_ids.last().copied();
+        self.last_saved_name = joined_names.clone();
+        self.phase = VideoImportPhase::Saved;
+        self.notice = Some(format!(
+            "{LABEL_SAVED_COLLECTION_PREFIX}：{count} 个动作（{joined_names}）。重启应用后仍然保留。"
+        ));
+        Ok(saved_ids)
+    }
+
     fn validated_range(&self, video: &ImportedVideoInfo) -> Result<(f32, f32), String> {
         if !self.manual_range {
             return Ok((0.0, video.duration_sec));
@@ -1167,7 +1735,10 @@ impl VideoImportState {
         self.range_start_sec = start_sec;
         self.range_end_sec = end_sec;
         self.phase = VideoImportPhase::Extracting;
-        Ok(ExtractionRequest::new(video.path, start_sec, end_sec))
+        Ok(
+            ExtractionRequest::new(video.path, start_sec, end_sec)
+                .with_mode(self.extraction_mode()),
+        )
     }
 
     fn reject_video(&mut self, message: String) {
@@ -1187,6 +1758,8 @@ impl VideoImportState {
         self.failure = None;
         self.draft = None;
         self.stats = None;
+        self.collection = None;
+        self.collection_stats = None;
         self.preview_track = None;
         self.preview_revision = self.preview_revision.wrapping_add(1);
         self.last_saved = None;
@@ -1194,6 +1767,95 @@ impl VideoImportState {
         self.notice = None;
         self.auto_save_done = false;
     }
+}
+
+fn draft_from_rep(
+    source_name: &str,
+    cluster: &raiden_motion::collection::ActionCluster,
+    rep: &RepCandidate,
+) -> VideoPreviewDraft {
+    let last_index = rep.clip.keyframes.len().saturating_sub(1);
+    let tempo_seconds =
+        rep.cycle_seconds
+            .round()
+            .clamp(f32::from(CUSTOM_TEMPO_MIN), f32::from(CUSTOM_TEMPO_MAX)) as u8;
+    let occurrence_count = cluster.occurrences.len().max(1);
+    let average_reps = (cluster.total_reps_estimate / occurrence_count).max(1);
+    VideoPreviewDraft {
+        source_name: source_name.to_string(),
+        preview_clip: rep.clip.clone(),
+        base_clip: rep.clip.clone(),
+        name_zh: cluster.suggested_name.clone(),
+        default_sets: occurrence_count.clamp(CUSTOM_SETS_MIN as usize, CUSTOM_SETS_MAX as usize)
+            as u8,
+        default_reps: average_reps.clamp(CUSTOM_REPS_MIN as usize, CUSTOM_REPS_MAX as usize) as u8,
+        tempo_seconds,
+        tips_raw: String::new(),
+        mirrored: false,
+        loop_start_frame: 0,
+        loop_end_frame: last_index,
+        trim_error: None,
+        save_error: None,
+    }
+}
+
+fn builtin_reference_fingerprints() -> Vec<(String, ExerciseFingerprint)> {
+    use std::sync::OnceLock;
+    static BUILTIN: OnceLock<Vec<(String, ExerciseFingerprint)>> = OnceLock::new();
+    BUILTIN
+        .get_or_init(|| {
+            let mut references = Vec::new();
+            let fps = 30.0_f32;
+            let frame_count = 31usize;
+            let cycle_seconds = (frame_count.saturating_sub(1)) as f32 / fps;
+            for id in ExerciseId::ALL {
+                let track = ProceduralPoseTrack::with_cycle_seconds(id, cycle_seconds);
+                let mut keyframes = Vec::with_capacity(frame_count);
+                for index in 0..frame_count {
+                    let elapsed = cycle_seconds * index as f32 / (frame_count - 1).max(1) as f32;
+                    let pose = track.sample(elapsed);
+                    let mut keyframe = MotionKeyframe::rest();
+                    keyframe.hip_drop = pose.hip_drop;
+                    for role in CORE_BONES {
+                        keyframe.rotations[core_index(role)] = pose.rotation(role);
+                    }
+                    keyframes.push(keyframe);
+                }
+                let clip = MotionClip {
+                    schema_version: 1,
+                    fps,
+                    cycle_seconds,
+                    metadata: BTreeMap::new(),
+                    keyframes,
+                    kinematic_template: None,
+                };
+                if clip.validate().is_ok()
+                    && let Some(fingerprint) = fingerprint_from_clip(&clip)
+                {
+                    references.push((id.spec().name_zh.to_string(), fingerprint));
+                }
+            }
+            references
+        })
+        .clone()
+}
+
+fn library_references(library: &CustomExercises) -> Vec<(String, ExerciseFingerprint)> {
+    let mut references: Vec<(String, ExerciseFingerprint)> = Vec::new();
+    for loaded in library.list() {
+        let fingerprint = fingerprint_from_clip(&loaded.clip).or_else(|| {
+            loaded
+                .clip
+                .kinematic_template
+                .as_ref()
+                .and_then(fingerprint_from_template)
+        });
+        if let Some(fingerprint) = fingerprint {
+            references.push((loaded.metadata.name_zh.clone(), fingerprint));
+        }
+    }
+    references.extend(builtin_reference_fingerprints());
+    references
 }
 
 fn initial_progress() -> ExtractionProgress {
@@ -1354,6 +2016,14 @@ fn slug_from_source(source_name: &str) -> String {
 }
 
 fn next_available_id(library: &CustomExercises, source_name: &str) -> ExerciseId {
+    next_available_id_excluding(library, source_name, &HashSet::new())
+}
+
+fn next_available_id_excluding(
+    library: &CustomExercises,
+    source_name: &str,
+    reserved: &HashSet<ExerciseId>,
+) -> ExerciseId {
     let base = slug_from_source(source_name);
     for suffix in 1..=9999_u32 {
         let candidate = if suffix == 1 {
@@ -1369,6 +2039,16 @@ fn next_available_id(library: &CustomExercises, source_name: &str) -> ExerciseId
         }
         if let Some(id) = ExerciseId::custom(&candidate)
             && library.id_available(id)
+            && !reserved.contains(&id)
+        {
+            return id;
+        }
+    }
+    for suffix in 1..=9999_u32 {
+        let candidate = format!("video_import_fallback_{suffix}");
+        if let Some(id) = ExerciseId::custom(&candidate)
+            && library.id_available(id)
+            && !reserved.contains(&id)
         {
             return id;
         }
@@ -1915,6 +2595,217 @@ mod tests {
         });
         assert!(done.contains("48.0 帧/秒"), "{done}");
         assert!(done.contains("即将完成"), "{done}");
+    }
+
+    #[test]
+    fn collection_mode_defaults_for_long_videos_and_builds_collection_request() {
+        let mut state = VideoImportState::default();
+        let path = Path::new("long_compilation.mp4").to_path_buf();
+        state
+            .choose_video(&path, |_| Ok(metadata(180.0)))
+            .expect("long compilation video");
+        assert!(state.collection_mode_enabled());
+        let request = state.begin_extraction().expect("collection request");
+        assert_eq!(request.mode, ExtractionMode::Collection);
+        assert_eq!(request.start_sec, 0.0);
+        assert_eq!(request.end_sec, 180.0);
+
+        let mut short = VideoImportState::default();
+        select_demo(&mut short);
+        assert!(!short.collection_mode_enabled());
+        let single = short.begin_extraction().expect("single request");
+        assert_eq!(single.mode, ExtractionMode::SingleClip);
+
+        let mut toggled = VideoImportState::default();
+        select_demo(&mut toggled);
+        toggled.toggle_collection_mode();
+        assert!(toggled.collection_mode_enabled());
+        assert_eq!(
+            toggled.begin_extraction().expect("toggled request").mode,
+            ExtractionMode::Collection
+        );
+        let mut forced_single = VideoImportState::default();
+        forced_single
+            .choose_video(&path, |_| Ok(metadata(180.0)))
+            .expect("long video");
+        forced_single.set_collection_mode_enabled(false);
+        assert_eq!(
+            forced_single
+                .begin_extraction()
+                .expect("forced single")
+                .mode,
+            ExtractionMode::SingleClip
+        );
+    }
+
+    #[test]
+    fn collection_candidates_switch_rep_rank_batch_save_and_restart_persist() {
+        let directory = tempfile::tempdir().unwrap();
+        let root = directory.path().join("custom-exercises");
+        let mut library = CustomExercises::load_at(&root);
+        let mut state = VideoImportState::default();
+        let path = Path::new("home_collection.mp4").to_path_buf();
+        state
+            .choose_video(&path, |_| Ok(metadata(174.0)))
+            .expect("long video");
+        state.begin_extraction().expect("start collection");
+        let output = crate::app::dev_demo_collection_output();
+        state.apply_event(ExtractionEvent::CollectionCompleted(Box::new(output)));
+        assert_eq!(state.phase(), VideoImportPhase::Previewing);
+        let collection = state.collection().expect("collection state");
+        assert_eq!(collection.candidates.len(), 3);
+        assert_eq!(collection.selected, 0);
+        assert_eq!(collection.checked_count(), 3);
+        assert!(state.preview_track().is_some());
+        let cluster_count = collection.collection.clusters.len();
+        assert_eq!(cluster_count, 3);
+        let first_rep_clip = collection.collection.clusters[0].best_reps[0].clip.clone();
+        assert_eq!(
+            state.draft().expect("draft").preview_clip.cycle_seconds,
+            first_rep_clip.cycle_seconds
+        );
+
+        // Built-in library similarity hint is refreshed gently.
+        state.refresh_similar_hints(&library);
+        let hint = state.collection().unwrap().candidates[0]
+            .similar_existing
+            .clone()
+            .expect("built-in similarity hint");
+        assert!(hint.contains("相似"), "{hint}");
+        assert!(hint.contains("已有动作"), "{hint}");
+
+        // Switch to candidate 2 and its 3rd best representative rep.
+        state.select_candidate(1);
+        assert_eq!(state.collection().unwrap().selected, 1);
+        assert_eq!(state.draft().unwrap().name_zh, "候选动作 2");
+        let cluster_index = state.collection().unwrap().candidates[1].cluster_index;
+        let cluster = &state.collection().unwrap().collection.clusters[cluster_index];
+        assert_eq!(cluster.best_reps.len(), 3);
+        let rank2_cycle = cluster.best_reps[2].cycle_seconds;
+        state.select_rep_rank(2).expect("switch to rank 3");
+        assert_eq!(
+            state.collection().unwrap().candidates[1].selected_rep_rank,
+            2
+        );
+        let draft = state.draft().expect("draft");
+        assert!((draft.preview_clip.cycle_seconds - rank2_cycle).abs() < 1e-4);
+        assert_eq!(draft.loop_start_frame, 0);
+        assert_eq!(draft.loop_end_frame + 1, draft.base_frame_count());
+        assert!(state.clock_needs_sync());
+        let draft_len = draft.base_frame_count();
+        state.set_name("我的合集弯举");
+        state.set_sets(4);
+        state.set_reps(14);
+        state.set_tips_raw("保持匀速；避免借力");
+        state.toggle_mirror();
+        state.set_loop_range(1, draft_len - 2).expect("trim rep");
+        state.set_tempo(3);
+        assert!(state.preview_track().expect("track").is_mirrored());
+        assert!(state.select_rep_rank(9).is_err());
+
+        // Blank names are rejected without saving a partial batch.
+        state.set_name("   ");
+        let error = state
+            .save_checked_candidates(&mut library, 1_700_000_100)
+            .unwrap_err();
+        assert!(error.contains("动作名称不能为空"), "{error}");
+        assert!(library.list().is_empty());
+        assert_eq!(state.phase(), VideoImportPhase::Previewing);
+        state.set_name("我的合集弯举");
+
+        // Uncheck candidate 3, then batch-save candidates 1 and 2.
+        state.toggle_candidate_checked(2);
+        assert_eq!(state.collection().unwrap().checked_count(), 2);
+        let ids = state
+            .save_checked_candidates(&mut library, 1_700_000_200)
+            .expect("batch save");
+        assert_eq!(ids.len(), 2);
+        assert_ne!(ids[0], ids[1]);
+        assert_eq!(state.phase(), VideoImportPhase::Saved);
+        assert!(
+            state
+                .notice()
+                .is_some_and(|text| text.contains("2 个动作") && text.contains("保留"))
+        );
+        assert_eq!(library.list().len(), 2);
+        assert_eq!(
+            state.collection().unwrap().saved_ids,
+            ids,
+            "saved ids recorded for the saved panel"
+        );
+        assert_eq!(
+            state.collection().unwrap().saved_names,
+            vec!["候选动作 1".to_string(), "我的合集弯举".to_string()]
+        );
+
+        // Fresh store/resource simulates restarting the app.
+        let restarted = CustomExercises::load_at(&root);
+        assert_eq!(restarted.list().len(), 2);
+        let saved = restarted.get(ids[1]).expect("saved custom exercise");
+        assert_eq!(saved.metadata.name_zh, "我的合集弯举");
+        assert_eq!(saved.metadata.default_sets, 4);
+        assert_eq!(saved.metadata.default_reps, 14);
+        assert_eq!(saved.metadata.tempo_seconds, 3);
+        assert!(saved.metadata.mirrored);
+        assert_eq!(saved.metadata.tips_zh, vec!["保持匀速", "避免借力"]);
+        assert_eq!(
+            saved.clip.metadata.get("exercise_id").map(String::as_str),
+            Some(ids[1].as_str())
+        );
+        assert_eq!(
+            saved
+                .clip
+                .metadata
+                .get("collection_candidate_index")
+                .map(String::as_str),
+            Some("2")
+        );
+        let trimmed_frames = draft_len - 2 - 1 + 1;
+        assert_eq!(saved.clip.keyframes.len(), trimmed_frames);
+        assert!(restarted.clip_track(ids[1]).is_some());
+        let first = restarted.get(ids[0]).expect("first checked candidate");
+        assert_eq!(first.metadata.name_zh, "候选动作 1");
+        // Unchecked candidate 3 is not saved.
+        assert_eq!(restarted.list().len(), 2);
+        assert!(
+            restarted
+                .list()
+                .iter()
+                .all(|loaded| loaded.metadata.name_zh != "候选动作 3")
+        );
+    }
+
+    #[test]
+    fn collection_mode_without_checked_candidates_and_mixed_flow_clears_state() {
+        let directory = tempfile::tempdir().unwrap();
+        let mut library = CustomExercises::load_at(directory.path().join("custom"));
+        let mut state = VideoImportState::default();
+        state
+            .choose_video(Path::new("long.mp4"), |_| Ok(metadata(174.0)))
+            .expect("long video");
+        state.begin_extraction().unwrap();
+        state.apply_event(ExtractionEvent::CollectionCompleted(Box::new(
+            crate::app::dev_demo_collection_output(),
+        )));
+        for index in 0..3 {
+            state.set_candidate_checked(index, false);
+        }
+        let error = state
+            .save_checked_candidates(&mut library, 1)
+            .expect_err("nothing checked");
+        assert!(error.contains("勾选"), "{error}");
+        state.discard_draft();
+        assert_eq!(state.phase(), VideoImportPhase::Selecting);
+        assert!(state.collection().is_none());
+        assert!(state.preview_track().is_none());
+
+        // Single-clip completion clears any stale collection state.
+        let mut single = VideoImportState::default();
+        select_demo(&mut single);
+        single.begin_extraction().unwrap();
+        single.apply_event(ExtractionEvent::Completed(Box::new(synthetic_output())));
+        assert!(single.collection().is_none());
+        assert_eq!(single.phase(), VideoImportPhase::Previewing);
     }
 
     #[test]

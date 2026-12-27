@@ -70,6 +70,13 @@ pub enum MotionError {
         required: f32,
         intervals: Vec<OcclusionInterval>,
     },
+    /// Long-video collection analysis found too few confident frames.
+    CollectionLowConfidence { coverage: f32, required: f32 },
+    /// Long-video collection analysis found no sustained periodic motion.
+    CollectionNoActiveSegments {
+        frames: usize,
+        filtered_rest_seconds: f32,
+    },
     /// A keypoint is occluded/low-confidence for longer than interpolation can
     /// safely bridge, so no malformed skeleton is produced.
     OcclusionTooLong {
@@ -122,6 +129,8 @@ impl MotionError {
             Self::InvalidCropSeconds { .. } => "MOTION_INVALID_CROP_SECONDS",
             Self::InvalidCycleRange { .. } => "MOTION_INVALID_CYCLE_RANGE",
             Self::LowCoverage { .. } => "MOTION_LOW_COVERAGE",
+            Self::CollectionLowConfidence { .. } => "MOTION_COLLECTION_LOW_CONFIDENCE",
+            Self::CollectionNoActiveSegments { .. } => "MOTION_COLLECTION_NO_ACTIVE",
             Self::OcclusionTooLong { .. } => "MOTION_OCCLUSION_TOO_LONG",
             Self::DegenerateSkeleton { .. } => "MOTION_DEGENERATE_SKELETON",
             Self::NonFinitePose { .. } => "MOTION_NON_FINITE_POSE",
@@ -205,6 +214,20 @@ impl fmt::Display for MotionError {
                 coverage * 100.0,
                 required * 100.0,
                 format_intervals(intervals)
+            ),
+            Self::CollectionLowConfidence { coverage, required } => write!(
+                formatter,
+                "整段视频的关键点置信度过低：有效帧占比 {:.1}%，低于所需的 {:.1}%，未能切出可用动作段。请确认人物全身入镜、光线充足且未被遮挡。",
+                coverage * 100.0,
+                required * 100.0
+            ),
+            Self::CollectionNoActiveSegments {
+                frames,
+                filtered_rest_seconds,
+            } => write!(
+                formatter,
+                "整段视频里没有检测到持续的动作周期（共 {frames} 帧，约 {:.1} 秒可能为站立讲解、组间休息或转场画面），未能生成动作候选。请确认视频中包含清晰的重复动作。",
+                filtered_rest_seconds
             ),
             Self::OcclusionTooLong {
                 max_gap_seconds,

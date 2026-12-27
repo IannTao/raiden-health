@@ -32,7 +32,7 @@ pub use pose3d_engine::{FrameEstimator, Pose3dEngine};
 pub use tracker::{BBox, Candidate, PersonTracker, TrackerConfig};
 pub use video::{ExtractSpec, ExtractedFrame, RawFrame, RawVideoReader, Resampler, VideoMetadata};
 pub use worker::{
-    DEFAULT_TARGET_FPS, ExtractionEvent, ExtractionOutput, ExtractionProgress, ExtractionRequest,
-    ExtractionStage, ExtractionStats, ExtractionTask, FRAME_QUEUE_CAPACITY, ThroughputEstimate,
-    compute_throughput, extract_blocking,
+    CollectionOutput, CollectionStats, DEFAULT_TARGET_FPS, ExtractionEvent, ExtractionMode,
+    ExtractionOutput, ExtractionProgress, ExtractionRequest, ExtractionStage, ExtractionStats,
+    ExtractionTask, FRAME_QUEUE_CAPACITY, ThroughputEstimate, compute_throughput, extract_blocking,
 };
