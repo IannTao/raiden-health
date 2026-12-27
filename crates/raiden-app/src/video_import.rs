@@ -20,8 +20,9 @@ use raiden_exercise::{CustomExercise, ExerciseId, valid_custom_slug};
 use raiden_motion::clip::{KinematicTemplate, MotionClip};
 use raiden_motion::segment::loop_blend_keyframes;
 use raiden_motion_extract::{
-    ExtractionError, ExtractionEvent, ExtractionOutput, ExtractionProgress, ExtractionRequest,
-    ExtractionStage, ExtractionStats, ExtractionTask, VideoMetadata,
+    AccelerationStatus, ExtractionError, ExtractionEvent, ExtractionOutput, ExtractionProgress,
+    ExtractionRequest, ExtractionStage, ExtractionStats, ExtractionTask, ThroughputEstimate,
+    VideoMetadata,
 };
 
 use crate::avatar::pose::ClipPoseTrack;
@@ -734,23 +735,26 @@ impl VideoImportState {
         if self.phase != VideoImportPhase::Extracting {
             return;
         }
+        let previous = self.progress.as_ref();
+        let acceleration = previous
+            .map(|progress| progress.acceleration.clone())
+            .unwrap_or_else(AccelerationStatus::pending);
+        let throughput = previous
+            .map(|progress| progress.throughput)
+            .unwrap_or_default();
+        let overall_fraction = previous.map_or(0.0, |progress| progress.overall_fraction);
+        let frame_index = previous.map_or(0, |progress| progress.frame_index);
+        let total_frames = previous.map_or(0, |progress| progress.total_frames);
         self.failure = Some(ExtractionFailure::from_error(error));
         self.progress = Some(ExtractionProgress {
             stage: ExtractionStage::Solving,
-            overall_fraction: self
-                .progress
-                .as_ref()
-                .map_or(0.0, |progress| progress.overall_fraction),
+            overall_fraction,
             stage_fraction: 0.0,
-            frame_index: self
-                .progress
-                .as_ref()
-                .map_or(0, |progress| progress.frame_index),
-            total_frames: self
-                .progress
-                .as_ref()
-                .map_or(0, |progress| progress.total_frames),
+            frame_index,
+            total_frames,
             message: EXTRACT_NOT_FINISHED.to_string(),
+            acceleration,
+            throughput,
         });
         self.cancelling = false;
     }
@@ -1200,7 +1204,27 @@ fn initial_progress() -> ExtractionProgress {
         frame_index: 0,
         total_frames: 0,
         message: "准备校验离线 3D 姿态模型目录与视频文件…".to_string(),
+        acceleration: AccelerationStatus::pending(),
+        throughput: ThroughputEstimate::default(),
     }
+}
+
+/// Formats the acceleration backend line shown on step 2.
+pub fn acceleration_line(status: &AccelerationStatus) -> String {
+    format!("加速后端：{} · {}", status.badge_zh(), status.message_zh)
+}
+
+/// Formats the live throughput/ETA line shown on step 2.
+pub fn throughput_line(throughput: ThroughputEstimate) -> String {
+    if !throughput.fps.is_finite() || throughput.fps <= 0.0 {
+        return "实时吞吐：计算中… · 预计剩余：--".to_string();
+    }
+    let eta = match throughput.eta_seconds {
+        Some(seconds) if seconds.is_finite() && seconds <= 0.05 => "即将完成".to_string(),
+        Some(seconds) if seconds.is_finite() => format!("{seconds:.1} 秒"),
+        _ => "--".to_string(),
+    };
+    format!("实时吞吐：{:.1} 帧/秒 · 预计剩余：{eta}", throughput.fps)
 }
 
 fn build_preview_track(draft: &VideoPreviewDraft) -> ClipPoseTrack {
@@ -1447,6 +1471,7 @@ mod tests {
             clamped_knees: 0,
             filter_coverage: 0.98,
             interpolated_samples: 12,
+            acceleration: AccelerationStatus::cpu_for_tests(),
         };
         ExtractionOutput { clip, stats }
     }
@@ -1583,10 +1608,19 @@ mod tests {
             frame_index: 120,
             total_frames: 300,
             message: "3D 姿态提取 120/300 帧".to_string(),
+            acceleration: AccelerationStatus::cpu_for_tests(),
+            throughput: ThroughputEstimate {
+                fps: 42.5,
+                eta_seconds: Some(4.2),
+            },
         });
         let progress = state.progress().expect("progress");
         assert_eq!(progress.stage, ExtractionStage::PoseInference);
         assert!((progress.overall_fraction - 0.52).abs() < 1e-5);
+        assert!(acceleration_line(&progress.acceleration).contains("CPU"));
+        let throughput = throughput_line(progress.throughput);
+        assert!(throughput.contains("42.5 帧/秒"), "{throughput}");
+        assert!(throughput.contains("4.2 秒"), "{throughput}");
 
         let failure = ExtractionError::NoPersonDetected { frames: 300 };
         state.apply_failure(&failure);
@@ -1841,6 +1875,46 @@ mod tests {
         assert_ne!(first, second);
         assert_eq!(second.as_str(), "custom:demo_clip_2");
         assert_eq!(CustomExercises::load_at(&root).list().len(), 2);
+    }
+
+    #[test]
+    fn acceleration_and_throughput_lines_cover_gpu_fallback_and_forced_cpu() {
+        let gpu = raiden_motion_extract::ort_runtime::build_acceleration_status(
+            raiden_motion_extract::AccelerationBackend::DirectMl,
+            raiden_motion_extract::ExecutionProviderPreference::Auto,
+            None,
+            &[],
+        );
+        let gpu_line = acceleration_line(&gpu);
+        assert!(gpu_line.contains("GPU · DirectML"), "{gpu_line}");
+        assert!(gpu_line.contains("已启用 GPU 加速"), "{gpu_line}");
+
+        let fallback = raiden_motion_extract::ort_runtime::build_acceleration_status(
+            raiden_motion_extract::AccelerationBackend::Cpu,
+            raiden_motion_extract::ExecutionProviderPreference::Auto,
+            None,
+            &["DirectML 执行后端初始化失败：D3D12 不可用".to_string()],
+        );
+        let fallback_line = acceleration_line(&fallback);
+        assert!(fallback_line.contains("CPU"), "{fallback_line}");
+        assert!(fallback_line.contains("未检测到可用 GPU 加速，已回退 CPU"));
+
+        let forced = raiden_motion_extract::ort_runtime::build_acceleration_status(
+            raiden_motion_extract::AccelerationBackend::Cpu,
+            raiden_motion_extract::ExecutionProviderPreference::Cpu,
+            None,
+            &[],
+        );
+        assert!(acceleration_line(&forced).contains("RAIDEN_POSE3D_EP=cpu"));
+
+        let warming = throughput_line(ThroughputEstimate::default());
+        assert!(warming.contains("计算中"), "{warming}");
+        let done = throughput_line(ThroughputEstimate {
+            fps: 48.0,
+            eta_seconds: Some(0.0),
+        });
+        assert!(done.contains("48.0 帧/秒"), "{done}");
+        assert!(done.contains("即将完成"), "{done}");
     }
 
     #[test]

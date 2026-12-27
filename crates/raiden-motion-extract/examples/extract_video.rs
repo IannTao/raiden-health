@@ -202,13 +202,22 @@ fn main() {
     let terminal = loop {
         match task.recv() {
             Ok(ExtractionEvent::Progress(progress)) => {
+                let eta = progress
+                    .throughput
+                    .eta_seconds
+                    .map(|seconds| format!("{seconds:.2}s"))
+                    .unwrap_or_else(|| "--".to_string());
                 println!(
-                    "PROGRESS stage={} overall={:.3} stage={:.3} frame={}/{} {}",
+                    "PROGRESS stage={} overall={:.3} stage={:.3} frame={}/{} accel={} status={} fps={:.1} eta={} {}",
                     progress.stage.label_zh(),
                     progress.overall_fraction,
                     progress.stage_fraction,
                     progress.frame_index + 1,
                     progress.total_frames,
+                    progress.acceleration.badge_zh(),
+                    progress.acceleration.message_zh,
+                    progress.throughput.fps,
+                    eta,
                     progress.message
                 );
                 if let Some(limit) = args.cancel_after_frames
@@ -248,8 +257,10 @@ fn main() {
                 non_finite, reverse_elbows, reverse_knees
             );
             println!(
-                "COMPLETED elapsed_ms={} extracted_frames={} pose_frames={} missing_frames={} avg_conf={:.4} avg_required_conf={:.4} primary_joint={} cycle_seconds={:.4} keyframes={} max_hip_drop={:.5} loop_seam_deg={:.5} clamped_elbows={} clamped_knees={} filter_coverage={:.4} interpolated_samples={}",
+                "COMPLETED elapsed_ms={} accelerator={} status={} extracted_frames={} pose_frames={} missing_frames={} avg_conf={:.4} avg_required_conf={:.4} primary_joint={} cycle_seconds={:.4} keyframes={} max_hip_drop={:.5} loop_seam_deg={:.5} clamped_elbows={} clamped_knees={} filter_coverage={:.4} interpolated_samples={}",
                 elapsed.as_millis(),
+                stats.acceleration.badge_zh(),
+                stats.acceleration.message_zh,
                 stats.extracted_frames,
                 stats.pose_frames,
                 stats.missing_frames,

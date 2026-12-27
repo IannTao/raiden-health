@@ -15,7 +15,7 @@ use raiden_exercise::custom::{
     CUSTOM_REPS_MAX, CUSTOM_REPS_MIN, CUSTOM_SETS_MAX, CUSTOM_SETS_MIN, CUSTOM_TEMPO_MAX,
     CUSTOM_TEMPO_MIN,
 };
-use raiden_motion_extract::ExtractionTask;
+use raiden_motion_extract::{ExtractionTask, ThroughputEstimate};
 
 use crate::avatar::demo::DemoTimeline;
 use crate::avatar::pose::ClipPoseTrack;
@@ -76,6 +76,8 @@ enum DynamicText {
     StageLabel,
     PercentLabel,
     ProgressDetail,
+    AcceleratorLabel,
+    ThroughputLabel,
     FailureTitle,
     FailureMessage,
     FailureGuidance,
@@ -681,6 +683,14 @@ fn spawn_extract_panel(parent: &mut ChildSpawnerCommands<'_>, state: &VideoImpor
                             ));
                             content.spawn((
                                 ui::paragraph("", 13.0, theme::ACCENT),
+                                DynamicText::AcceleratorLabel,
+                            ));
+                            content.spawn((
+                                ui::paragraph("", 12.5, theme::TEXT_MUTED),
+                                DynamicText::ThroughputLabel,
+                            ));
+                            content.spawn((
+                                ui::paragraph("", 13.0, theme::ACCENT),
                                 DynamicText::Notice,
                             ));
                             content.spawn((
@@ -1280,12 +1290,25 @@ fn poll_extraction_worker(
     let before_phase = state.phase();
     let before_failure = state.failure().is_some();
     let before_draft = state.draft().is_some();
+    let before_acceleration = state
+        .progress()
+        .map(|progress| progress.acceleration.clone());
     let events = state.poll_worker_events();
     if events.is_empty() {
         return;
     }
     for event in events {
         state.apply_event(event);
+    }
+    if let Some(progress) = state.progress()
+        && progress.acceleration.ready
+        && before_acceleration.as_ref() != Some(&progress.acceleration)
+    {
+        info!(
+            "解析加速后端：{} · {}",
+            progress.acceleration.badge_zh(),
+            progress.acceleration.message_zh
+        );
     }
     if state.phase() != before_phase
         || state.failure().is_some() != before_failure
@@ -1297,11 +1320,13 @@ fn poll_extraction_worker(
         if let Some(draft) = state.draft() {
             if let Some(stats) = state.stats() {
                 info!(
-                    "视频解析完成：{} 个关键帧，单周期 {:.2} 秒，平均置信度 {:.3}，主关节 {}",
+                    "视频解析完成：{} 个关键帧，单周期 {:.2} 秒，平均置信度 {:.3}，主关节 {}，加速后端 {} · {}",
                     draft.base_clip.keyframes.len(),
                     stats.cycle_seconds,
                     stats.average_confidence,
-                    stats.primary_joint
+                    stats.primary_joint,
+                    stats.acceleration.badge_zh(),
+                    stats.acceleration.message_zh
                 );
             } else {
                 info!(
@@ -1771,6 +1796,14 @@ fn dynamic_text(kind: DynamicText, state: &VideoImportState, timeline: &DemoCloc
                 }
             }
         }
+        DynamicText::AcceleratorLabel => match state.progress() {
+            Some(progress) => video_import::acceleration_line(&progress.acceleration),
+            None => "加速后端：检测中…".to_string(),
+        },
+        DynamicText::ThroughputLabel => match state.progress() {
+            Some(progress) => video_import::throughput_line(progress.throughput),
+            None => video_import::throughput_line(ThroughputEstimate::default()),
+        },
         DynamicText::FailureTitle => state.failure().map_or_else(
             || video_import::EXTRACT_NOT_FINISHED.to_string(),
             video_import::failure_summary,

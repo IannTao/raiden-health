@@ -70,6 +70,8 @@ sherpa-onnx = "2.0.3"
 ort = { version = "2.0.0-rc.15", default-features = false, features = [
     "std",
     "load-dynamic",
+    "cuda",
+    "directml",
 ] }
 nokhwa = { version = "0.10.11", features = ["input-msmf"] }
 crossbeam-channel = "0.5"

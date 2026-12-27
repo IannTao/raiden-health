@@ -24,10 +24,15 @@ pub use model::{
     ModelCandidate, ModelOrigin, ModelResolution, POSE_MODEL_FILE, ValidatedModel,
     locate_model_dir, model_place_guidance, require_model_dir, validate_model_dir,
 };
+pub use ort_runtime::{
+    AccelerationBackend, AccelerationStatus, EpAvailability, EpPreferenceResolution,
+    ExecutionProviderPreference,
+};
 pub use pose3d_engine::{FrameEstimator, Pose3dEngine};
 pub use tracker::{BBox, Candidate, PersonTracker, TrackerConfig};
 pub use video::{ExtractSpec, ExtractedFrame, RawFrame, RawVideoReader, Resampler, VideoMetadata};
 pub use worker::{
     DEFAULT_TARGET_FPS, ExtractionEvent, ExtractionOutput, ExtractionProgress, ExtractionRequest,
-    ExtractionStage, ExtractionStats, ExtractionTask, extract_blocking,
+    ExtractionStage, ExtractionStats, ExtractionTask, FRAME_QUEUE_CAPACITY, ThroughputEstimate,
+    compute_throughput, extract_blocking,
 };
