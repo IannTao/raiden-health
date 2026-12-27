@@ -28,7 +28,8 @@ use bevy::prelude::*;
 use bevy::render::render_resource::{Extent3d, TextureDimension, TextureFormat};
 use bevy_hoyo_npr::{
     AnimeAlphaMode, AnimeCharacterMaterial, AnimeMaterialConfig, AnimeMaterialKind, AnimeOutline,
-    AnimeOutlineSettings, AnimePreset, PackedMapBRole,
+    AnimeOutlineSettings, AnimePreset, AnimeRenderFeatures, PackedMapBRole,
+    set_global_render_features,
 };
 
 use crate::screens::settings_avatar_preview::AvatarPreviewStage;
@@ -383,6 +384,16 @@ fn adapt_avatar_meshes_to_npr(
 }
 
 pub fn plugin(app: &mut App) {
+    // The pinned `bevy_hoyo_npr` enables screen-space depth edge light by
+    // default and adds `vec3(1.0, 0.97, 0.92) * falloff * 0.65` along depth
+    // discontinuities, producing a 1 px cream-white rim around silhouettes
+    // against the clear background. A camera preset bool is not synced into
+    // the global feature bit that drives `DEPTH_EDGE_LIGHT_ENABLED`, so disable
+    // it here before any `AnimeCharacterMaterial` is created.
+    set_global_render_features(AnimeRenderFeatures {
+        depth_edge_light: false,
+        hair_shadow: true,
+    });
     app.init_resource::<NprMaterialLibrary>()
         .add_systems(Update, adapt_avatar_meshes_to_npr);
 }
@@ -623,6 +634,16 @@ mod tests {
         assert_eq!(plan.config.material_kind, AnimeMaterialKind::Face);
         assert_eq!(plan.config.packed_map_b_role, PackedMapBRole::FaceSdf);
         assert!(plan.fallback_base_color.is_some());
+    }
+
+    #[test]
+    fn plugin_disables_global_depth_edge_light_for_all_npr_materials() {
+        let mut app = App::new();
+        app.init_resource::<Assets<Image>>();
+        plugin(&mut app);
+        let features = bevy_hoyo_npr::global_render_features();
+        assert!(!features.depth_edge_light);
+        assert!(features.hair_shadow);
     }
 
     #[test]

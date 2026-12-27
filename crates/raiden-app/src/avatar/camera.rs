@@ -133,6 +133,19 @@ pub fn plugin(app: &mut App) {
         .add_systems(Update, remove_stale_2d_camera.run_if(in_3d_stage));
 }
 
+/// Preset shared by every 3D stage camera.
+fn stage_camera_preset() -> AnimeCameraPreset {
+    AnimeCameraPreset {
+        // Close-up demonstration: contact shadows show diagonal
+        // self-shadow streaks on faces/boxes; keep them off here.
+        enable_contact_shadows: false,
+        // The depth-edge-light shader bit is disabled globally in
+        // `avatar::npr::plugin`; keep the preset component in sync.
+        enable_depth_edge_light: false,
+        ..Default::default()
+    }
+}
+
 /// Spawns the 3D camera. The caller despawns the 2D camera first and passes
 /// the page it belongs to so the camera is cleaned up on that page's exit.
 pub fn spawn_camera(commands: &mut Commands, orbit: &OrbitCamera, screen: Screen) {
@@ -142,12 +155,7 @@ pub fn spawn_camera(commands: &mut Commands, orbit: &OrbitCamera, screen: Screen
         Tonemapping::Linear,
         DepthPrepass,
         NormalPrepass,
-        AnimeCameraPreset {
-            // Close-up demonstration: contact shadows show diagonal
-            // self-shadow streaks on faces/boxes; keep them off here.
-            enable_contact_shadows: false,
-            ..Default::default()
-        },
+        stage_camera_preset(),
         AnimeQualityPreset::PcHigh,
         orbit.camera_transform(),
         DemoCamera,
@@ -256,6 +264,11 @@ mod tests {
         // Both the front and the side direction are visible from this angle.
         assert!(transform.translation.z > 0.5);
         assert!(transform.translation.x > 0.5);
+    }
+
+    #[test]
+    fn camera_preset_keeps_depth_edge_light_disabled() {
+        assert!(!stage_camera_preset().enable_depth_edge_light);
     }
 
     #[test]

@@ -162,6 +162,17 @@ fn prepare_companion(
     );
 }
 
+/// Preset for the companion viewport camera.
+fn companion_camera_preset() -> AnimeCameraPreset {
+    AnimeCameraPreset {
+        enable_contact_shadows: false,
+        // Depth edge light is globally disabled in `avatar::npr::plugin`;
+        // keep the camera component semantically aligned with it.
+        enable_depth_edge_light: false,
+        ..Default::default()
+    }
+}
+
 #[allow(
     clippy::too_many_arguments,
     reason = "companion stage setup needs Bevy mesh, asset, session and avatar resources"
@@ -245,10 +256,7 @@ fn spawn_companion_stage(
         Tonemapping::Linear,
         DepthPrepass,
         NormalPrepass,
-        AnimeCameraPreset {
-            enable_contact_shadows: false,
-            ..Default::default()
-        },
+        companion_camera_preset(),
         AnimeQualityPreset::PcHigh,
         // Chest-height framing; the larger viewport shows the whole body with
         // room for the raised-arm exercises, and the multiplied viewport
@@ -857,6 +865,11 @@ mod tests {
     use crate::companion::COMPANION_CLOSED_NOTICE;
 
     use super::{COMPANION_FLOOR_TOP_Y, COMPANION_PAD_TOP_Y};
+
+    #[test]
+    fn companion_camera_preset_keeps_depth_edge_light_disabled() {
+        assert!(!super::companion_camera_preset().enable_depth_edge_light);
+    }
 
     #[test]
     fn external_avatars_stand_on_the_companion_pad_not_in_the_floor() {

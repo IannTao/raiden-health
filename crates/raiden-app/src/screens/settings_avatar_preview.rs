@@ -638,6 +638,17 @@ fn spawn_preview_stage(
     ));
 }
 
+/// Preset for the settings preview viewport camera.
+fn preview_camera_preset() -> AnimeCameraPreset {
+    AnimeCameraPreset {
+        enable_contact_shadows: false,
+        // Depth edge light is globally disabled in `avatar::npr::plugin`;
+        // keep the camera component semantically aligned with it.
+        enable_depth_edge_light: false,
+        ..Default::default()
+    }
+}
+
 fn spawn_preview_camera(commands: &mut Commands) {
     commands.spawn((
         Camera3d::default(),
@@ -651,10 +662,7 @@ fn spawn_preview_camera(commands: &mut Commands) {
         Tonemapping::Linear,
         DepthPrepass,
         NormalPrepass,
-        AnimeCameraPreset {
-            enable_contact_shadows: false,
-            ..Default::default()
-        },
+        preview_camera_preset(),
         AnimeQualityPreset::PcHigh,
         Transform::from_xyz(1.15, 1.35, 3.05).looking_at(Vec3::new(0.0, 0.95, 0.0), Vec3::Y),
         AvatarPreviewCamera,
@@ -962,6 +970,11 @@ mod tests {
 
     fn write_valid(path: &std::path::Path) {
         std::fs::write(path, glb_with_nodes(MIXAMO_BONES)).unwrap();
+    }
+
+    #[test]
+    fn preview_camera_preset_keeps_depth_edge_light_disabled() {
+        assert!(!preview_camera_preset().enable_depth_edge_light);
     }
 
     #[test]
