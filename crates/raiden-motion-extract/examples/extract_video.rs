@@ -13,9 +13,10 @@ use std::path::PathBuf;
 use std::time::Instant;
 
 use glam::Vec3;
+use raiden_motion::collection::format_time_range;
 use raiden_motion_extract::{
-    CancellationToken, ExtractSpec, ExtractionEvent, ExtractionRequest, ExtractionTask,
-    RawVideoReader, Resampler, VideoMetadata,
+    CancellationToken, ExtractSpec, ExtractionEvent, ExtractionMode, ExtractionRequest,
+    ExtractionTask, RawVideoReader, Resampler, VideoMetadata,
 };
 
 fn final_clip_checks(clip: &raiden_motion::clip::MotionClip) -> (usize, usize, usize) {
@@ -59,6 +60,8 @@ struct Args {
     probe: bool,
     cancel_after_frames: Option<usize>,
     hold_ms: u64,
+    collection: bool,
+    output_dir: Option<PathBuf>,
 }
 
 fn parse_args() -> Result<Args, String> {
@@ -72,6 +75,8 @@ fn parse_args() -> Result<Args, String> {
     let mut probe = false;
     let mut cancel_after_frames = None;
     let mut hold_ms = 0_u64;
+    let mut collection = false;
+    let mut output_dir = None;
     while let Some(arg) = args.next() {
         let value = |args: &mut std::iter::Skip<std::env::Args>, name: &str| {
             args.next()
@@ -101,6 +106,8 @@ fn parse_args() -> Result<Args, String> {
                     .parse()
                     .map_err(|_| "bad hold-ms")?
             }
+            "--collection" => collection = true,
+            "--output-dir" => output_dir = Some(PathBuf::from(value(&mut args, "--output-dir")?)),
             other => return Err(format!("unknown argument: {other}")),
         }
     }
@@ -116,6 +123,8 @@ fn parse_args() -> Result<Args, String> {
         probe,
         cancel_after_frames,
         hold_ms,
+        collection,
+        output_dir,
     })
 }
 
@@ -191,6 +200,9 @@ fn main() {
     };
     let mut request =
         ExtractionRequest::new(&args.video, args.start, end).with_target_fps(args.fps);
+    if args.collection {
+        request = request.with_mode(ExtractionMode::Collection);
+    }
     if let Some(model_dir) = args.model_dir {
         request = request.with_model_dir(model_dir);
     }
@@ -306,6 +318,114 @@ fn main() {
                 error.guidance_zh()
             );
             std::process::exit(1);
+        }
+        ExtractionEvent::CollectionCompleted(output) => {
+            let stats = &output.stats;
+            let report = &output.collection.activity_report;
+            println!(
+                "COLLECTION_COMPLETED elapsed_ms={} accelerator={} status={} extracted_frames={} pose_frames={} missing_frames={} avg_conf={:.4} avg_required_conf={:.4} segments_before_dedup={} unique_actions={} total_rep_candidates={} active_seconds={:.2} filtered_rest_seconds={:.2} filtered_low_conf_seconds={:.2} filtered_transition_seconds={:.2} p20={:.4} p90={:.4} threshold={:.4}",
+                elapsed.as_millis(),
+                stats.acceleration.badge_zh(),
+                stats.acceleration.message_zh,
+                stats.extracted_frames,
+                stats.pose_frames,
+                stats.missing_frames,
+                stats.average_confidence,
+                stats.average_required_confidence,
+                report.candidate_segments_before_dedup,
+                report.unique_action_count,
+                report.total_rep_candidates,
+                report.active_seconds,
+                report.filtered_rest_seconds,
+                report.filtered_low_confidence_seconds,
+                report.filtered_transition_seconds,
+                report.smoothed_energy_p20,
+                report.smoothed_energy_p90,
+                report.energy_threshold
+            );
+            for segment in &report.active_segments {
+                println!(
+                    "ACTIVE_SEGMENT index={} start={:.2} end={:.2} mean_energy={:.3} reps={}",
+                    segment.index,
+                    segment.start_sec,
+                    segment.end_sec,
+                    segment.mean_energy,
+                    segment.rep_count
+                );
+            }
+            let mut written = 0usize;
+            if let Some(dir) = &args.output_dir
+                && let Err(error) = std::fs::create_dir_all(dir)
+            {
+                eprintln!("OUTPUT_DIR_FAILED: {error}");
+                std::process::exit(1);
+            }
+            for cluster in &output.collection.clusters {
+                let spans = cluster
+                    .occurrences
+                    .iter()
+                    .map(|item| {
+                        format!(
+                            "{}–{}",
+                            format_time_range(item.start_sec),
+                            format_time_range(item.end_sec)
+                        )
+                    })
+                    .collect::<Vec<_>>()
+                    .join(",");
+                println!(
+                    "CLUSTER index={} name={} occurrences={} reps_estimate={} spans={} primary_role={:?}",
+                    cluster.index + 1,
+                    cluster.suggested_name,
+                    cluster.occurrences.len(),
+                    cluster.total_reps_estimate,
+                    spans,
+                    cluster.primary_role
+                );
+                for rep in &cluster.best_reps {
+                    let validation = rep.clip.validate();
+                    if let Err(error) = &validation {
+                        eprintln!("CLIP_INVALID: {error}");
+                        std::process::exit(1);
+                    }
+                    let (non_finite, reverse_elbows, reverse_knees) = final_clip_checks(&rep.clip);
+                    println!(
+                        "REP cluster={} rank={} start={:.2} end={:.2} cycle_seconds={:.3} quality={:.4} mean_conf={:.3} min_conf={:.3} amplitude={:.3} completeness={:.3} rhythm={:.3} seam_deg={:.3} clamp_ratio={:.3} keyframes={} nonfinite={} reverse_elbows={} reverse_knees={}",
+                        cluster.index + 1,
+                        rep.rank + 1,
+                        rep.start_sec,
+                        rep.end_sec,
+                        rep.cycle_seconds,
+                        rep.quality.quality,
+                        rep.quality.mean_confidence,
+                        rep.quality.min_confidence,
+                        rep.quality.amplitude_rad,
+                        rep.quality.completeness,
+                        rep.quality.rhythm,
+                        rep.quality.seam_angle_degrees,
+                        rep.quality.clamp_ratio,
+                        rep.clip.keyframes.len(),
+                        non_finite,
+                        reverse_elbows,
+                        reverse_knees
+                    );
+                    if let Some(dir) = &args.output_dir {
+                        let path = dir.join(format!(
+                            "cluster{}_rep{}.rmotion",
+                            cluster.index + 1,
+                            rep.rank + 1
+                        ));
+                        if let Err(error) = rep.clip.write_file(&path) {
+                            eprintln!("WRITE_FAILED: {error}");
+                            std::process::exit(1);
+                        }
+                        written += 1;
+                    }
+                }
+            }
+            if written > 0 {
+                println!("WROTE_COLLECTION_CLIPS count={written}");
+            }
         }
         ExtractionEvent::Progress(_) => unreachable!(),
     }

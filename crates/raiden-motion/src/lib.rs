@@ -17,6 +17,7 @@ use crate::segment::{
 use crate::solver::{SolverConfig, SolverReport, solve_sequence};
 
 pub mod clip;
+pub mod collection;
 pub mod error;
 pub mod filter;
 pub mod geometry;
@@ -29,6 +30,11 @@ pub use clip::{
     GENERIC_2D_ROLES, GENERIC_MAX_CYCLE_SECONDS, GENERIC_MIN_AMPLITUDE_RAD,
     GENERIC_MIN_CYCLE_SECONDS, GENERIC_MIN_HYSTERESIS_GAP_RAD, KinematicDriver, KinematicTemplate,
     PHASE_SAMPLE_COUNT, has_generic_2d_mapping,
+};
+pub use collection::{
+    ActionCluster, ActionOccurrence, ActivityFilterReport, ActivitySegment, CollectionConfig,
+    ExerciseCollection, ExerciseFingerprint, LibraryMatch, RepCandidate, RepQuality,
+    analyze_collection, best_library_match, fingerprint_from_clip, fingerprint_from_template,
 };
 pub use error::{MotionError as Error, OcclusionInterval};
 pub use geometry::CORE_BONE_COUNT;

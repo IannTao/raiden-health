@@ -140,6 +140,15 @@ pub fn run() {
                 .join("、")
         );
     }
+    // Developer acceptance switch: force a local `.glb` demo character so the
+    // 3D preview can be smoke-tested with an external model + spring bones.
+    if let Ok(path_value) = std::env::var("RAIDEN_AVATAR_MODEL")
+        && !path_value.trim().is_empty()
+    {
+        let path = std::path::PathBuf::from(path_value.trim());
+        app_session.remember_avatar(Some(path.clone()));
+        info!("开发验收：已指定外部示范角色 {}", path.display());
+    }
     // Developer acceptance switch: preselect one exercise (for example a
     // local `custom:demo_move`) so automated smoke runs can open the 3D
     // detail / demonstration / companion screens without mouse input.
@@ -219,6 +228,13 @@ pub fn run() {
             let path = std::path::PathBuf::from(path_value.trim());
             match video_import.choose_video(&path, video_import::probe_local_video) {
                 Ok(()) => {
+                    if let Ok(mode) = std::env::var("RAIDEN_VIDEO_IMPORT_MODE") {
+                        match mode.trim().to_ascii_lowercase().as_str() {
+                            "collection" => video_import.set_collection_mode_enabled(true),
+                            "single" => video_import.set_collection_mode_enabled(false),
+                            _ => {}
+                        }
+                    }
                     if let (Ok(start), Ok(end)) = (
                         std::env::var("RAIDEN_VIDEO_IMPORT_START"),
                         std::env::var("RAIDEN_VIDEO_IMPORT_END"),
@@ -303,6 +319,55 @@ pub fn run() {
             }
         }
     }
+    if app_session.can_start_workout()
+        && std::env::var("RAIDEN_VIDEO_IMPORT_PREVIEW_COLLECTION")
+            .is_ok_and(|value| matches!(value.trim(), "1" | "demo" | "yes"))
+    {
+        let real_clips_dir = std::env::var("RAIDEN_VIDEO_IMPORT_REAL_CLIPS_DIR")
+            .ok()
+            .map(|value| value.trim().to_string())
+            .filter(|value| !value.is_empty());
+        let (output, source_name) = if let Some(dir) = real_clips_dir.as_deref() {
+            match dev_collection_output_from_clips(std::path::Path::new(dir)) {
+                Some(output) => (output, "真实合集代表周期.mp4".to_string()),
+                None => (dev_demo_collection_output(), "合集示例.mp4".to_string()),
+            }
+        } else {
+            (dev_demo_collection_output(), "合集示例.mp4".to_string())
+        };
+        let unique_count = output.collection.clusters.len();
+        match video_import.preview_collection(source_name, output.collection, Some(output.stats)) {
+            Ok(()) => {
+                if let Ok(index) = std::env::var("RAIDEN_VIDEO_IMPORT_SELECT_CANDIDATE")
+                    && let Ok(index) = index.trim().parse::<usize>()
+                {
+                    video_import.select_candidate(index);
+                }
+                if let Ok(rank) = std::env::var("RAIDEN_VIDEO_IMPORT_REP_RANK")
+                    && let Ok(rank) = rank.trim().parse::<usize>()
+                    && let Err(error) = video_import.select_rep_rank(rank)
+                {
+                    warn!("开发验收：代表周期切换未应用：{error}");
+                }
+                if let Ok(list) = std::env::var("RAIDEN_VIDEO_IMPORT_UNCHECKED") {
+                    for part in list.split(',') {
+                        if let Ok(index) = part.trim().parse::<usize>() {
+                            video_import.set_candidate_checked(index, false);
+                        }
+                    }
+                }
+                video_import.refresh_similar_hints(&custom_exercises);
+                if std::env::var("RAIDEN_VIDEO_IMPORT_AUTO_SAVE")
+                    .is_ok_and(|value| matches!(value.trim(), "1" | "true"))
+                {
+                    video_import.enable_auto_save();
+                }
+                force_video_import_screen = true;
+                info!("开发验收：已载入长合集去重候选预览（{unique_count} 个唯一动作）");
+            }
+            Err(error) => warn!("开发验收：长合集预览未载入：{error}"),
+        }
+    }
     if force_video_import_screen {
         initial_screen = screens::Screen::VideoImport;
     }
@@ -380,4 +445,321 @@ fn setup_camera(mut commands: Commands) {
     // second `Camera3d` for the companion window (#27), and Bevy otherwise
     // picks the highest-order camera as the default UI target.
     commands.spawn((Camera2d, IsDefaultUiCamera));
+}
+
+/// Deterministic local collection fixture for the developer acceptance switch
+/// (`RAIDEN_VIDEO_IMPORT_PREVIEW_COLLECTION=1`). It exercises the real
+/// candidate list, Top-K representative switching, batch save and restart
+/// persistence without re-running inference during a short UI smoke.
+/// Builds a collection preview from real representative `.rmotion` clips
+/// written to a temporary directory as `cluster{n}_rep{r}.rmotion`. Never
+/// shows the directory path in UI copy; it is only a developer smoke fixture.
+fn dev_collection_output_from_clips(
+    directory: &std::path::Path,
+) -> Option<raiden_motion_extract::CollectionOutput> {
+    use std::collections::BTreeMap;
+
+    use raiden_motion::BoneRole;
+    use raiden_motion::collection::{
+        ActionCluster, ActionOccurrence, ActivityFilterReport, ExerciseCollection,
+        ExerciseFingerprint, RepCandidate, RepQuality, fingerprint_from_clip,
+    };
+
+    let mut grouped: BTreeMap<usize, Vec<(usize, raiden_motion::clip::MotionClip)>> =
+        BTreeMap::new();
+    for entry in std::fs::read_dir(directory).ok()? {
+        let entry = entry.ok()?;
+        let name = entry.file_name().to_string_lossy().into_owned();
+        let Some(rest) = name.strip_prefix("cluster") else {
+            continue;
+        };
+        let Some((cluster_text, rank_text)) = rest.split_once("_rep") else {
+            continue;
+        };
+        let Some(rank_text) = rank_text.strip_suffix(".rmotion") else {
+            continue;
+        };
+        let (Ok(cluster), Ok(rank)) = (cluster_text.parse::<usize>(), rank_text.parse::<usize>())
+        else {
+            continue;
+        };
+        let Ok(clip) = raiden_motion::clip::MotionClip::read_file(entry.path()) else {
+            continue;
+        };
+        grouped.entry(cluster).or_default().push((rank, clip));
+    }
+    if grouped.is_empty() {
+        return None;
+    }
+    let mut clusters = Vec::new();
+    let mut active_segments = Vec::new();
+    let mut segment_index = 0usize;
+    for (cluster_number, mut clips) in grouped {
+        clips.sort_by_key(|(rank, _)| *rank);
+        let mut best_reps = Vec::new();
+        for (rank, (_, clip)) in clips.into_iter().enumerate() {
+            let quality = 0.92 - 0.05 * rank as f32;
+            let seam = 1.2 + 0.9 * rank as f32;
+            let cycle_seconds = clip.cycle_seconds;
+            best_reps.push(RepCandidate {
+                rank,
+                segment_index,
+                start_frame: 0,
+                end_frame: clip.keyframes.len().saturating_sub(1),
+                start_sec: 0.0,
+                end_sec: cycle_seconds,
+                cycle_seconds,
+                quality: RepQuality {
+                    mean_confidence: 0.92 - 0.01 * rank as f32,
+                    min_confidence: 0.86 - 0.02 * rank as f32,
+                    amplitude_rad: 1.0,
+                    completeness: 0.97,
+                    rhythm: 0.9 - 0.02 * rank as f32,
+                    seam_angle_degrees: seam,
+                    clamp_ratio: 0.0,
+                    quality,
+                },
+                clip,
+            });
+        }
+        let Some(first) = best_reps.first() else {
+            continue;
+        };
+        let fingerprint = fingerprint_from_clip(&first.clip).unwrap_or(ExerciseFingerprint {
+            role_weights: [0.0; 9],
+            curves: [[0.0; 24]; 9],
+        });
+        let occurrence = ActionOccurrence {
+            segment_index,
+            start_frame: 0,
+            end_frame: first.end_frame,
+            start_sec: 0.0,
+            end_sec: first.cycle_seconds,
+            rep_count: 1,
+        };
+        active_segments.push(raiden_motion::collection::ActivitySegment {
+            index: segment_index,
+            start_frame: 0,
+            end_frame: first.end_frame,
+            start_sec: 0.0,
+            end_sec: first.cycle_seconds,
+            mean_energy: 0.5,
+            rep_count: 1,
+        });
+        segment_index += 1;
+        clusters.push(ActionCluster {
+            index: clusters.len(),
+            suggested_name: format!("候选动作 {cluster_number}"),
+            fingerprint,
+            primary_role: BoneRole::LeftForeArm,
+            occurrences: vec![occurrence],
+            total_reps_estimate: 1,
+            best_reps,
+        });
+    }
+    if clusters.is_empty() {
+        return None;
+    }
+    let unique_action_count = clusters.len();
+    let collection = ExerciseCollection {
+        clusters,
+        activity_report: ActivityFilterReport {
+            active_segments,
+            active_seconds: 0.0,
+            total_frames: 0,
+            total_seconds: 0.0,
+            filtered_rest_seconds: 0.0,
+            filtered_low_confidence_seconds: 0.0,
+            filtered_transition_seconds: 0.0,
+            smoothed_energy_p20: 0.0,
+            smoothed_energy_p90: 0.0,
+            energy_threshold: 0.0,
+            candidate_segments_before_dedup: unique_action_count,
+            unique_action_count,
+            total_rep_candidates: unique_action_count,
+        },
+    };
+    let mut stats = dev_demo_collection_output().stats;
+    stats.candidate_segments_before_dedup = unique_action_count;
+    stats.unique_action_count = unique_action_count;
+    stats.total_rep_candidates = unique_action_count;
+    Some(raiden_motion_extract::CollectionOutput { collection, stats })
+}
+
+pub(crate) fn dev_demo_collection_output() -> raiden_motion_extract::CollectionOutput {
+    use std::collections::BTreeMap;
+    use std::time::Duration;
+
+    use raiden_avatar::CORE_BONES;
+    use raiden_exercise::ExerciseId;
+    use raiden_motion::BoneRole;
+    use raiden_motion::clip::{MotionClip, MotionKeyframe};
+    use raiden_motion::collection::{
+        ActionCluster, ActionOccurrence, ActivityFilterReport, ActivitySegment, ExerciseCollection,
+        ExerciseFingerprint, RepCandidate, RepQuality, fingerprint_from_clip,
+    };
+    use raiden_motion::geometry::core_index;
+    use raiden_motion_extract::{AccelerationStatus, CollectionStats, VideoMetadata};
+
+    use crate::avatar::pose::{PoseTrack, ProceduralPoseTrack};
+
+    fn procedural_clip(id: ExerciseId, frame_count: usize, fps: f32) -> MotionClip {
+        let cycle_seconds = (frame_count.saturating_sub(1)) as f32 / fps;
+        let track = ProceduralPoseTrack::with_cycle_seconds(id, cycle_seconds);
+        let mut keyframes = Vec::with_capacity(frame_count);
+        for index in 0..frame_count {
+            let elapsed = cycle_seconds * index as f32 / (frame_count - 1).max(1) as f32;
+            let pose = track.sample(elapsed);
+            let mut keyframe = MotionKeyframe::rest();
+            keyframe.hip_drop = pose.hip_drop;
+            for role in CORE_BONES {
+                keyframe.rotations[core_index(role)] = pose.rotation(role);
+            }
+            keyframes.push(keyframe);
+        }
+        MotionClip {
+            schema_version: 1,
+            fps,
+            cycle_seconds,
+            metadata: BTreeMap::from([("generator".to_string(), "raiden-motion".to_string())]),
+            keyframes,
+            kinematic_template: None,
+        }
+    }
+
+    let fps = 30.0_f32;
+    let specs = [
+        (
+            ExerciseId::GobletSquat,
+            "候选动作 1",
+            BoneRole::LeftThigh,
+            [61usize, 67, 55],
+        ),
+        (
+            ExerciseId::BicepsCurl,
+            "候选动作 2",
+            BoneRole::LeftForeArm,
+            [55usize, 61, 49],
+        ),
+        (
+            ExerciseId::LateralRaise,
+            "候选动作 3",
+            BoneRole::LeftUpperArm,
+            [61usize, 67, 55],
+        ),
+    ];
+    let mut clusters = Vec::new();
+    let mut active_segments = Vec::new();
+    let mut segment_index = 0usize;
+    for (cluster_index, (exercise, name, primary_role, frame_counts)) in
+        specs.into_iter().enumerate()
+    {
+        let mut occurrences = Vec::new();
+        for occurrence in 0..3usize {
+            let start = 5.0 + occurrence as f32 * 42.0 + cluster_index as f32 * 12.0;
+            let end = start + 30.0;
+            occurrences.push(ActionOccurrence {
+                segment_index,
+                start_frame: (start * fps) as usize,
+                end_frame: (end * fps) as usize,
+                start_sec: start,
+                end_sec: end,
+                rep_count: 10,
+            });
+            active_segments.push(ActivitySegment {
+                index: segment_index,
+                start_frame: (start * fps) as usize,
+                end_frame: (end * fps) as usize,
+                start_sec: start,
+                end_sec: end,
+                mean_energy: 0.45,
+                rep_count: 10,
+            });
+            segment_index += 1;
+        }
+        let mut best_reps = Vec::new();
+        for (rank, frame_count) in frame_counts.into_iter().enumerate() {
+            let clip = procedural_clip(exercise, frame_count, fps);
+            let quality = 0.94 - 0.05 * rank as f32;
+            let seam = 1.2 + 0.9 * rank as f32;
+            best_reps.push(RepCandidate {
+                rank,
+                segment_index: cluster_index * 3,
+                start_frame: 150 + rank * 60,
+                end_frame: 150 + rank * 60 + frame_count,
+                start_sec: 5.0 + rank as f32 * 42.0,
+                end_sec: 35.0 + rank as f32 * 42.0,
+                cycle_seconds: clip.cycle_seconds,
+                quality: RepQuality {
+                    mean_confidence: 0.95 - 0.01 * rank as f32,
+                    min_confidence: 0.88 - 0.02 * rank as f32,
+                    amplitude_rad: 1.2,
+                    completeness: 0.98,
+                    rhythm: 0.92 - 0.03 * rank as f32,
+                    seam_angle_degrees: seam,
+                    clamp_ratio: 0.0,
+                    quality,
+                },
+                clip,
+            });
+        }
+        let fingerprint =
+            fingerprint_from_clip(&best_reps[0].clip).unwrap_or(ExerciseFingerprint {
+                role_weights: [0.0; 9],
+                curves: [[0.0; 24]; 9],
+            });
+        clusters.push(ActionCluster {
+            index: cluster_index,
+            suggested_name: name.to_string(),
+            fingerprint,
+            primary_role,
+            occurrences,
+            total_reps_estimate: 30,
+            best_reps,
+        });
+    }
+    let collection = ExerciseCollection {
+        clusters,
+        activity_report: ActivityFilterReport {
+            total_frames: (174.0 * fps) as usize,
+            total_seconds: 174.0,
+            active_segments,
+            active_seconds: 90.0,
+            filtered_rest_seconds: 76.0,
+            filtered_low_confidence_seconds: 6.0,
+            filtered_transition_seconds: 2.0,
+            smoothed_energy_p20: 0.02,
+            smoothed_energy_p90: 0.61,
+            energy_threshold: 0.12,
+            candidate_segments_before_dedup: 9,
+            unique_action_count: 3,
+            total_rep_candidates: 30,
+        },
+    };
+    let stats = CollectionStats {
+        metadata: VideoMetadata {
+            width: 1920,
+            height: 1080,
+            duration_sec: 174.0,
+            source_fps: 30.0,
+        },
+        source_start_sec: 0.0,
+        source_end_sec: 174.0,
+        target_fps: fps,
+        extracted_frames: (174.0 * fps) as usize,
+        pose_frames: (174.0 * fps) as usize,
+        missing_frames: 0,
+        average_confidence: 0.93,
+        average_required_confidence: 0.94,
+        elapsed: Duration::from_millis(8400),
+        acceleration: AccelerationStatus::cpu_for_tests(),
+        candidate_segments_before_dedup: 9,
+        unique_action_count: 3,
+        total_rep_candidates: 30,
+        active_seconds: 90.0,
+        filtered_rest_seconds: 76.0,
+        filtered_low_confidence_seconds: 6.0,
+        filtered_transition_seconds: 2.0,
+    };
+    raiden_motion_extract::CollectionOutput { collection, stats }
 }

@@ -22,6 +22,7 @@ use std::time::{Duration, Instant};
 
 use crossbeam_channel::{Receiver, RecvError, Sender, TryRecvError, bounded, select, unbounded};
 use raiden_motion::clip::MotionClip;
+use raiden_motion::collection::{CollectionConfig, ExerciseCollection, analyze_collection};
 use raiden_motion::geometry::rotation_angle_between;
 use raiden_motion::{MotionOptions, Pose3dFrame, Pose3dSequence, build_motion_clip};
 
@@ -39,6 +40,17 @@ pub const DEFAULT_TARGET_FPS: f32 = 30.0;
 /// inference.
 pub const FRAME_QUEUE_CAPACITY: usize = 4;
 
+/// Extraction pipeline mode: one clip or a deduplicated long collection.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ExtractionMode {
+    /// Existing single-action clip flow (single repetition cycle).
+    #[default]
+    SingleClip,
+    /// Long compilation flow: multi-action splitting, dedup clustering and
+    /// best-repetition selection.
+    Collection,
+}
+
 /// Request passed to the background extraction worker.
 #[derive(Debug, Clone)]
 pub struct ExtractionRequest {
@@ -54,6 +66,10 @@ pub struct ExtractionRequest {
     pub model_dir: Option<PathBuf>,
     /// Motion pipeline options (filter/segmentation/solver/metadata).
     pub motion: MotionOptions,
+    /// Single-clip or long-collection pipeline.
+    pub mode: ExtractionMode,
+    /// Long-collection analysis tuning.
+    pub collection: CollectionConfig,
 }
 
 impl ExtractionRequest {
@@ -66,7 +82,19 @@ impl ExtractionRequest {
             target_fps: DEFAULT_TARGET_FPS,
             model_dir: None,
             motion: MotionOptions::default(),
+            mode: ExtractionMode::SingleClip,
+            collection: CollectionConfig::default(),
         }
+    }
+
+    pub fn with_mode(mut self, mode: ExtractionMode) -> Self {
+        self.mode = mode;
+        self
+    }
+
+    pub fn with_collection_config(mut self, collection: CollectionConfig) -> Self {
+        self.collection = collection;
+        self
     }
 
     pub fn with_target_fps(mut self, fps: f32) -> Self {
@@ -174,6 +202,7 @@ pub struct ExtractionProgress {
 pub enum ExtractionEvent {
     Progress(ExtractionProgress),
     Completed(Box<ExtractionOutput>),
+    CollectionCompleted(Box<CollectionOutput>),
     Cancelled,
     Failed(ExtractionError),
 }
@@ -230,6 +259,36 @@ pub struct ExtractionStats {
 pub struct ExtractionOutput {
     pub clip: MotionClip,
     pub stats: ExtractionStats,
+}
+
+/// Diagnostics accompanying a long-collection analysis.
+#[derive(Debug, Clone)]
+pub struct CollectionStats {
+    pub metadata: VideoMetadata,
+    pub source_start_sec: f32,
+    pub source_end_sec: f32,
+    pub target_fps: f32,
+    pub extracted_frames: usize,
+    pub pose_frames: usize,
+    pub missing_frames: usize,
+    pub average_confidence: f32,
+    pub average_required_confidence: f32,
+    pub elapsed: Duration,
+    pub acceleration: AccelerationStatus,
+    pub candidate_segments_before_dedup: usize,
+    pub unique_action_count: usize,
+    pub total_rep_candidates: usize,
+    pub active_seconds: f32,
+    pub filtered_rest_seconds: f32,
+    pub filtered_low_confidence_seconds: f32,
+    pub filtered_transition_seconds: f32,
+}
+
+/// Successful long-collection extraction result.
+#[derive(Debug, Clone)]
+pub struct CollectionOutput {
+    pub collection: ExerciseCollection,
+    pub stats: CollectionStats,
 }
 
 /// Handle to a running background extraction task.
@@ -325,6 +384,9 @@ impl ExtractionTask {
                     WorkerOutcome::Completed(output) => {
                         let _ = worker_events.send(ExtractionEvent::Completed(output));
                     }
+                    WorkerOutcome::CollectionCompleted(output) => {
+                        let _ = worker_events.send(ExtractionEvent::CollectionCompleted(output));
+                    }
                     WorkerOutcome::Cancelled => {
                         let _ = worker_events.send(ExtractionEvent::Cancelled);
                     }
@@ -384,6 +446,7 @@ fn production_estimator(
 
 enum WorkerOutcome {
     Completed(Box<ExtractionOutput>),
+    CollectionCompleted(Box<CollectionOutput>),
     Cancelled,
     Failed(ExtractionError),
 }
@@ -768,7 +831,11 @@ where
         0.0,
         processed_frames,
         total_frames,
-        "滤波、单周期切分、骨骼求解与循环混合",
+        if request.mode == ExtractionMode::Collection {
+            "长合集活动段切分、重复动作聚类去重与最优周期挑选"
+        } else {
+            "滤波、单周期切分、骨骼求解与循环混合"
+        },
         &final_acceleration,
         ThroughputEstimate::default(),
     );
@@ -796,6 +863,65 @@ where
         Ok(sequence) => sequence,
         Err(error) => return WorkerOutcome::Failed(error.into()),
     };
+    if request.mode == ExtractionMode::Collection {
+        let collection = match analyze_collection(&sequence, &request.collection) {
+            Ok(collection) => collection,
+            Err(error) => return WorkerOutcome::Failed(error.into()),
+        };
+        if cancel.is_cancelled() {
+            return WorkerOutcome::Cancelled;
+        }
+        let stats = CollectionStats {
+            metadata,
+            source_start_sec: request.start_sec,
+            source_end_sec: request.end_sec,
+            target_fps: request.target_fps,
+            extracted_frames: processed_frames,
+            pose_frames: sequence.len(),
+            missing_frames,
+            average_confidence: if confidence_count > 0 {
+                (confidence_sum / confidence_count as f64) as f32
+            } else {
+                0.0
+            },
+            average_required_confidence: if required_confidence_count > 0 {
+                (required_confidence_sum / required_confidence_count as f64) as f32
+            } else {
+                0.0
+            },
+            elapsed: start.elapsed(),
+            acceleration: final_acceleration.clone(),
+            candidate_segments_before_dedup: collection
+                .activity_report
+                .candidate_segments_before_dedup,
+            unique_action_count: collection.clusters.len(),
+            total_rep_candidates: collection.activity_report.total_rep_candidates,
+            active_seconds: collection.activity_report.active_seconds,
+            filtered_rest_seconds: collection.activity_report.filtered_rest_seconds,
+            filtered_low_confidence_seconds: collection
+                .activity_report
+                .filtered_low_confidence_seconds,
+            filtered_transition_seconds: collection.activity_report.filtered_transition_seconds,
+        };
+        emit_progress(
+            events,
+            ExtractionStage::Solving,
+            1.0,
+            1.0,
+            processed_frames,
+            total_frames,
+            format!(
+                "长合集解析完成：{} 个动作段，去重后 {} 个唯一动作",
+                stats.candidate_segments_before_dedup, stats.unique_action_count
+            ),
+            &final_acceleration,
+            ThroughputEstimate::default(),
+        );
+        return WorkerOutcome::CollectionCompleted(Box::new(CollectionOutput {
+            collection,
+            stats,
+        }));
+    }
     let result = match build_motion_clip(&sequence, &motion_options) {
         Ok(result) => result,
         Err(error) => return WorkerOutcome::Failed(error.into()),
@@ -922,12 +1048,7 @@ mod tests {
         }
     }
 
-    fn synthetic_curl_pose(index: usize, timestamp: f64, confidence: f32) -> Pose3dFrame {
-        let fps = 30.0_f64;
-        let time = index as f64 / fps;
-        let cycle = 1.5_f64;
-        let phase = (time / cycle * std::f64::consts::TAU).sin() as f32;
-        let bend = 0.15 + 0.9 * (0.5 - 0.5 * phase);
+    fn synthetic_curl_pose_bend(timestamp: f64, bend: f32, confidence: f32) -> Pose3dFrame {
         let mut positions = [Vec3::new(0.0, 1.0, 0.0); 17];
         let set = |positions: &mut [Vec3; 17], joint: usize, value: Vec3| {
             positions[joint] = value;
@@ -982,9 +1103,37 @@ mod tests {
             coco::RIGHT_ANKLE,
             hip_right + Vec3::new(-0.01, -0.84, 0.0),
         );
-        let _ = fps;
-        let confidence_array = [confidence; 17];
-        Pose3dFrame::from_coco17(timestamp, positions, confidence_array)
+        Pose3dFrame::from_coco17(timestamp, positions, [confidence; 17])
+    }
+
+    fn synthetic_curl_pose(index: usize, timestamp: f64, confidence: f32) -> Pose3dFrame {
+        let fps = 30.0_f64;
+        let time = index as f64 / fps;
+        let cycle = 1.5_f64;
+        let phase = (time / cycle * std::f64::consts::TAU).sin() as f32;
+        let bend = 0.15 + 0.9 * (0.5 - 0.5 * phase);
+        let _ = timestamp;
+        synthetic_curl_pose_bend(timestamp, bend, confidence)
+    }
+
+    struct CollectionEstimator;
+
+    impl FrameEstimator for CollectionEstimator {
+        fn estimate(
+            &mut self,
+            frame: &ExtractedFrame,
+        ) -> Result<Option<Pose3dFrame>, ExtractionError> {
+            let time = frame.timestamp_sec;
+            let in_set = (2.0..8.0).contains(&time) || (10.0..16.0).contains(&time);
+            let bend = if in_set {
+                let local = if time < 8.0 { time - 2.0 } else { time - 10.0 };
+                let phase = (local / 3.0).fract() as f32;
+                0.15 + 0.9 * (0.5 - 0.5 * (std::f32::consts::TAU * phase).cos())
+            } else {
+                0.15
+            };
+            Ok(Some(synthetic_curl_pose_bend(time, bend, 0.95)))
+        }
     }
 
     fn mock_reader_for_duration(duration_sec: f64) -> Box<dyn RawVideoReader> {
@@ -1444,5 +1593,50 @@ mod tests {
             "estimator (and its ONNX session) must be dropped before Cancelled"
         );
         task.join();
+    }
+
+    #[test]
+    fn collection_mode_dedups_repeated_sets_and_returns_scored_representative_reps() {
+        let dir = tempfile::tempdir().unwrap();
+        let video = dir.path().join("collection.mp4");
+        std::fs::write(&video, b"not read by mock").unwrap();
+        let request =
+            ExtractionRequest::new(&video, 0.0, 18.0).with_mode(ExtractionMode::Collection);
+        let task = ExtractionTask::spawn_with_factories(
+            request,
+            |_path| Ok(Box::new(mock_reader_for_duration(18.0)) as Box<dyn RawVideoReader>),
+            |_req| Ok(Box::new(CollectionEstimator) as Box<dyn FrameEstimator>),
+        );
+        let mut stages = Vec::new();
+        let terminal = loop {
+            let event = task.recv().expect("worker event");
+            if let ExtractionEvent::Progress(progress) = &event {
+                stages.push(progress.stage);
+            }
+            if event.is_terminal() {
+                break event;
+            }
+        };
+        task.join();
+        assert!(stages.contains(&ExtractionStage::PoseInference));
+        assert!(stages.contains(&ExtractionStage::Solving));
+        let ExtractionEvent::CollectionCompleted(output) = terminal else {
+            panic!("expected collection completion, got {terminal:?}");
+        };
+        assert_eq!(output.stats.candidate_segments_before_dedup, 2);
+        assert_eq!(output.stats.unique_action_count, 1);
+        assert_eq!(output.collection.clusters.len(), 1);
+        let cluster = &output.collection.clusters[0];
+        assert_eq!(cluster.occurrences.len(), 2);
+        assert!(cluster.total_reps_estimate >= 2);
+        assert!(!cluster.best_reps.is_empty());
+        assert!(output.stats.active_seconds > 4.0);
+        assert!(output.stats.filtered_rest_seconds > 2.0);
+        for rep in &cluster.best_reps {
+            rep.clip.validate().expect("valid representative clip");
+            assert!(rep.quality.quality.is_finite());
+            assert!((0.0..=1.0).contains(&rep.quality.quality));
+            assert!(rep.quality.seam_angle_degrees.is_finite());
+        }
     }
 }

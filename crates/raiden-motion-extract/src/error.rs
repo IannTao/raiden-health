@@ -187,6 +187,14 @@ impl ExtractionError {
                 MotionError::OcclusionTooLong { .. } => {
                     "某段时间关键点被遮挡过久；请避开换动作、擦汗或走出画面的部分。".to_string()
                 }
+                MotionError::CollectionLowConfidence { .. } => {
+                    "请确认人物全身入镜、光线充足且没有被长时间遮挡，再重新解析长合集。"
+                        .to_string()
+                }
+                MotionError::CollectionNoActiveSegments { .. } => {
+                    "请确认视频中包含清晰的重复动作片段；如果只是站立讲解或休息，可以换一段视频。"
+                        .to_string()
+                }
                 _ => "请尝试换一段动作更完整、更稳定的视频片段。".to_string(),
             },
             Self::WorkerPanicked(_) => "请重试；如仍失败请重启应用后再试。".to_string(),
