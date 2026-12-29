@@ -14,7 +14,7 @@ use crate::geometry::{
     CHEST_TO_NECK, CHEST_TO_SHOULDER_CENTER, CORE_BONE_COUNT, HIP_HALF_WIDTH, HIPS_TO_SPINE,
     LEG_LENGTH, NECK_TO_HEAD, SHIN_LENGTH, SHOULDER_HALF_WIDTH, SHOULDER_WIDTH, SPINE_TO_CHEST,
     THIGH_LENGTH, absolute_rotations, core_index, is_valid_rotation, local_from_absolute,
-    rotation_between, sanitize_normalize,
+    rotation_angle_between, rotation_between, sanitize_normalize, slerp,
 };
 use crate::pose3d::{Pose3dFrame, coco};
 
@@ -22,6 +22,36 @@ const DOWN: Vec3 = Vec3::NEG_Y;
 const UP: Vec3 = Vec3::Y;
 const FORWARD: Vec3 = Vec3::Z;
 const SAGITTAL_AXIS: Vec3 = Vec3::X;
+
+/// Minimum confidence for face landmarks to contribute to the head frame.
+const HEAD_LANDMARK_CONFIDENCE: f32 = 0.30;
+/// Neutral direction from the ear midpoint to the eye midpoint in head-local
+/// coordinates (`+Y` up, `+Z` forward). Only the pitch is used to calibrate the
+/// rest forward bias of the landmark triangle.
+const NEUTRAL_EAR_TO_EYE: Vec3 = Vec3::new(0.0, 0.030, 0.087);
+/// Neutral direction from the ear midpoint to the nose in head-local
+/// coordinates. RTMW3D places the nose in front of the face, so this rest
+/// pitch must be removed before deriving head flexion.
+const NEUTRAL_EAR_TO_NOSE: Vec3 = Vec3::new(0.0, -0.013, 0.119);
+/// Plausible ear span relative to the observed shoulder width.
+const MIN_EAR_SPAN_RATIO: f32 = 0.12;
+const MAX_EAR_SPAN_RATIO: f32 = 0.75;
+/// Plausible eye span relative to the observed shoulder width.
+const MIN_EYE_SPAN_RATIO: f32 = 0.10;
+const MAX_EYE_SPAN_RATIO: f32 = 0.32;
+/// Minimum ear-midpoint-to-face distance relative to the shoulder width.
+const MIN_EAR_TO_FACE_RATIO: f32 = 0.08;
+/// Eye- and nose-derived head rotations must agree within this angle.
+const FACE_CANDIDATE_AGREEMENT_RAD: f32 = 30.0 * std::f32::consts::PI / 180.0;
+/// Hard sanity bounds for a landmark-derived rotation. Violations imply noisy
+/// or implausible face geometry and fall back to a neutral head posture instead
+/// of forcing the head sideways/upside-down.
+const HEAD_SANITY_PITCH_RAD: f32 = 85.0 * std::f32::consts::PI / 180.0;
+const HEAD_SANITY_YAW_RAD: f32 = 120.0 * std::f32::consts::PI / 180.0;
+const HEAD_SANITY_ROLL_RAD: f32 = 75.0 * std::f32::consts::PI / 180.0;
+/// Maximum head rotation change per frame (~20 degrees) so a sudden facial
+/// occlusion or nose depth spike cannot snap the head down in one frame.
+const MAX_HEAD_STEP_RAD: f32 = 20.0 * std::f32::consts::PI / 180.0;
 
 /// One keyframe's solved canonical pose and root motion.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -43,6 +73,16 @@ pub struct SolverConfig {
     pub max_elbow_bend_rad: f32,
     /// Maximum knee flexion in radians (about 150 degrees).
     pub max_knee_bend_rad: f32,
+    /// Maximum total head/neck pitch relative to the chest in radians, applied
+    /// symmetrically to forward flexion and backward extension (~37 degrees).
+    pub max_head_pitch_rad: f32,
+    /// Maximum total head/neck yaw relative to the chest in radians (~60°).
+    pub max_head_yaw_rad: f32,
+    /// Maximum total head/neck roll relative to the chest in radians (~30°).
+    pub max_head_roll_rad: f32,
+    /// Fraction of the head-relative rotation carried by the neck; the rest is
+    /// carried by the head bone itself (~38% neck, ~62% head).
+    pub neck_rotation_share: f32,
     /// Whether to derive `hip_drop` from the lowest foot joint each frame.
     pub foot_grounding: bool,
 }
@@ -52,6 +92,10 @@ impl Default for SolverConfig {
         Self {
             max_elbow_bend_rad: 2.62,
             max_knee_bend_rad: 2.62,
+            max_head_pitch_rad: 0.65,
+            max_head_yaw_rad: 1.05,
+            max_head_roll_rad: 0.52,
+            neck_rotation_share: 0.38,
             foot_grounding: true,
         }
     }
@@ -64,6 +108,12 @@ pub struct SolverReport {
     pub clamped_elbows: usize,
     /// Number of knee joints clamped against hyperextension/over-bending.
     pub clamped_knees: usize,
+    /// Number of frames where the head/neck orientation was clamped to
+    /// anatomical pitch/yaw/roll limits.
+    pub clamped_heads: usize,
+    /// Number of frames where face landmarks were missing, low-confidence or
+    /// implausible and the head fell back to a neutral/conservative estimate.
+    pub head_fallback_frames: usize,
     /// Frames without optional toe keypoints (foot pitch defaulted to grounded).
     pub frames_without_toes: usize,
 }
@@ -79,6 +129,12 @@ pub struct SolvedSequence {
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct BodyPoints {
     pub head: Vec3,
+    pub left_eye: Vec3,
+    pub right_eye: Vec3,
+    pub left_ear: Vec3,
+    pub right_ear: Vec3,
+    /// Confidences for `[nose, left_eye, right_eye, left_ear, right_ear]`.
+    pub face_confidences: [f32; 5],
     pub left_shoulder: Vec3,
     pub right_shoulder: Vec3,
     pub left_elbow: Vec3,
@@ -137,6 +193,17 @@ pub(crate) fn extract_body_points(
         .filter(|toes| toes[0].is_finite() && toes[1].is_finite());
     Ok(BodyPoints {
         head: frame.positions[coco::NOSE],
+        left_eye: frame.positions[coco::LEFT_EYE],
+        right_eye: frame.positions[coco::RIGHT_EYE],
+        left_ear: frame.positions[coco::LEFT_EAR],
+        right_ear: frame.positions[coco::RIGHT_EAR],
+        face_confidences: [
+            frame.confidences[coco::NOSE],
+            frame.confidences[coco::LEFT_EYE],
+            frame.confidences[coco::RIGHT_EYE],
+            frame.confidences[coco::LEFT_EAR],
+            frame.confidences[coco::RIGHT_EAR],
+        ],
         left_shoulder: frame.positions[coco::LEFT_SHOULDER],
         right_shoulder: frame.positions[coco::RIGHT_SHOULDER],
         left_elbow: frame.positions[coco::LEFT_ELBOW],
@@ -200,12 +267,293 @@ fn clamp_hinge(local: Quat, kind: HingeKind, max_bend: f32) -> (Quat, bool) {
     (sanitize_normalize(delta * local), true)
 }
 
+/// Decomposes a head-relative rotation into yaw (`Y`) * pitch (`X`) * roll
+/// (`Z`) Euler angles. Positive pitch bows the head forward/down, positive yaw
+/// turns the face toward the subject's left and positive roll tilts the head's
+/// left ear upward.
+fn head_euler_yxz(rotation: Quat) -> (f32, f32, f32) {
+    let rotation = sanitize_normalize(rotation);
+    let x_axis = rotation * Vec3::X;
+    let y_axis = rotation * Vec3::Y;
+    let z_axis = rotation * Vec3::Z;
+    let pitch = (-z_axis.y).clamp(-1.0, 1.0).asin();
+    let roll = x_axis.y.atan2(y_axis.y);
+    let yaw = z_axis.x.atan2(z_axis.z);
+    (pitch, yaw, roll)
+}
+
+fn compose_head_yxz(pitch: f32, yaw: f32, roll: f32) -> Quat {
+    sanitize_normalize(
+        Quat::from_rotation_y(yaw) * Quat::from_rotation_x(pitch) * Quat::from_rotation_z(roll),
+    )
+}
+
+fn head_is_plausible(rotation: Quat) -> bool {
+    if !rotation.is_finite() {
+        return false;
+    }
+    let (pitch, yaw, roll) = head_euler_yxz(rotation);
+    pitch.is_finite()
+        && yaw.is_finite()
+        && roll.is_finite()
+        && pitch.abs() <= HEAD_SANITY_PITCH_RAD
+        && yaw.abs() <= HEAD_SANITY_YAW_RAD
+        && roll.abs() <= HEAD_SANITY_ROLL_RAD
+}
+
+/// Whether face detail landmarks collapsed onto the single head point, as in
+/// Human3.6M conversion or synthetic head-point fixtures. In that layout the
+/// head point is the head-bone tip along `+Y` rather than a forward-biased
+/// nose, so the conservative nose-vector estimate is appropriate.
+fn face_is_placeholder(points: &BodyPoints) -> bool {
+    let [
+        nose_conf,
+        left_eye_conf,
+        right_eye_conf,
+        left_ear_conf,
+        right_ear_conf,
+    ] = points.face_confidences;
+    if !nose_conf.is_finite()
+        || !left_eye_conf.is_finite()
+        || !right_eye_conf.is_finite()
+        || !left_ear_conf.is_finite()
+        || !right_ear_conf.is_finite()
+        || nose_conf < HEAD_LANDMARK_CONFIDENCE
+        || left_eye_conf < HEAD_LANDMARK_CONFIDENCE
+        || right_eye_conf < HEAD_LANDMARK_CONFIDENCE
+        || left_ear_conf < HEAD_LANDMARK_CONFIDENCE
+        || right_ear_conf < HEAD_LANDMARK_CONFIDENCE
+    {
+        return false;
+    }
+    let all_positions = [
+        points.head,
+        points.left_eye,
+        points.right_eye,
+        points.left_ear,
+        points.right_ear,
+    ];
+    if !all_positions.iter().all(|point| point.is_finite()) {
+        return false;
+    }
+    let shoulder_span = (points.left_shoulder - points.right_shoulder).length();
+    let tolerance = (shoulder_span * 0.03).max(1e-4);
+    (points.left_eye - points.right_eye).length() <= tolerance
+        && (points.left_ear - points.right_ear).length() <= tolerance
+}
+
+/// Estimates a head rotation relative to the chest from the ear line and the
+/// ear-midpoint-to-eye/nose vector, removing the neutral forward bias of the
+/// landmark triangle. Returns `None` when the landmarks are missing,
+/// low-confidence, implausible or self-degenerate.
+fn face_head_candidate(
+    points: &BodyPoints,
+    abs_chest: Quat,
+    shoulder_width: f32,
+    use_eyes: bool,
+) -> Option<Quat> {
+    let [
+        nose_conf,
+        left_eye_conf,
+        right_eye_conf,
+        left_ear_conf,
+        right_ear_conf,
+    ] = points.face_confidences;
+    if left_ear_conf < HEAD_LANDMARK_CONFIDENCE
+        || right_ear_conf < HEAD_LANDMARK_CONFIDENCE
+        || !left_ear_conf.is_finite()
+        || !right_ear_conf.is_finite()
+        || !points.left_ear.is_finite()
+        || !points.right_ear.is_finite()
+    {
+        return None;
+    }
+    let scale = shoulder_width.max(SHOULDER_WIDTH * 0.25);
+    let ear_world = points.left_ear - points.right_ear;
+    let ear_span = ear_world.length();
+    if !ear_span.is_finite()
+        || ear_span < MIN_EAR_SPAN_RATIO * scale
+        || ear_span > MAX_EAR_SPAN_RATIO * scale
+    {
+        return None;
+    }
+    let chest_inv = sanitize_normalize(abs_chest).conjugate();
+    let ear_local = chest_inv * ear_world;
+    if !ear_local.is_finite() || ear_local.length_squared() < 1e-10 {
+        return None;
+    }
+    let x_axis = ear_local.normalize();
+    let ear_mid = (points.left_ear + points.right_ear) * 0.5;
+    let (face_world, rest_direction) = if use_eyes {
+        if left_eye_conf < HEAD_LANDMARK_CONFIDENCE
+            || right_eye_conf < HEAD_LANDMARK_CONFIDENCE
+            || !left_eye_conf.is_finite()
+            || !right_eye_conf.is_finite()
+            || !points.left_eye.is_finite()
+            || !points.right_eye.is_finite()
+        {
+            return None;
+        }
+        let eye_span = (points.left_eye - points.right_eye).length();
+        if !eye_span.is_finite()
+            || eye_span < MIN_EYE_SPAN_RATIO * scale
+            || eye_span > MAX_EYE_SPAN_RATIO * scale
+        {
+            return None;
+        }
+        (
+            (points.left_eye + points.right_eye) * 0.5 - ear_mid,
+            NEUTRAL_EAR_TO_EYE,
+        )
+    } else {
+        if nose_conf < HEAD_LANDMARK_CONFIDENCE
+            || !nose_conf.is_finite()
+            || !points.head.is_finite()
+        {
+            return None;
+        }
+        (points.head - ear_mid, NEUTRAL_EAR_TO_NOSE)
+    };
+    let face_local = chest_inv * face_world;
+    if !face_local.is_finite() {
+        return None;
+    }
+    let face_local = face_local - x_axis * face_local.dot(x_axis);
+    if face_local.length() < MIN_EAR_TO_FACE_RATIO * scale {
+        return None;
+    }
+    let forward = face_local.normalize();
+    let up = forward.cross(x_axis);
+    if !up.is_finite() || up.length_squared() < 1e-10 {
+        return None;
+    }
+    let up = up.normalize();
+    let basis = Mat3::from_cols(x_axis, up, forward);
+    let observed = Quat::from_mat3(&basis);
+    let rest_pitch = rest_direction.y.atan2(rest_direction.z);
+    Some(sanitize_normalize(
+        observed * Quat::from_rotation_x(rest_pitch),
+    ))
+}
+
+fn clamp_head_rotation(rotation: Quat, config: &SolverConfig) -> (Quat, bool) {
+    let (mut pitch, mut yaw, mut roll) = head_euler_yxz(rotation);
+    if !pitch.is_finite() || !yaw.is_finite() || !roll.is_finite() {
+        return (Quat::IDENTITY, true);
+    }
+    let max_pitch = if config.max_head_pitch_rad.is_finite() {
+        config.max_head_pitch_rad.abs()
+    } else {
+        0.0
+    };
+    let max_yaw = if config.max_head_yaw_rad.is_finite() {
+        config.max_head_yaw_rad.abs()
+    } else {
+        0.0
+    };
+    let max_roll = if config.max_head_roll_rad.is_finite() {
+        config.max_head_roll_rad.abs()
+    } else {
+        0.0
+    };
+    let mut clamped = false;
+    for (value, limit) in [
+        (&mut pitch, max_pitch),
+        (&mut yaw, max_yaw),
+        (&mut roll, max_roll),
+    ] {
+        if *value > limit {
+            *value = limit;
+            clamped = true;
+        } else if *value < -limit {
+            *value = -limit;
+            clamped = true;
+        }
+    }
+    if clamped {
+        (compose_head_yxz(pitch, yaw, roll), true)
+    } else {
+        (sanitize_normalize(rotation), false)
+    }
+}
+
+fn estimate_head_relative(
+    points: &BodyPoints,
+    abs_chest: Quat,
+    head_origin: Vec3,
+    shoulder_width: f32,
+    config: &SolverConfig,
+) -> (Quat, bool, bool) {
+    let mut fallback = false;
+    let raw = if face_is_placeholder(points) {
+        let chest_inv = sanitize_normalize(abs_chest).conjugate();
+        let head_vector = chest_inv * (points.head - head_origin);
+        if head_vector.is_finite() && head_vector.length() > 1e-4 {
+            let candidate = rotation_between(UP, head_vector, SAGITTAL_AXIS);
+            head_is_plausible(candidate).then_some(candidate)
+        } else {
+            None
+        }
+    } else {
+        let eyes = face_head_candidate(points, abs_chest, shoulder_width, true)
+            .filter(|rotation| head_is_plausible(*rotation));
+        let nose = face_head_candidate(points, abs_chest, shoulder_width, false)
+            .filter(|rotation| head_is_plausible(*rotation));
+        match (eyes, nose) {
+            (Some(eye), Some(nose)) => {
+                if rotation_angle_between(eye, nose) <= FACE_CANDIDATE_AGREEMENT_RAD {
+                    Some(slerp(eye, nose, 0.5))
+                } else {
+                    // Eye/nose depth noise disagreed strongly; trust neither
+                    // and fall back to the neutral posture below.
+                    None
+                }
+            }
+            (Some(eye), None) => Some(eye),
+            (None, Some(nose)) => Some(nose),
+            (None, None) => None,
+        }
+    };
+    let raw = match raw {
+        Some(rotation) => rotation,
+        None => {
+            fallback = true;
+            Quat::IDENTITY
+        }
+    };
+    let (clamped, did_clamp) = clamp_head_rotation(raw, config);
+    (clamped, did_clamp, fallback)
+}
+
+fn limit_head_step(previous: Option<Quat>, candidate: Quat) -> Quat {
+    let candidate = sanitize_normalize(candidate);
+    let Some(previous) = previous else {
+        return candidate;
+    };
+    let previous = sanitize_normalize(previous);
+    let angle = rotation_angle_between(previous, candidate);
+    if !angle.is_finite() || angle <= MAX_HEAD_STEP_RAD {
+        candidate
+    } else {
+        slerp(previous, candidate, MAX_HEAD_STEP_RAD / angle)
+    }
+}
+
+#[derive(Debug, Clone, Copy, Default)]
+struct FrameSolverFlags {
+    clamped_elbow: bool,
+    clamped_knee: bool,
+    clamped_head: bool,
+    head_fallback: bool,
+}
+
 fn solve_one_frame(
     points: &BodyPoints,
     frame_index: usize,
     config: &SolverConfig,
     root_xz: [f32; 2],
-) -> Result<(SolvedPose, bool, bool), MotionError> {
+    previous_head: &mut Option<Quat>,
+) -> Result<(SolvedPose, FrameSolverFlags), MotionError> {
     let degenerate = |reason: &str| MotionError::DegenerateSkeleton {
         frame: frame_index,
         reason: reason.to_string(),
@@ -258,18 +606,27 @@ fn solve_one_frame(
     let abs_spine = sanitize_normalize(abs_hips * local_spine);
     let abs_chest = sanitize_normalize(abs_spine * local_chest);
 
-    // Head: estimate the head origin from the corrected shoulder centre using
-    // the canonical chain, then recover head orientation from the nose vector.
+    // Head: prefer a head-relative orientation built from the ear line and
+    // ear-midpoint-to-eye/nose vector (removing the neutral forward bias);
+    // missing/noisy face landmarks fall back to a neutral or conservative
+    // estimate instead of letting a forward-biased nose point bow the head.
+    // The resulting rotation is anatomically clamped, rate-limited across
+    // frames, then split between Neck and Head.
     let shoulder_to_head_origin = CHEST_TO_NECK + NECK_TO_HEAD - CHEST_TO_SHOULDER_CENTER;
     let head_origin =
         corrected_shoulder_center + abs_chest * Vec3::new(0.0, shoulder_to_head_origin, 0.0);
-    let head_vector = points.head - head_origin;
-    let head_absolute = if head_vector.length() < 1e-4 {
-        abs_chest
+    let (head_relative, clamped_head, head_fallback) =
+        estimate_head_relative(points, abs_chest, head_origin, shoulder_width, config);
+    let head_relative = limit_head_step(*previous_head, head_relative);
+    *previous_head = Some(head_relative);
+    let neck_share = if config.neck_rotation_share.is_finite() {
+        config.neck_rotation_share.clamp(0.0, 1.0)
     } else {
-        rotation_between(UP, head_vector, SAGITTAL_AXIS)
+        0.0
     };
-    let abs_neck = abs_chest;
+    let head_relative_neck = slerp(Quat::IDENTITY, head_relative, neck_share);
+    let abs_neck = sanitize_normalize(abs_chest * head_relative_neck);
+    let head_absolute = sanitize_normalize(abs_chest * head_relative);
 
     // Limbs: absolute orientation from segment directions. When the optional
     // clavicle bones are elevated (detected from the narrowed shoulder line),
@@ -361,21 +718,24 @@ fn solve_one_frame(
     assign(BoneRole::RightFoot, abs_right_foot);
 
     let mut local = local_from_absolute(&absolute);
-    let mut clamped_elbow = false;
-    let mut clamped_knee = false;
+    let mut flags = FrameSolverFlags {
+        clamped_head,
+        head_fallback,
+        ..FrameSolverFlags::default()
+    };
     for role in [BoneRole::LeftForeArm, BoneRole::RightForeArm] {
         let index = core_index(role);
         let (rotation, clamped) =
             clamp_hinge(local[index], HingeKind::Elbow, config.max_elbow_bend_rad);
         local[index] = rotation;
-        clamped_elbow |= clamped;
+        flags.clamped_elbow |= clamped;
     }
     for role in [BoneRole::LeftShin, BoneRole::RightShin] {
         let index = core_index(role);
         let (rotation, clamped) =
             clamp_hinge(local[index], HingeKind::Knee, config.max_knee_bend_rad);
         local[index] = rotation;
-        clamped_knee |= clamped;
+        flags.clamped_knee |= clamped;
     }
 
     for role in CORE_BONES {
@@ -415,8 +775,7 @@ fn solve_one_frame(
             hip_drop,
             root_xz,
         },
-        clamped_elbow,
-        clamped_knee,
+        flags,
     ))
 }
 
@@ -467,15 +826,22 @@ pub fn solve_sequence(
     let origin = body_points[0].hip_center();
     let mut poses = Vec::with_capacity(frames.len());
     let mut report = SolverReport::default();
+    let mut previous_head: Option<Quat> = None;
     for (index, points) in body_points.iter().enumerate() {
         let hip_center = points.hip_center();
         let root_xz = [hip_center.x - origin.x, hip_center.z - origin.z];
-        let (pose, clamped_elbow, clamped_knee) = solve_one_frame(points, index, config, root_xz)?;
-        if clamped_elbow {
+        let (pose, flags) = solve_one_frame(points, index, config, root_xz, &mut previous_head)?;
+        if flags.clamped_elbow {
             report.clamped_elbows += 1;
         }
-        if clamped_knee {
+        if flags.clamped_knee {
             report.clamped_knees += 1;
+        }
+        if flags.clamped_head {
+            report.clamped_heads += 1;
+        }
+        if flags.head_fallback {
+            report.head_fallback_frames += 1;
         }
         if points.left_toe.is_none() || points.right_toe.is_none() {
             report.frames_without_toes += 1;
