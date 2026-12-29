@@ -13,8 +13,11 @@ use bevy::ecs::system::SystemState;
 use bevy::prelude::*;
 use raiden_avatar::{BoneRole, SkeletonProfile};
 use raiden_exercise::ExerciseId;
+use raiden_motion::clip::{MotionClip, MotionKeyframe};
 
-use crate::avatar::pose::ProceduralPoseTrack;
+use crate::avatar::pose::{
+    CanonicalPose, ClipPoseTrack, PoseTrack, ProceduralPoseTrack, canonical_parent,
+};
 use crate::avatar::rig::AvatarRig;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -842,5 +845,453 @@ fn symmetric_actions_mirror_left_and_right_and_stay_numeric() {
                 );
             }
         }
+    }
+}
+
+const FANNED_THUMB_SPREAD_DEG: f32 = 42.8;
+const FANNED_INDEX_MIDDLE_DEG: f32 = 11.8;
+const FANNED_MIDDLE_PINKY_DEG: f32 = 25.9;
+
+fn finger_child_role(role: BoneRole) -> BoneRole {
+    let index = BoneRole::ALL
+        .iter()
+        .position(|candidate| *candidate == role)
+        .expect("finger role exists");
+    BoneRole::ALL[index + 1]
+}
+
+fn finger_segment_index(role: BoneRole) -> usize {
+    let base = if role.is_left_finger() {
+        BoneRole::LeftThumb1 as usize
+    } else {
+        BoneRole::RightThumb1 as usize
+    };
+    (role as usize - base) % 3
+}
+
+fn finger_bone_direction(poses: &Poses, role: BoneRole) -> Vec3 {
+    match finger_segment_index(role) {
+        0 | 1 => fanned_finger_direction(poses, role),
+        _ => {
+            let index = BoneRole::ALL
+                .iter()
+                .position(|candidate| *candidate == role)
+                .expect("finger role exists");
+            let parent = BoneRole::ALL[index - 1];
+            poses.direction(parent, role).normalize()
+        }
+    }
+}
+
+fn quat_angle(rotation: Quat) -> f32 {
+    let w = rotation.normalize().w.abs().min(1.0);
+    2.0 * w.acos()
+}
+
+fn vec_angle_degrees(a: Vec3, b: Vec3) -> f32 {
+    a.normalize()
+        .dot(b.normalize())
+        .clamp(-1.0, 1.0)
+        .acos()
+        .to_degrees()
+}
+
+fn rotate_about_z(vector: Vec3, degrees: f32) -> Vec3 {
+    Quat::from_rotation_z(degrees.to_radians()) * vector
+}
+
+/// MMD-style A-pose skeleton with all 30 finger phalanges fanned in the palm
+/// plane: index-middle 11.8°, middle-pinky 25.9° and thumb-index 42.8°.
+struct FannedHandFixture {
+    world: World,
+    roles: BTreeMap<BoneRole, Entity>,
+    rig: AvatarRig,
+}
+
+impl FannedHandFixture {
+    fn new() -> Self {
+        let mut skeleton = SkeletonProfile::default();
+        let mut role_names = BTreeMap::new();
+        for role in BoneRole::ALL {
+            if role.is_core() || role.is_finger() {
+                let name = format!("{role:?}");
+                skeleton.insert(role, name.clone());
+                role_names.insert(role, name);
+            }
+        }
+
+        let inv_sqrt_two = std::f32::consts::FRAC_1_SQRT_2;
+        let left_arm_dir = Vec3::new(inv_sqrt_two, -inv_sqrt_two, 0.0);
+        let right_arm_dir = Vec3::new(-inv_sqrt_two, -inv_sqrt_two, 0.0);
+
+        let mut positions: BTreeMap<BoneRole, Vec3> = BTreeMap::new();
+        positions.insert(BoneRole::Hips, Vec3::new(0.0, 1.0, 0.0));
+        positions.insert(BoneRole::Spine, Vec3::new(0.0, 1.11, 0.0));
+        positions.insert(BoneRole::Chest, Vec3::new(0.0, 1.45, 0.0));
+        positions.insert(BoneRole::Neck, Vec3::new(0.0, 1.68, 0.0));
+        positions.insert(BoneRole::Head, Vec3::new(0.0, 1.76, 0.0));
+
+        for (left, arm_dir, x_sign) in [(true, left_arm_dir, 1.0), (false, right_arm_dir, -1.0)] {
+            let upper_role = if left {
+                BoneRole::LeftUpperArm
+            } else {
+                BoneRole::RightUpperArm
+            };
+            let fore_role = if left {
+                BoneRole::LeftForeArm
+            } else {
+                BoneRole::RightForeArm
+            };
+            let hand_role = if left {
+                BoneRole::LeftHand
+            } else {
+                BoneRole::RightHand
+            };
+            let shoulder = Vec3::new(x_sign * 0.22, 1.62, 0.0);
+            let elbow = shoulder + arm_dir * 0.28;
+            let wrist = elbow + arm_dir * 0.26;
+            positions.insert(upper_role, shoulder);
+            positions.insert(fore_role, elbow);
+            positions.insert(hand_role, wrist);
+
+            let radial = Vec3::Z.cross(arm_dir);
+            let fan_sign = if left { 1.0 } else { -1.0 };
+            let fingers: [(u8, f32, f32, f32, f32); 5] = [
+                // (thumb start offset, root lateral, fan deg from middle, seg1, seg2)
+                (
+                    0,
+                    0.036,
+                    FANNED_INDEX_MIDDLE_DEG + FANNED_THUMB_SPREAD_DEG,
+                    0.018,
+                    0.018,
+                ),
+                (1, 0.018, FANNED_INDEX_MIDDLE_DEG, 0.030, 0.030),
+                (2, 0.0, 0.0, 0.034, 0.034),
+                (3, -0.010, -13.0, 0.030, 0.030),
+                (4, -0.024, -FANNED_MIDDLE_PINKY_DEG, 0.022, 0.022),
+            ];
+            let base = if left {
+                BoneRole::LeftThumb1 as u8
+            } else {
+                BoneRole::RightThumb1 as u8
+            };
+            for (finger, lateral, fan_deg, seg1, seg2) in fingers {
+                let direction = rotate_about_z(arm_dir, fan_sign * fan_deg);
+                let root = wrist + arm_dir * 0.02 + radial * lateral;
+                let first = BoneRole::ALL[(base + finger * 3) as usize];
+                let second = BoneRole::ALL[(base + finger * 3 + 1) as usize];
+                let third = BoneRole::ALL[(base + finger * 3 + 2) as usize];
+                positions.insert(first, root);
+                positions.insert(second, root + direction * seg1);
+                positions.insert(third, root + direction * (seg1 + seg2));
+            }
+        }
+
+        for (left, x_sign) in [(true, 1.0), (false, -1.0)] {
+            let (thigh, shin, foot) = if left {
+                (BoneRole::LeftThigh, BoneRole::LeftShin, BoneRole::LeftFoot)
+            } else {
+                (
+                    BoneRole::RightThigh,
+                    BoneRole::RightShin,
+                    BoneRole::RightFoot,
+                )
+            };
+            positions.insert(thigh, Vec3::new(x_sign * 0.11, 0.94, 0.0));
+            positions.insert(shin, Vec3::new(x_sign * 0.11, 0.52, 0.0));
+            positions.insert(foot, Vec3::new(x_sign * 0.11, 0.12, 0.0));
+        }
+
+        let mut world = World::new();
+        let root = world
+            .spawn((Name::new("Armature"), Transform::default()))
+            .id();
+        let mut roles = BTreeMap::new();
+        for role in BoneRole::ALL {
+            let Some(position) = positions.get(&role).copied() else {
+                continue;
+            };
+            let mut parent_role = canonical_parent(role);
+            while let Some(candidate) = parent_role {
+                if positions.contains_key(&candidate) {
+                    break;
+                }
+                parent_role = canonical_parent(candidate);
+            }
+            let parent_entity = parent_role
+                .and_then(|parent_role| roles.get(&parent_role).copied())
+                .unwrap_or(root);
+            let parent_position = parent_role
+                .and_then(|parent_role| positions.get(&parent_role).copied())
+                .unwrap_or(Vec3::ZERO);
+            let name = role_names[&role].clone();
+            let entity = world
+                .spawn((
+                    Name::new(name),
+                    Transform {
+                        translation: position - parent_position,
+                        rotation: Quat::IDENTITY,
+                        scale: Vec3::ONE,
+                    },
+                    ChildOf(parent_entity),
+                ))
+                .id();
+            roles.insert(role, entity);
+        }
+
+        let mut rig = AvatarRig::default();
+        {
+            let mut bind_state = SystemState::<
+                Query<(Entity, Option<&Name>, &Transform, Option<&ChildOf>)>,
+            >::new(&mut world);
+            let query = bind_state.get(&world).expect("bind query");
+            assert_eq!(rig.bind(&skeleton, &[], &query), 47);
+            assert!(rig.is_complete());
+        }
+        Self { world, roles, rig }
+    }
+
+    fn animate(&mut self, track: &dyn PoseTrack) {
+        let mut state = SystemState::<Query<&mut Transform>>::new(&mut self.world);
+        let mut transforms = state.get_mut(&mut self.world).expect("transform query");
+        self.rig
+            .animate_track(track, 0.0, 1.0 / 60.0, false, &mut transforms);
+    }
+
+    fn poses(&mut self) -> Poses {
+        read_world_poses(&mut self.world, &self.roles)
+    }
+
+    fn local_rotations(&mut self) -> BTreeMap<BoneRole, Quat> {
+        let mut state = SystemState::<Query<&Transform>>::new(&mut self.world);
+        let query = state.get(&self.world).expect("transform query");
+        self.roles
+            .iter()
+            .filter_map(|(&role, &entity)| {
+                query
+                    .get(entity)
+                    .ok()
+                    .map(|transform| (role, transform.rotation))
+            })
+            .collect()
+    }
+}
+
+struct GripPoseTrack {
+    left: f32,
+    right: f32,
+}
+
+impl PoseTrack for GripPoseTrack {
+    fn sample(&self, _elapsed: f32) -> CanonicalPose {
+        let mut pose = CanonicalPose::rest();
+        pose.set_grips(self.left, self.right);
+        pose
+    }
+}
+
+fn fanned_finger_direction(poses: &Poses, finger_role: BoneRole) -> Vec3 {
+    poses
+        .direction(finger_role, finger_child_role(finger_role))
+        .normalize()
+}
+
+fn fanned_palm_normal(poses: &Poses, left: bool) -> Vec3 {
+    let (hand, index, middle, pinky) = if left {
+        (
+            BoneRole::LeftHand,
+            BoneRole::LeftIndex1,
+            BoneRole::LeftMiddle1,
+            BoneRole::LeftPinky1,
+        )
+    } else {
+        (
+            BoneRole::RightHand,
+            BoneRole::RightIndex1,
+            BoneRole::RightMiddle1,
+            BoneRole::RightPinky1,
+        )
+    };
+    let distal = poses.point(middle) - poses.point(hand);
+    let radial = poses.point(index) - poses.point(pinky);
+    let normal = distal.cross(radial).normalize();
+    if left { normal } else { -normal }
+}
+
+#[test]
+fn mmd_fanned_hands_preserve_rest_spread_and_avoid_wrist_twist() {
+    let mut fixture = FannedHandFixture::new();
+    let rest_poses = fixture.poses();
+
+    for left in [true, false] {
+        let (index_role, middle_role, pinky_role, thumb_role, fore_role, hand_role) = if left {
+            (
+                BoneRole::LeftIndex1,
+                BoneRole::LeftMiddle1,
+                BoneRole::LeftPinky1,
+                BoneRole::LeftThumb1,
+                BoneRole::LeftForeArm,
+                BoneRole::LeftHand,
+            )
+        } else {
+            (
+                BoneRole::RightIndex1,
+                BoneRole::RightMiddle1,
+                BoneRole::RightPinky1,
+                BoneRole::RightThumb1,
+                BoneRole::RightForeArm,
+                BoneRole::RightHand,
+            )
+        };
+        let rest_index = fanned_finger_direction(&rest_poses, index_role);
+        let rest_middle = fanned_finger_direction(&rest_poses, middle_role);
+        let rest_pinky = fanned_finger_direction(&rest_poses, pinky_role);
+        let rest_thumb = fanned_finger_direction(&rest_poses, thumb_role);
+        assert!((vec_angle_degrees(rest_index, rest_middle) - FANNED_INDEX_MIDDLE_DEG).abs() < 1.0);
+        assert!((vec_angle_degrees(rest_middle, rest_pinky) - FANNED_MIDDLE_PINKY_DEG).abs() < 1.0);
+        assert!((vec_angle_degrees(rest_thumb, rest_index) - FANNED_THUMB_SPREAD_DEG).abs() < 1.0);
+
+        let rest_angle = |a: Vec3, b: Vec3| vec_angle_degrees(a, b);
+        let rest_index_middle = rest_angle(rest_index, rest_middle);
+        let rest_middle_pinky = rest_angle(rest_middle, rest_pinky);
+        let rest_thumb_index = rest_angle(rest_thumb, rest_index);
+
+        // Relaxed grip 0, matching `ClipPoseTrack` default playback.
+        fixture.animate(&GripPoseTrack {
+            left: 0.0,
+            right: 0.0,
+        });
+        let relaxed = fixture.poses();
+        let relative = relaxed.0[&fore_role].1.conjugate() * relaxed.0[&hand_role].1;
+        let wrist_twist = quat_angle(relative).to_degrees();
+        assert!(
+            wrist_twist < 15.0,
+            "{left} relaxed wrist twist {wrist_twist}° must stay below 15°"
+        );
+        let relaxed_index = fanned_finger_direction(&relaxed, index_role);
+        let relaxed_middle = fanned_finger_direction(&relaxed, middle_role);
+        let relaxed_pinky = fanned_finger_direction(&relaxed, pinky_role);
+        let relaxed_thumb = fanned_finger_direction(&relaxed, thumb_role);
+        for (label, expected, actual) in [
+            (
+                "index-middle",
+                rest_index_middle,
+                rest_angle(relaxed_index, relaxed_middle),
+            ),
+            (
+                "middle-pinky",
+                rest_middle_pinky,
+                rest_angle(relaxed_middle, relaxed_pinky),
+            ),
+            (
+                "thumb-index",
+                rest_thumb_index,
+                rest_angle(relaxed_thumb, relaxed_index),
+            ),
+        ] {
+            assert!(
+                (actual - expected).abs() < 10.0,
+                "{left} {label} spread changed {expected}° -> {actual}° at relaxed grip"
+            );
+            assert!(
+                actual > 5.0,
+                "{left} {label} spread collapsed to {actual}° at relaxed grip"
+            );
+        }
+
+        // A `.rmotion` clip defaults to the same relaxed grip path.
+        let clip = MotionClip::new(
+            10.0,
+            0.2,
+            BTreeMap::new(),
+            vec![
+                MotionKeyframe::rest(),
+                MotionKeyframe::rest(),
+                MotionKeyframe::rest(),
+            ],
+        )
+        .expect("valid rest clip");
+        fixture.animate(&ClipPoseTrack::from_clip(clip));
+        let clip_relaxed = fixture.poses();
+        let clip_relative = clip_relaxed.0[&fore_role].1.conjugate() * clip_relaxed.0[&hand_role].1;
+        assert!(
+            quat_angle(clip_relative).to_degrees() < 15.0,
+            "{left} clip playback wrist twist stays below 15°"
+        );
+        let clip_index = fanned_finger_direction(&clip_relaxed, index_role);
+        let clip_middle = fanned_finger_direction(&clip_relaxed, middle_role);
+        let clip_pinky = fanned_finger_direction(&clip_relaxed, pinky_role);
+        let clip_thumb = fanned_finger_direction(&clip_relaxed, thumb_role);
+        assert!((rest_angle(clip_index, clip_middle) - rest_index_middle).abs() < 10.0);
+        assert!((rest_angle(clip_middle, clip_pinky) - rest_middle_pinky).abs() < 10.0);
+        assert!((rest_angle(clip_thumb, clip_index) - rest_thumb_index).abs() < 10.0);
+    }
+}
+
+#[test]
+fn mmd_fanned_hands_grip_curls_toward_palm_without_reverse_bend_or_nan() {
+    let mut fixture = FannedHandFixture::new();
+    let rest_poses = fixture.poses();
+    let mut rest_data = BTreeMap::new();
+    for role in BoneRole::ALL {
+        if role.is_finger() {
+            let direction = finger_bone_direction(&rest_poses, role);
+            let left = role.is_left_finger();
+            rest_data.insert(role, (direction, fanned_palm_normal(&rest_poses, left)));
+        }
+    }
+    assert_eq!(rest_data.len(), 30);
+
+    fixture.animate(&GripPoseTrack {
+        left: 0.0,
+        right: 0.0,
+    });
+    let relaxed_locals = fixture.local_rotations();
+    fixture.animate(&GripPoseTrack {
+        left: 1.0,
+        right: 1.0,
+    });
+    let closed = fixture.poses();
+    let closed_locals = fixture.local_rotations();
+
+    for role in BoneRole::ALL {
+        if !role.is_finger() {
+            continue;
+        }
+        let (position, rotation) = closed.0[&role];
+        assert!(position.is_finite(), "{role:?} closed position finite");
+        assert!(rotation.is_finite(), "{role:?} closed rotation finite");
+        let local = closed_locals[&role];
+        assert!(
+            local.is_finite() && (local.length_squared() - 1.0).abs() < 1e-4,
+            "{role:?} closed local unit quaternion"
+        );
+        let bend = quat_angle(local);
+        assert!(
+            bend <= 1.65,
+            "{role:?} joint bend {bend} rad stays plausible without hyperextension"
+        );
+        assert!(
+            quat_angle(local) > quat_angle(relaxed_locals[&role]) + 0.05,
+            "{role:?} visibly closes from relaxed to grip"
+        );
+    }
+
+    for (role, (rest_direction, rest_palm)) in &rest_data {
+        let local = closed_locals[role];
+        let joint_direction = (local * *rest_direction).normalize();
+        assert!(
+            joint_direction.dot(*rest_palm) > 0.2,
+            "{role:?} curls toward the palm, got {joint_direction} vs palm {rest_palm}"
+        );
+        assert!(
+            joint_direction.dot(*rest_direction) > 0.0,
+            "{role:?} never bends backwards across the joint"
+        );
+    }
+
+    for left in [true, false] {
+        let palm = fanned_palm_normal(&closed, left);
+        assert!(palm.is_finite() && palm.length() > 0.9);
     }
 }

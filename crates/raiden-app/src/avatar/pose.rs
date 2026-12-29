@@ -32,6 +32,12 @@ pub const MAX_SHOULDER_LIFT: f32 = 0.20;
 const FINGER_RELAXED_CURL: f32 = 0.14;
 /// Full grip curl per unit weight when grip is `1.0` (holding a dumbbell).
 const FINGER_GRIP_CURL: f32 = 1.00;
+/// Relaxed thumb opposition at grip `0.0`; kept small so a resting hand keeps
+/// its natural thumb-index spread almost intact.
+const THUMB_RELAXED_OPPOSITION: f32 = 0.06;
+/// Additional thumb opposition at full grip; `relaxed + grip` keeps the full
+/// closed opposition at `0.50` rad.
+const THUMB_GRIP_OPPOSITION: f32 = 0.44;
 /// Per-joint curl weights: thumb, index, middle, ring, pinky; proximal,
 /// intermediate, distal. Every weight is positive so fingers only flex toward
 /// the palm and can never bend backwards.
@@ -193,13 +199,22 @@ fn sanitize_grip(grip: f32) -> f32 {
     }
 }
 
-/// Canonical local rotation for one finger phalanx derived from hand grip.
+/// Anatomical finger drive angles in radians for one phalanx.
 ///
-/// All phalanges flex around canonical `+X` with a negative angle so the
-/// fingertip sweeps toward the canonical palm normal (`+Z`); weights are
-/// strictly positive, so a joint can never hyperextend backwards. The thumb
-/// adds an opposition yaw at its base while keeping the same palm-ward flexion.
-fn finger_rotation(role: BoneRole, left_grip: f32, right_grip: f32) -> Quat {
+/// Returns `(bend, opposition)`:
+/// - `bend` is a non-negative palm-ward flexion angle (the canonical rotation
+///   is `-bend` around `+X`, sweeping the fingertip toward canonical `+Z`);
+///   weights are strictly positive, so a joint can never hyperextend.
+/// - `opposition` is the signed yaw around the palm normal at the thumb base
+///   (zero for every other phalanx), moving the thumb toward the palm centre.
+///
+/// The retargeting layer maps these two scalar angles onto the active
+/// skeleton's rest-pose palm normal and per-finger flexion axis so each finger
+/// keeps its own natural fan and roll instead of being aligned to one vector.
+pub(crate) fn finger_flexion_angles(role: BoneRole, left_grip: f32, right_grip: f32) -> (f32, f32) {
+    if !role.is_finger() {
+        return (0.0, 0.0);
+    }
     let left = role.is_left_finger();
     let grip = sanitize_grip(if left { left_grip } else { right_grip });
     let curl = FINGER_RELAXED_CURL + (FINGER_GRIP_CURL - FINGER_RELAXED_CURL) * grip;
@@ -211,10 +226,26 @@ fn finger_rotation(role: BoneRole, left_grip: f32, right_grip: f32) -> Quat {
     let offset = usize::from(role as u8 - base);
     let finger = offset / 3;
     let segment = offset % 3;
-    let flex = Quat::from_rotation_x(-FINGER_WEIGHTS[finger][segment] * curl);
-    if finger == 0 && segment == 0 {
+    let bend = FINGER_WEIGHTS[finger][segment] * curl;
+    let opposition = if finger == 0 && segment == 0 {
         let sign = if left { -1.0 } else { 1.0 };
-        let opposition = sign * (0.18 + 0.32 * grip);
+        sign * (THUMB_RELAXED_OPPOSITION + THUMB_GRIP_OPPOSITION * grip)
+    } else {
+        0.0
+    };
+    (bend, opposition)
+}
+
+/// Canonical local rotation for one finger phalanx derived from hand grip.
+///
+/// All phalanges flex around canonical `+X` with a negative angle so the
+/// fingertip sweeps toward the canonical palm normal (`+Z`); weights are
+/// strictly positive, so a joint can never hyperextend backwards. The thumb
+/// adds an opposition yaw at its base while keeping the same palm-ward flexion.
+fn finger_rotation(role: BoneRole, left_grip: f32, right_grip: f32) -> Quat {
+    let (bend, opposition) = finger_flexion_angles(role, left_grip, right_grip);
+    let flex = Quat::from_rotation_x(-bend);
+    if opposition != 0.0 {
         Quat::from_rotation_z(opposition) * flex
     } else {
         flex
