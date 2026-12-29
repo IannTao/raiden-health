@@ -226,6 +226,8 @@ pub struct ExtractionStats {
     pub pose_frames: usize,
     /// Frames without a detected body.
     pub missing_frames: usize,
+    /// Pose frames that carried decoded left/right toe points.
+    pub poses_with_toes: usize,
     /// Mean confidence over all 17 COCO keypoints across all pose frames.
     pub average_confidence: f32,
     /// Mean confidence over the 13 required skeleton keypoints.
@@ -246,6 +248,8 @@ pub struct ExtractionStats {
     pub clamped_elbows: usize,
     /// Hyperextended knees clamped by the solver.
     pub clamped_knees: usize,
+    /// Frames where ankle pitch was clamped to anatomical limits.
+    pub clamped_ankles: usize,
     /// Required-keypoint coverage before interpolation (0–1).
     pub filter_coverage: f32,
     /// Keypoint cells filled by interpolation/smoothing.
@@ -673,6 +677,7 @@ where
     }
     .frame_count();
     let mut poses: Vec<Pose3dFrame> = Vec::new();
+    let mut poses_with_toes = 0usize;
     let mut processed_frames = 0usize;
     let mut missing_frames = 0usize;
     let mut confidence_sum = 0.0_f64;
@@ -728,6 +733,9 @@ where
                             Ok(Some(pose)) => {
                                 confidence_sum += pose.confidences.iter().map(|v| f64::from(*v)).sum::<f64>();
                                 confidence_count += pose.confidences.len();
+                                if pose.toes.is_some() {
+                                    poses_with_toes += 1;
+                                }
                                 for joint in [
                                     raiden_motion::coco::NOSE,
                                     raiden_motion::coco::LEFT_SHOULDER,
@@ -952,6 +960,7 @@ where
         extracted_frames: processed_frames,
         pose_frames: sequence.len(),
         missing_frames,
+        poses_with_toes,
         average_confidence: if confidence_count > 0 {
             (confidence_sum / confidence_count as f64) as f32
         } else {
@@ -974,6 +983,7 @@ where
         loop_seam_angle_degrees,
         clamped_elbows: result.solver_report.clamped_elbows,
         clamped_knees: result.solver_report.clamped_knees,
+        clamped_ankles: result.solver_report.clamped_ankles,
         filter_coverage: result.filter_report.coverage,
         interpolated_samples: result.filter_report.interpolated_samples,
         acceleration: final_acceleration.clone(),

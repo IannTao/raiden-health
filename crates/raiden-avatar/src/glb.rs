@@ -1516,6 +1516,51 @@ mod tests {
     }
 
     #[test]
+    fn weighted_mmd_foot_tip_ex_beats_zero_weight_tsumasaki_control() {
+        let candidates = vec![
+            RoleCandidate {
+                node_index: 0,
+                name: "つま先.L".to_string(),
+                role: BoneRole::LeftToe,
+                priority: 2,
+                skin_order: Some(0),
+                weight: 0.0,
+                rigify_segment: None,
+            },
+            RoleCandidate {
+                node_index: 1,
+                name: "つま先.R".to_string(),
+                role: BoneRole::RightToe,
+                priority: 2,
+                skin_order: Some(1),
+                weight: 0.0,
+                rigify_segment: None,
+            },
+            RoleCandidate {
+                node_index: 2,
+                name: "足先EX.L".to_string(),
+                role: BoneRole::LeftToe,
+                priority: 3,
+                skin_order: Some(2),
+                weight: 96.8,
+                rigify_segment: None,
+            },
+            RoleCandidate {
+                node_index: 3,
+                name: "足先EX.R".to_string(),
+                role: BoneRole::RightToe,
+                priority: 3,
+                skin_order: Some(3),
+                weight: 94.2,
+                rigify_segment: None,
+            },
+        ];
+        let skeleton = select_skeleton(&candidates);
+        assert_eq!(skeleton.node_name(BoneRole::LeftToe), Some("足先EX.L"));
+        assert_eq!(skeleton.node_name(BoneRole::RightToe), Some("足先EX.R"));
+    }
+
+    #[test]
     fn prefers_the_weighted_skin_joint_over_a_zero_weight_variant() {
         let document = json!({
             "asset": { "version": "2.0" },

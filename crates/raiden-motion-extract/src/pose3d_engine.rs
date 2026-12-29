@@ -3,7 +3,8 @@
 //! The 3D model is the Apache-2.0 OpenMMLab RTMW3D-X export with input
 //! `input [1, 3, 384, 288]` (NCHW RGB crop) and SimCC outputs `simcc_x`,
 //! `simcc_y`, `simcc_z` for 133 COCO-WholeBody keypoints. We use the first 17
-//! COCO body keypoints and convert them to canonical humanoid coordinates:
+//! COCO body keypoints plus the six foot keypoints (indices 17–22) to recover
+//! ankle/foot pitch and convert them to canonical humanoid coordinates:
 //!
 //! 1. Decode SimCC peaks to crop pixels (`x/2`, `y/2`) and root-relative depth
 //!    `z = (z_bin / (288/2) - 1) * 2.1744869` metres.
@@ -143,16 +144,40 @@ fn argmax_row(row: &[f32]) -> (usize, f32) {
     }
 }
 
-/// Decodes flattened RTMW3D SimCC outputs into the first 17 COCO keypoints.
+/// COCO-WholeBody foot keypoint indices emitted by RTMW3D-X after the 17 body
+/// points (left/right big toe, small toe and heel).
+pub mod wholebody {
+    pub const LEFT_BIG_TOE: usize = 17;
+    pub const LEFT_SMALL_TOE: usize = 18;
+    pub const LEFT_HEEL: usize = 19;
+    pub const RIGHT_BIG_TOE: usize = 20;
+    pub const RIGHT_SMALL_TOE: usize = 21;
+    pub const RIGHT_HEEL: usize = 22;
+}
+
+/// Minimum confidence for all six foot keypoints before a frame's toes are
+/// passed to the solver. Low-confidence feet cleanly fall back to `toes: None`.
+pub const FOOT_KEYPOINT_CONFIDENCE: f32 = 0.30;
+/// Plausible ankle-to-toe distance as a fraction of the detected shin length.
+/// Using a body-relative ratio keeps the check scale-invariant across crops
+/// whose metric projection varies with subject distance.
+const MIN_FOOT_TO_SHIN_RATIO: f32 = 0.12;
+const MAX_FOOT_TO_SHIN_RATIO: f32 = 0.85;
+/// Fallback shin length when the knee point is unavailable.
+const FALLBACK_SHIN_LENGTH_M: f32 = 0.40;
+
+/// Decodes flattened RTMW3D SimCC outputs into COCO-WholeBody keypoints.
 ///
 /// `simcc_x`/`simcc_y`/`simcc_z` are `[1, K, bins]` flattened rows. Their
 /// lengths must be multiples of the expected bin counts
-/// (`288*2`, `384*2`, `288*2`) and contain at least 17 keypoints.
+/// (`288*2`, `384*2`, `288*2`) and contain at least 17 body keypoints. Missing
+/// rows beyond the supplied count stay zero-confidence so malformed/truncated
+/// outputs cannot fabricate foot points.
 pub fn decode_rtmw3d_simcc(
     simcc_x: &[f32],
     simcc_y: &[f32],
     simcc_z: &[f32],
-) -> Result<[DecodedKeypoint3d; KEYPOINT_COUNT], ExtractionError> {
+) -> Result<[DecodedKeypoint3d; WHOLEBODY_KEYPOINT_COUNT], ExtractionError> {
     let bins_x = POSE3D_INPUT_WIDTH * SIMCC3D_SPLIT_RATIO as usize;
     let bins_y = POSE3D_INPUT_HEIGHT * SIMCC3D_SPLIT_RATIO as usize;
     let bins_z = POSE3D_INPUT_DEPTH * SIMCC3D_SPLIT_RATIO as usize;
@@ -190,13 +215,17 @@ pub fn decode_rtmw3d_simcc(
             ),
         });
     }
+    let available = count_x
+        .min(count_y)
+        .min(count_z)
+        .min(WHOLEBODY_KEYPOINT_COUNT);
     let mut decoded = [DecodedKeypoint3d {
         x_pix: 0.0,
         y_pix: 0.0,
         z_rel_m: 0.0,
         confidence: 0.0,
-    }; KEYPOINT_COUNT];
-    for (index, slot) in decoded.iter_mut().enumerate() {
+    }; WHOLEBODY_KEYPOINT_COUNT];
+    for (index, slot) in decoded.iter_mut().enumerate().take(available) {
         let row_x = &simcc_x[index * bins_x..(index + 1) * bins_x];
         let row_y = &simcc_y[index * bins_y..(index + 1) * bins_y];
         let row_z = &simcc_z[index * bins_z..(index + 1) * bins_z];
@@ -222,28 +251,99 @@ pub fn decode_rtmw3d_simcc(
     Ok(decoded)
 }
 
+/// Converts one decoded crop keypoint into canonical `raiden-motion` metres.
+fn project_point(point: &DecodedKeypoint3d, crop: &CropTransform) -> Vec3 {
+    let center_x = crop.source_width * 0.5;
+    let center_y = crop.source_height * 0.5;
+    let (x_img, y_img) = crop.input_to_source(point.x_pix, point.y_pix);
+    let z_cam = point.z_rel_m + ROOT_DEPTH_METERS;
+    let x_cam = (x_img - center_x) / CAMERA_FOCAL_X * z_cam;
+    let y_cam = (y_img - center_y) / CAMERA_FOCAL_Y * z_cam;
+    // Camera axes: +x image right, +y down, +z away from camera.
+    // Canonical axes: +X subject left, +Y up, +Z subject forward.
+    Vec3::new(x_cam, -y_cam, -z_cam)
+}
+
 /// Converts decoded crop keypoints into canonical `raiden-motion` metres.
+///
+/// The returned positions/confidences cover the first 17 COCO body points;
+/// use [`extract_toes`] for the six COCO-WholeBody foot points.
 pub fn project_to_canonical(
-    decoded: &[DecodedKeypoint3d; KEYPOINT_COUNT],
+    decoded: &[DecodedKeypoint3d],
     crop: CropTransform,
 ) -> ([Vec3; KEYPOINT_COUNT], [f32; KEYPOINT_COUNT]) {
     let mut positions = [Vec3::ZERO; KEYPOINT_COUNT];
     let mut confidences = [0.0_f32; KEYPOINT_COUNT];
-    let center_x = crop.source_width * 0.5;
-    let center_y = crop.source_height * 0.5;
-    let focal_x = CAMERA_FOCAL_X;
-    let focal_y = CAMERA_FOCAL_Y;
-    for (index, point) in decoded.iter().enumerate() {
-        let (x_img, y_img) = crop.input_to_source(point.x_pix, point.y_pix);
-        let z_cam = point.z_rel_m + ROOT_DEPTH_METERS;
-        let x_cam = (x_img - center_x) / focal_x * z_cam;
-        let y_cam = (y_img - center_y) / focal_y * z_cam;
-        // Camera axes: +x image right, +y down, +z away from camera.
-        // Canonical axes: +X subject left, +Y up, +Z subject forward.
-        positions[index] = Vec3::new(x_cam, -y_cam, -z_cam);
+    for index in 0..KEYPOINT_COUNT {
+        let Some(point) = decoded.get(index) else {
+            break;
+        };
+        positions[index] = project_point(point, &crop);
         confidences[index] = point.confidence;
     }
     (positions, confidences)
+}
+
+fn foot_keypoint_valid(point: &DecodedKeypoint3d) -> bool {
+    point.confidence.is_finite() && point.confidence >= FOOT_KEYPOINT_CONFIDENCE
+}
+
+/// Extracts confidence-gated `[left_toe, right_toe]` midpoints from the six
+/// COCO-WholeBody foot keypoints (indices 17–22). Returns `None` when any foot
+/// keypoint is missing/low-confidence or the toe midpoint is an implausible
+/// distance from its ankle so monocular depth noise cannot explode the feet.
+pub fn extract_toes(
+    decoded: &[DecodedKeypoint3d],
+    positions: &[Vec3; KEYPOINT_COUNT],
+    crop: &CropTransform,
+) -> Option<[Vec3; 2]> {
+    let foot_indices = [
+        wholebody::LEFT_BIG_TOE,
+        wholebody::LEFT_SMALL_TOE,
+        wholebody::LEFT_HEEL,
+        wholebody::RIGHT_BIG_TOE,
+        wholebody::RIGHT_SMALL_TOE,
+        wholebody::RIGHT_HEEL,
+    ];
+    let mut points = [Vec3::ZERO; 6];
+    for (slot, index) in foot_indices.into_iter().enumerate() {
+        let point = decoded.get(index)?;
+        if !foot_keypoint_valid(point) {
+            return None;
+        }
+        let projected = project_point(point, crop);
+        if !projected.is_finite() {
+            return None;
+        }
+        points[slot] = projected;
+    }
+    let left_toe = (points[0] + points[1]) * 0.5;
+    let right_toe = (points[3] + points[4]) * 0.5;
+    let plausible = |toe: Vec3, ankle: Vec3, knee: Vec3| {
+        if !ankle.is_finite() || !toe.is_finite() || !knee.is_finite() {
+            return false;
+        }
+        let shin = (ankle - knee).length();
+        let shin = if shin.is_finite() && shin > 1e-3 {
+            shin
+        } else {
+            FALLBACK_SHIN_LENGTH_M
+        };
+        let ratio = (toe - ankle).length() / shin;
+        ratio.is_finite() && (MIN_FOOT_TO_SHIN_RATIO..=MAX_FOOT_TO_SHIN_RATIO).contains(&ratio)
+    };
+    if !plausible(
+        left_toe,
+        positions[raiden_motion::coco::LEFT_ANKLE],
+        positions[raiden_motion::coco::LEFT_KNEE],
+    ) || !plausible(
+        right_toe,
+        positions[raiden_motion::coco::RIGHT_ANKLE],
+        positions[raiden_motion::coco::RIGHT_KNEE],
+    ) {
+        return None;
+    }
+    Some([left_toe, right_toe])
 }
 
 #[derive(Debug, Clone, Copy, Default)]
@@ -974,7 +1074,11 @@ impl Rtmw3dSession {
         })?;
         let decoded = decode_rtmw3d_simcc(simcc_x, simcc_y, simcc_z)?;
         let (positions, confidences) = project_to_canonical(&decoded, crop);
-        Ok(Pose3dFrame::from_coco17(0.0, positions, confidences))
+        let mut frame = Pose3dFrame::from_coco17(0.0, positions, confidences);
+        if let Some([left_toe, right_toe]) = extract_toes(&decoded, &positions, &crop) {
+            frame = frame.with_toes(left_toe, right_toe);
+        }
+        Ok(frame)
     }
 }
 
@@ -1151,6 +1255,123 @@ mod tests {
         assert!((decoded[coco::LEFT_SHOULDER].x_pix - 200.0).abs() < 1e-4);
         assert!((decoded[coco::LEFT_SHOULDER].confidence - 0.6).abs() < 1e-5);
         assert_eq!(decoded[coco::LEFT_ELBOW].confidence, 0.0);
+    }
+
+    #[test]
+    fn simcc_decode_reads_wholebody_foot_points() {
+        let (mut x, mut y, mut z) = empty_simcc(WHOLEBODY_KEYPOINT_COUNT);
+        let bins_x = POSE3D_INPUT_WIDTH * 2;
+        let bins_y = POSE3D_INPUT_HEIGHT * 2;
+        let bins_z = POSE3D_INPUT_DEPTH * 2;
+        for (index, (x_bin, y_bin, z_bin, confidence)) in [
+            (wholebody::LEFT_BIG_TOE, (300, 430, 144, 0.8)),
+            (wholebody::LEFT_SMALL_TOE, (280, 432, 140, 0.7)),
+            (wholebody::LEFT_HEEL, (260, 400, 150, 0.6)),
+            (wholebody::RIGHT_BIG_TOE, (340, 440, 144, 0.9)),
+            (wholebody::RIGHT_SMALL_TOE, (320, 442, 140, 0.75)),
+            (wholebody::RIGHT_HEEL, (300, 410, 150, 0.65)),
+        ] {
+            x[index * bins_x + x_bin] = confidence;
+            y[index * bins_y + y_bin] = confidence;
+            z[index * bins_z + z_bin] = 0.5;
+        }
+        let decoded = decode_rtmw3d_simcc(&x, &y, &z).expect("decode");
+        assert_eq!(decoded.len(), WHOLEBODY_KEYPOINT_COUNT);
+        assert!((decoded[wholebody::LEFT_BIG_TOE].x_pix - 150.0).abs() < 1e-4);
+        assert!((decoded[wholebody::LEFT_BIG_TOE].y_pix - 215.0).abs() < 1e-4);
+        assert!((decoded[wholebody::LEFT_BIG_TOE].confidence - 0.8).abs() < 1e-5);
+        assert!((decoded[wholebody::RIGHT_SMALL_TOE].x_pix - 160.0).abs() < 1e-4);
+        assert!((decoded[wholebody::RIGHT_SMALL_TOE].confidence - 0.75).abs() < 1e-5);
+        assert_eq!(decoded[wholebody::RIGHT_HEEL].confidence, 0.65);
+    }
+
+    #[test]
+    fn foot_keypoints_are_confidence_gated_and_averaged_into_toe_midpoints() {
+        let mut decoded = [DecodedKeypoint3d {
+            x_pix: 144.0,
+            y_pix: 192.0,
+            z_rel_m: 0.0,
+            confidence: 0.9,
+        }; WHOLEBODY_KEYPOINT_COUNT];
+        // Ankles higher in the crop than the toe/heel points (smaller y_pix).
+        decoded[coco::LEFT_ANKLE] = DecodedKeypoint3d {
+            x_pix: 130.0,
+            y_pix: 300.0,
+            z_rel_m: 0.0,
+            confidence: 0.95,
+        };
+        decoded[coco::RIGHT_ANKLE] = DecodedKeypoint3d {
+            x_pix: 160.0,
+            y_pix: 300.0,
+            z_rel_m: 0.0,
+            confidence: 0.95,
+        };
+        decoded[coco::LEFT_KNEE] = DecodedKeypoint3d {
+            x_pix: 130.0,
+            y_pix: 280.0,
+            z_rel_m: 0.0,
+            confidence: 0.95,
+        };
+        decoded[coco::RIGHT_KNEE] = DecodedKeypoint3d {
+            x_pix: 160.0,
+            y_pix: 280.0,
+            z_rel_m: 0.0,
+            confidence: 0.95,
+        };
+        let foot_points = [
+            (wholebody::LEFT_BIG_TOE, 126.0, 312.0),
+            (wholebody::LEFT_SMALL_TOE, 134.0, 311.0),
+            (wholebody::LEFT_HEEL, 131.0, 304.0),
+            (wholebody::RIGHT_BIG_TOE, 164.0, 312.0),
+            (wholebody::RIGHT_SMALL_TOE, 156.0, 311.0),
+            (wholebody::RIGHT_HEEL, 159.0, 304.0),
+        ];
+        for (index, x_pix, y_pix) in foot_points {
+            decoded[index] = DecodedKeypoint3d {
+                x_pix,
+                y_pix,
+                z_rel_m: 0.0,
+                confidence: 0.8,
+            };
+        }
+        let crop = CropTransform::from_bbox(BBox::new(0.0, 0.0, 1280.0, 720.0), 1280, 720);
+        let (positions, _confidences) = project_to_canonical(&decoded, crop);
+        let toes = extract_toes(&decoded, &positions, &crop).expect("valid foot points");
+        let left_midpoint = (project_point(&decoded[wholebody::LEFT_BIG_TOE], &crop)
+            + project_point(&decoded[wholebody::LEFT_SMALL_TOE], &crop))
+            * 0.5;
+        assert!((toes[0] - left_midpoint).length() < 1e-5);
+
+        // Low confidence on any toe or heel point drops the frame's toes.
+        for index in [
+            wholebody::LEFT_BIG_TOE,
+            wholebody::LEFT_SMALL_TOE,
+            wholebody::LEFT_HEEL,
+            wholebody::RIGHT_BIG_TOE,
+            wholebody::RIGHT_SMALL_TOE,
+            wholebody::RIGHT_HEEL,
+        ] {
+            let mut gated = decoded;
+            gated[index].confidence = 0.05;
+            assert_eq!(
+                extract_toes(&gated, &positions, &crop),
+                None,
+                "low confidence foot index {index} must fall back to no toes"
+            );
+        }
+
+        // An implausible depth spike far from the ankle also falls back safely.
+        let mut outlier = decoded;
+        outlier[wholebody::LEFT_BIG_TOE].z_rel_m = 2.0;
+        assert_eq!(extract_toes(&outlier, &positions, &crop), None);
+        // A toe collapsed onto the ankle is rejected as well.
+        let mut collapsed = decoded;
+        for index in [wholebody::LEFT_BIG_TOE, wholebody::LEFT_SMALL_TOE] {
+            collapsed[index].x_pix = decoded[coco::LEFT_ANKLE].x_pix;
+            collapsed[index].y_pix = decoded[coco::LEFT_ANKLE].y_pix;
+            collapsed[index].z_rel_m = decoded[coco::LEFT_ANKLE].z_rel_m;
+        }
+        assert_eq!(extract_toes(&collapsed, &positions, &crop), None);
     }
 
     #[test]

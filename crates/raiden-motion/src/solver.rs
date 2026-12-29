@@ -20,8 +20,21 @@ use crate::pose3d::{Pose3dFrame, coco};
 
 const DOWN: Vec3 = Vec3::NEG_Y;
 const UP: Vec3 = Vec3::Y;
-const FORWARD: Vec3 = Vec3::Z;
 const SAGITTAL_AXIS: Vec3 = Vec3::X;
+
+/// Natural rest pitch of the ankle-to-toe vector below horizontal when
+/// standing flat on the ground: `atan2(REST_FOOT_HEIGHT, FOOT_LENGTH)` ≈ 29.7°
+/// (canonical ankle height 0.08 m over foot length 0.14 m). Real 3D pose
+/// models place the toe keypoints near the floor while the ankle joint sits
+/// above it, so this downward slope is subtracted before solving ankle pitch;
+/// otherwise a neutral standing foot would be misread as 20°–30° of
+/// plantarflexion.
+pub const NEUTRAL_ANKLE_TO_TOE_PITCH_RAD: f32 = 0.519_146_1;
+/// Plausible ankle-to-toe distance as a fraction of the shin length. Points
+/// outside this range are treated as depth noise and ignored for foot pitch.
+const MIN_ANKLE_TO_TOE_SHIN_RATIO: f32 = 0.12;
+const MAX_ANKLE_TO_TOE_SHIN_RATIO: f32 = 0.85;
+const FALLBACK_SHIN_LENGTH_M: f32 = 0.40;
 
 /// Minimum confidence for face landmarks to contribute to the head frame.
 const HEAD_LANDMARK_CONFIDENCE: f32 = 0.30;
@@ -83,6 +96,12 @@ pub struct SolverConfig {
     /// Fraction of the head-relative rotation carried by the neck; the rest is
     /// carried by the head bone itself (~38% neck, ~62% head).
     pub neck_rotation_share: f32,
+    /// Maximum ankle dorsiflexion (toes lifted toward the shin) in radians
+    /// (~35°), measured as an incremental pitch from the standing rest foot.
+    pub max_ankle_dorsiflexion_rad: f32,
+    /// Maximum ankle plantarflexion (toes pointed down while the heel lifts)
+    /// in radians (~55°), measured from the standing rest foot.
+    pub max_ankle_plantarflexion_rad: f32,
     /// Whether to derive `hip_drop` from the lowest foot joint each frame.
     pub foot_grounding: bool,
 }
@@ -96,6 +115,8 @@ impl Default for SolverConfig {
             max_head_yaw_rad: 1.05,
             max_head_roll_rad: 0.52,
             neck_rotation_share: 0.38,
+            max_ankle_dorsiflexion_rad: 0.52,
+            max_ankle_plantarflexion_rad: 0.78,
             foot_grounding: true,
         }
     }
@@ -116,6 +137,8 @@ pub struct SolverReport {
     pub head_fallback_frames: usize,
     /// Frames without optional toe keypoints (foot pitch defaulted to grounded).
     pub frames_without_toes: usize,
+    /// Frames where at least one ankle pitch was clamped to anatomical limits.
+    pub clamped_ankles: usize,
 }
 
 /// Output of solving a segment of filtered frames.
@@ -191,6 +214,20 @@ pub(crate) fn extract_body_points(
     let toes = frame
         .toes
         .filter(|toes| toes[0].is_finite() && toes[1].is_finite());
+    let left_toe = toes.map(|points| points[0]).filter(|toe| {
+        valid_ankle_to_toe(
+            frame.positions[coco::LEFT_KNEE],
+            frame.positions[coco::LEFT_ANKLE],
+            *toe,
+        )
+    });
+    let right_toe = toes.map(|points| points[1]).filter(|toe| {
+        valid_ankle_to_toe(
+            frame.positions[coco::RIGHT_KNEE],
+            frame.positions[coco::RIGHT_ANKLE],
+            *toe,
+        )
+    });
     Ok(BodyPoints {
         head: frame.positions[coco::NOSE],
         left_eye: frame.positions[coco::LEFT_EYE],
@@ -216,9 +253,55 @@ pub(crate) fn extract_body_points(
         right_knee: frame.positions[coco::RIGHT_KNEE],
         left_ankle: frame.positions[coco::LEFT_ANKLE],
         right_ankle: frame.positions[coco::RIGHT_ANKLE],
-        left_toe: toes.map(|points| points[0]),
-        right_toe: toes.map(|points| points[1]),
+        left_toe,
+        right_toe,
     })
+}
+
+fn valid_ankle_to_toe(knee: Vec3, ankle: Vec3, toe: Vec3) -> bool {
+    if !knee.is_finite() || !ankle.is_finite() || !toe.is_finite() {
+        return false;
+    }
+    let shin = (ankle - knee).length();
+    let shin = if shin.is_finite() && shin > 1e-3 {
+        shin
+    } else {
+        FALLBACK_SHIN_LENGTH_M
+    };
+    let ratio = (toe - ankle).length() / shin;
+    ratio.is_finite()
+        && (MIN_ANKLE_TO_TOE_SHIN_RATIO..=MAX_ANKLE_TO_TOE_SHIN_RATIO).contains(&ratio)
+}
+
+/// Solves one foot rotation from the ankle-to-toe vector, removing the natural
+/// standing downward slope of the foot and clamping sagittal ankle pitch to
+/// anatomical dorsiflexion/plantarflexion limits.
+fn solve_foot_rotation(ankle: Vec3, toe: Vec3, config: &SolverConfig) -> (Quat, bool) {
+    let delta = toe - ankle;
+    let horizontal = Vec3::new(delta.x, 0.0, delta.z);
+    let horizontal_length = horizontal.length();
+    let yaw = if horizontal_length > 1e-5 {
+        horizontal.x.atan2(horizontal.z)
+    } else {
+        0.0
+    };
+    let measured_pitch = (-delta.y).atan2(horizontal_length.max(1e-6));
+    let pitch = measured_pitch - NEUTRAL_ANKLE_TO_TOE_PITCH_RAD;
+    let max_dorsiflexion = if config.max_ankle_dorsiflexion_rad.is_finite() {
+        config.max_ankle_dorsiflexion_rad.abs()
+    } else {
+        0.0
+    };
+    let max_plantarflexion = if config.max_ankle_plantarflexion_rad.is_finite() {
+        config.max_ankle_plantarflexion_rad.abs()
+    } else {
+        0.0
+    };
+    let clamped_pitch = pitch.clamp(-max_dorsiflexion, max_plantarflexion);
+    let clamped = (clamped_pitch - pitch).abs() > 1e-5;
+    let rotation =
+        sanitize_normalize(Quat::from_rotation_y(yaw) * Quat::from_rotation_x(clamped_pitch));
+    (rotation, clamped)
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -545,6 +628,7 @@ struct FrameSolverFlags {
     clamped_knee: bool,
     clamped_head: bool,
     head_fallback: bool,
+    clamped_ankle: bool,
 }
 
 fn solve_one_frame(
@@ -682,17 +766,13 @@ fn solve_one_frame(
     let abs_left_shin = rotation_between(DOWN, points.left_ankle - points.left_knee, SAGITTAL_AXIS);
     let abs_right_shin =
         rotation_between(DOWN, points.right_ankle - points.right_knee, SAGITTAL_AXIS);
-    let abs_left_foot = match points.left_toe {
-        Some(toe) if (toe - points.left_ankle).length() > 1e-4 => {
-            rotation_between(FORWARD, toe - points.left_ankle, SAGITTAL_AXIS)
-        }
-        _ => Quat::IDENTITY,
+    let (abs_left_foot, left_ankle_clamped) = match points.left_toe {
+        Some(toe) => solve_foot_rotation(points.left_ankle, toe, config),
+        None => (Quat::IDENTITY, false),
     };
-    let abs_right_foot = match points.right_toe {
-        Some(toe) if (toe - points.right_ankle).length() > 1e-4 => {
-            rotation_between(FORWARD, toe - points.right_ankle, SAGITTAL_AXIS)
-        }
-        _ => Quat::IDENTITY,
+    let (abs_right_foot, right_ankle_clamped) = match points.right_toe {
+        Some(toe) => solve_foot_rotation(points.right_ankle, toe, config),
+        None => (Quat::IDENTITY, false),
     };
 
     let mut absolute = [Quat::IDENTITY; CORE_BONE_COUNT];
@@ -721,6 +801,7 @@ fn solve_one_frame(
     let mut flags = FrameSolverFlags {
         clamped_head,
         head_fallback,
+        clamped_ankle: left_ankle_clamped || right_ankle_clamped,
         ..FrameSolverFlags::default()
     };
     for role in [BoneRole::LeftForeArm, BoneRole::RightForeArm] {
@@ -845,6 +926,9 @@ pub fn solve_sequence(
         }
         if points.left_toe.is_none() || points.right_toe.is_none() {
             report.frames_without_toes += 1;
+        }
+        if flags.clamped_ankle {
+            report.clamped_ankles += 1;
         }
         poses.push(pose);
     }

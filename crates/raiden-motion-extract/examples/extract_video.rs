@@ -269,13 +269,14 @@ fn main() {
                 non_finite, reverse_elbows, reverse_knees
             );
             println!(
-                "COMPLETED elapsed_ms={} accelerator={} status={} extracted_frames={} pose_frames={} missing_frames={} avg_conf={:.4} avg_required_conf={:.4} primary_joint={} cycle_seconds={:.4} keyframes={} max_hip_drop={:.5} loop_seam_deg={:.5} clamped_elbows={} clamped_knees={} filter_coverage={:.4} interpolated_samples={}",
+                "COMPLETED elapsed_ms={} accelerator={} status={} extracted_frames={} pose_frames={} missing_frames={} poses_with_toes={} avg_conf={:.4} avg_required_conf={:.4} primary_joint={} cycle_seconds={:.4} keyframes={} max_hip_drop={:.5} loop_seam_deg={:.5} clamped_elbows={} clamped_knees={} clamped_ankles={} filter_coverage={:.4} interpolated_samples={}",
                 elapsed.as_millis(),
                 stats.acceleration.badge_zh(),
                 stats.acceleration.message_zh,
                 stats.extracted_frames,
                 stats.pose_frames,
                 stats.missing_frames,
+                stats.poses_with_toes,
                 stats.average_confidence,
                 stats.average_required_confidence,
                 stats.primary_joint,
@@ -285,6 +286,7 @@ fn main() {
                 stats.loop_seam_angle_degrees,
                 stats.clamped_elbows,
                 stats.clamped_knees,
+                stats.clamped_ankles,
                 stats.filter_coverage,
                 stats.interpolated_samples
             );

@@ -4,7 +4,7 @@ use raiden_motion::geometry::{
     absolute_rotations, core_index, is_valid_rotation, rotation_angle_between, slerp,
 };
 use raiden_motion::pose3d::{KEYPOINT_COUNT, Pose3dFrame, coco};
-use raiden_motion::solver::{SolverConfig, solve_sequence};
+use raiden_motion::solver::{NEUTRAL_ANKLE_TO_TOE_PITCH_RAD, SolverConfig, solve_sequence};
 
 const HIPS_Y: f32 = 0.88;
 const SHOULDER_HALF: f32 = 0.18;
@@ -69,10 +69,13 @@ fn standing_frame(timestamp: f64, head_relative: Quat) -> Pose3dFrame {
         positions[slot] = head_origin + head_relative * local;
     }
     let confidences = [1.0_f32; KEYPOINT_COUNT];
-    Pose3dFrame::from_coco17(timestamp, positions, confidences).with_toes(
-        left_ankle + Vec3::new(0.0, 0.0, 0.14),
-        right_ankle + Vec3::new(0.0, 0.0, 0.14),
-    )
+    let rest_foot = Vec3::new(
+        0.0,
+        -NEUTRAL_ANKLE_TO_TOE_PITCH_RAD.sin(),
+        NEUTRAL_ANKLE_TO_TOE_PITCH_RAD.cos(),
+    ) * 0.14;
+    Pose3dFrame::from_coco17(timestamp, positions, confidences)
+        .with_toes(left_ankle + rest_foot, right_ankle + rest_foot)
 }
 
 fn sequence_of(frames: Vec<Pose3dFrame>) -> raiden_motion::Pose3dSequence {
