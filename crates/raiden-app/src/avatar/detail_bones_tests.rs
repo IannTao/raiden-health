@@ -186,6 +186,405 @@ fn rotation_angle(rotation: Quat) -> f32 {
     2.0 * w.acos()
 }
 
+struct RestTrack;
+
+impl PoseTrack for RestTrack {
+    fn sample(&self, _elapsed: f32) -> CanonicalPose {
+        CanonicalPose::rest()
+    }
+}
+
+/// Minimal MMD-named skeleton whose ankle-to-toe rest vector pitches down by
+/// 45.7° (like a high-heeled shoe) while the shoe sole geometry stays flat.
+struct HighHeelFixture {
+    world: World,
+    by_name: HashMap<String, Entity>,
+    rig: AvatarRig,
+}
+
+const HEEL_PITCH_DEGREES: f32 = 45.7;
+const HEEL_FOOT_LENGTH: f32 = 0.14;
+
+#[allow(
+    clippy::too_many_arguments,
+    reason = "test fixture builder mirrors the glTF node TRS fields"
+)]
+fn spawn_heel_bone(
+    world: &mut World,
+    entities: &mut HashMap<BoneRole, Entity>,
+    by_name: &mut HashMap<String, Entity>,
+    role: BoneRole,
+    name: &str,
+    parent: Entity,
+    translation: Vec3,
+    rotation: Quat,
+) -> Entity {
+    let entity = world
+        .spawn((
+            Name::new(name.to_string()),
+            Transform {
+                translation,
+                rotation,
+                scale: Vec3::ONE,
+            },
+            ChildOf(parent),
+        ))
+        .id();
+    entities.insert(role, entity);
+    by_name.insert(name.to_string(), entity);
+    entity
+}
+
+impl HighHeelFixture {
+    fn new() -> Self {
+        let roles = [
+            (BoneRole::Hips, "腰"),
+            (BoneRole::Spine, "上半身"),
+            (BoneRole::Chest, "上半身2"),
+            (BoneRole::Neck, "首"),
+            (BoneRole::Head, "頭"),
+            (BoneRole::LeftUpperArm, "腕.L"),
+            (BoneRole::LeftForeArm, "ひじ.L"),
+            (BoneRole::LeftHand, "手首.L"),
+            (BoneRole::RightUpperArm, "腕.R"),
+            (BoneRole::RightForeArm, "ひじ.R"),
+            (BoneRole::RightHand, "手首.R"),
+            (BoneRole::LeftThigh, "足D.L"),
+            (BoneRole::LeftShin, "ひざD.L"),
+            (BoneRole::LeftFoot, "足首D.L"),
+            (BoneRole::LeftToe, "足先EX.L"),
+            (BoneRole::RightThigh, "足D.R"),
+            (BoneRole::RightShin, "ひざD.R"),
+            (BoneRole::RightFoot, "足首D.R"),
+            (BoneRole::RightToe, "足先EX.R"),
+        ];
+        let mut skeleton = raiden_avatar::SkeletonProfile::default();
+        for (role, name) in roles {
+            skeleton.insert(role, name);
+        }
+
+        let heel_pitch = Quat::from_rotation_x(HEEL_PITCH_DEGREES.to_radians());
+        let mut world = World::new();
+        let root = world
+            .spawn((Name::new("Armature"), Transform::default()))
+            .id();
+        let mut entities: HashMap<BoneRole, Entity> = HashMap::new();
+        let mut by_name = HashMap::new();
+
+        let hips = spawn_heel_bone(
+            &mut world,
+            &mut entities,
+            &mut by_name,
+            BoneRole::Hips,
+            "腰",
+            root,
+            Vec3::new(0.0, 1.0, 0.0),
+            Quat::IDENTITY,
+        );
+        let spine = spawn_heel_bone(
+            &mut world,
+            &mut entities,
+            &mut by_name,
+            BoneRole::Spine,
+            "上半身",
+            hips,
+            Vec3::new(0.0, 0.12, 0.0),
+            Quat::IDENTITY,
+        );
+        let chest = spawn_heel_bone(
+            &mut world,
+            &mut entities,
+            &mut by_name,
+            BoneRole::Chest,
+            "上半身2",
+            spine,
+            Vec3::new(0.0, 0.16, 0.0),
+            Quat::IDENTITY,
+        );
+        let neck = spawn_heel_bone(
+            &mut world,
+            &mut entities,
+            &mut by_name,
+            BoneRole::Neck,
+            "首",
+            chest,
+            Vec3::new(0.0, 0.10, 0.0),
+            Quat::IDENTITY,
+        );
+        spawn_heel_bone(
+            &mut world,
+            &mut entities,
+            &mut by_name,
+            BoneRole::Head,
+            "頭",
+            neck,
+            Vec3::new(0.0, 0.08, 0.0),
+            Quat::IDENTITY,
+        );
+
+        for (sign, upper_name, fore_name, hand_name, upper_role, fore_role, hand_role) in [
+            (
+                1.0_f32,
+                "腕.L",
+                "ひじ.L",
+                "手首.L",
+                BoneRole::LeftUpperArm,
+                BoneRole::LeftForeArm,
+                BoneRole::LeftHand,
+            ),
+            (
+                -1.0_f32,
+                "腕.R",
+                "ひじ.R",
+                "手首.R",
+                BoneRole::RightUpperArm,
+                BoneRole::RightForeArm,
+                BoneRole::RightHand,
+            ),
+        ] {
+            let upper = spawn_heel_bone(
+                &mut world,
+                &mut entities,
+                &mut by_name,
+                upper_role,
+                upper_name,
+                chest,
+                Vec3::new(sign * 0.18, 0.08, 0.0),
+                Quat::IDENTITY,
+            );
+            let forearm = spawn_heel_bone(
+                &mut world,
+                &mut entities,
+                &mut by_name,
+                fore_role,
+                fore_name,
+                upper,
+                Vec3::new(0.0, -0.28, 0.0),
+                Quat::IDENTITY,
+            );
+            spawn_heel_bone(
+                &mut world,
+                &mut entities,
+                &mut by_name,
+                hand_role,
+                hand_name,
+                forearm,
+                Vec3::new(0.0, -0.25, 0.0),
+                Quat::IDENTITY,
+            );
+        }
+
+        for (
+            sign,
+            thigh_name,
+            shin_name,
+            foot_name,
+            toe_name,
+            thigh_role,
+            shin_role,
+            foot_role,
+            toe_role,
+        ) in [
+            (
+                1.0_f32,
+                "足D.L",
+                "ひざD.L",
+                "足首D.L",
+                "足先EX.L",
+                BoneRole::LeftThigh,
+                BoneRole::LeftShin,
+                BoneRole::LeftFoot,
+                BoneRole::LeftToe,
+            ),
+            (
+                -1.0_f32,
+                "足D.R",
+                "ひざD.R",
+                "足首D.R",
+                "足先EX.R",
+                BoneRole::RightThigh,
+                BoneRole::RightShin,
+                BoneRole::RightFoot,
+                BoneRole::RightToe,
+            ),
+        ] {
+            let thigh = spawn_heel_bone(
+                &mut world,
+                &mut entities,
+                &mut by_name,
+                thigh_role,
+                thigh_name,
+                hips,
+                Vec3::new(sign * 0.10, -0.06, 0.0),
+                Quat::IDENTITY,
+            );
+            let shin = spawn_heel_bone(
+                &mut world,
+                &mut entities,
+                &mut by_name,
+                shin_role,
+                shin_name,
+                thigh,
+                Vec3::new(0.0, -0.40, 0.0),
+                Quat::IDENTITY,
+            );
+            let foot = spawn_heel_bone(
+                &mut world,
+                &mut entities,
+                &mut by_name,
+                foot_role,
+                foot_name,
+                shin,
+                Vec3::new(0.0, -0.40, 0.0),
+                heel_pitch,
+            );
+            // The bone tip sits along the pitched foot axis; its rest world
+            // rotation is horizontal like the flat shoe tip.
+            spawn_heel_bone(
+                &mut world,
+                &mut entities,
+                &mut by_name,
+                toe_role,
+                toe_name,
+                foot,
+                Vec3::new(0.0, 0.0, HEEL_FOOT_LENGTH),
+                heel_pitch.inverse(),
+            );
+        }
+
+        let mut rig = AvatarRig::default();
+        {
+            let mut state = SystemState::<
+                Query<(Entity, Option<&Name>, &Transform, Option<&ChildOf>)>,
+            >::new(&mut world);
+            let query = state.get(&world).expect("bind query");
+            assert_eq!(rig.bind(&skeleton, &[], &query), 19);
+            assert!(rig.is_complete());
+        }
+        Self {
+            world,
+            by_name,
+            rig,
+        }
+    }
+
+    fn animate(&mut self, track: &dyn PoseTrack, elapsed: f32) {
+        let mut state = SystemState::<Query<&mut Transform>>::new(&mut self.world);
+        let mut transforms = state.get_mut(&mut self.world).expect("transform query");
+        self.rig
+            .animate_track(track, elapsed, 1.0 / 60.0, false, &mut transforms);
+    }
+
+    fn world_rotation(&mut self, name: &str) -> Quat {
+        let target = self.by_name[name];
+        let mut state =
+            SystemState::<Query<(Entity, &Transform, Option<&ChildOf>)>>::new(&mut self.world);
+        let query = state.get(&self.world).expect("world query");
+        let mut locals: HashMap<Entity, (Quat, Option<Entity>)> = HashMap::new();
+        for (entity, transform, parent) in query.iter() {
+            locals.insert(
+                entity,
+                (transform.rotation, parent.map(|parent| parent.parent())),
+            );
+        }
+        fn accumulate(entity: Entity, locals: &HashMap<Entity, (Quat, Option<Entity>)>) -> Quat {
+            let (rotation, parent) = locals[&entity];
+            match parent {
+                Some(parent) => accumulate(parent, locals) * rotation,
+                None => rotation,
+            }
+        }
+        accumulate(target, &locals).normalize()
+    }
+}
+
+fn pitch_from_horizontal_degrees(vector: Vec3) -> f32 {
+    let horizontal = (vector.x * vector.x + vector.z * vector.z).sqrt();
+    (-vector.y).atan2(horizontal).to_degrees()
+}
+
+#[test]
+fn high_heel_rest_pose_keeps_the_shoe_sole_flat() {
+    let mut fixture = HighHeelFixture::new();
+    let foot_rest = fixture.world_rotation("足首D.L");
+    let toe_rest = fixture.world_rotation("足先EX.L");
+    // Sanity: rest ankle-to-toe vector slopes down by the modelled 45.7°.
+    let foot_tip_rest = foot_rest * Vec3::Z;
+    assert!(
+        (pitch_from_horizontal_degrees(foot_tip_rest) - HEEL_PITCH_DEGREES).abs() < 0.5,
+        "rest foot pitch should be {HEEL_PITCH_DEGREES}°, got {}",
+        pitch_from_horizontal_degrees(foot_tip_rest)
+    );
+
+    // Shoe sole forward axis expressed in each bone's own rest frame.
+    let foot_sole_local = foot_rest.inverse() * Vec3::Z;
+    let toe_sole_local = toe_rest.inverse() * Vec3::Z;
+    fixture.animate(&RestTrack, 0.0);
+
+    for (name, rest, sole_local) in [
+        ("足首D.L", foot_rest, foot_sole_local),
+        ("足首D.R", foot_rest, foot_sole_local),
+        ("足先EX.L", toe_rest, toe_sole_local),
+        ("足先EX.R", toe_rest, toe_sole_local),
+    ] {
+        let animated = fixture.world_rotation(name);
+        let angular_error = (animated.angle_between(rest)).to_degrees();
+        assert!(
+            angular_error < 2.0,
+            "{name} must preserve its rest pose under canonical identity, got {angular_error:.2}°"
+        );
+        let sole_pitch = pitch_from_horizontal_degrees(animated * sole_local);
+        assert!(
+            sole_pitch.abs() < 2.0,
+            "{name} shoe sole must stay horizontal on the ground, got {sole_pitch:.2}°"
+        );
+    }
+}
+
+#[test]
+fn high_heel_reverse_lunge_lifts_rear_heel_and_bends_toe_dorsally() {
+    let mut fixture = HighHeelFixture::new();
+    let rest_foot = fixture.world_rotation("足首D.R");
+    let rest_toe = fixture.world_rotation("足先EX.R");
+    let rest_relative = rest_foot.inverse() * rest_toe;
+
+    let lunge = ProceduralPoseTrack::new(ExerciseId::ReverseLunge);
+    fixture.animate(&lunge, lunge.cycle_seconds() * 0.5);
+    let peak_foot = fixture.world_rotation("足首D.R");
+    let peak_toe = fixture.world_rotation("足先EX.R");
+
+    // Rear heel lifts: the ankle rotates the rest foot further toe-down.
+    let foot_delta = rest_foot.inverse() * peak_foot;
+    let foot_axis = foot_delta.to_scaled_axis();
+    assert!(
+        foot_axis.x > 0.15,
+        "rear high-heel foot should plantarflex (heel lift), got delta {foot_axis}"
+    );
+
+    // Rear toe counter-bends dorsally relative to the foot instead of folding
+    // the wrong way.
+    let peak_relative = peak_foot.inverse() * peak_toe;
+    let toe_bend = peak_relative * rest_relative.inverse();
+    let toe_axis = toe_bend.to_scaled_axis();
+    assert!(
+        toe_axis.x < -0.2,
+        "rear toe should counter-bend dorsally, got {toe_axis}"
+    );
+    assert!(
+        toe_bend.angle_between(Quat::IDENTITY).to_degrees() < 25.0,
+        "toe counter-bend stays anatomically plausible"
+    );
+
+    // The toe tip stays close to its rest horizontal orientation while the
+    // heel lifts, so the forefoot does not point into the floor.
+    let toe_world_error = peak_toe.angle_between(rest_toe).to_degrees();
+    let foot_world_error = peak_foot.angle_between(rest_foot).to_degrees();
+    assert!(
+        toe_world_error < 10.0 && toe_world_error + 8.0 < foot_world_error,
+        "toe error {toe_world_error:.1}° should stay much smaller than heel/foot error {foot_world_error:.1}°"
+    );
+}
+
 #[test]
 fn grip_switching_drives_every_finger_node_without_reverse_bend() {
     let path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))

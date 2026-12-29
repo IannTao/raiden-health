@@ -11,6 +11,7 @@ use raiden_motion::geometry::{
 };
 use raiden_motion::pose3d::{KEYPOINT_COUNT, Pose3dFrame, Pose3dSequence, coco, h36m};
 use raiden_motion::segment::CycleSelection;
+use raiden_motion::solver::NEUTRAL_ANKLE_TO_TOE_PITCH_RAD;
 use raiden_motion::{CropRange, MotionOptions, build_motion_clip};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -241,14 +242,17 @@ fn forward_kinematics(pose: &SyntheticPose, timestamp: f64) -> Pose3dFrame {
         left_hip + abs[core_index(BoneRole::LeftThigh)] * Vec3::new(0.0, -THIGH_LENGTH, 0.0);
     let left_ankle =
         left_knee + abs[core_index(BoneRole::LeftShin)] * Vec3::new(0.0, -SHIN_LENGTH, 0.0);
-    let left_toe =
-        left_ankle + abs[core_index(BoneRole::LeftFoot)] * Vec3::new(0.0, 0.0, FOOT_LENGTH);
+    let rest_foot = Vec3::new(
+        0.0,
+        -NEUTRAL_ANKLE_TO_TOE_PITCH_RAD.sin(),
+        NEUTRAL_ANKLE_TO_TOE_PITCH_RAD.cos(),
+    ) * FOOT_LENGTH;
+    let left_toe = left_ankle + abs[core_index(BoneRole::LeftFoot)] * rest_foot;
     let right_knee =
         right_hip + abs[core_index(BoneRole::RightThigh)] * Vec3::new(0.0, -THIGH_LENGTH, 0.0);
     let right_ankle =
         right_knee + abs[core_index(BoneRole::RightShin)] * Vec3::new(0.0, -SHIN_LENGTH, 0.0);
-    let right_toe =
-        right_ankle + abs[core_index(BoneRole::RightFoot)] * Vec3::new(0.0, 0.0, FOOT_LENGTH);
+    let right_toe = right_ankle + abs[core_index(BoneRole::RightFoot)] * rest_foot;
 
     let mut positions = [head_point; KEYPOINT_COUNT];
     positions[coco::NOSE] = head_point;

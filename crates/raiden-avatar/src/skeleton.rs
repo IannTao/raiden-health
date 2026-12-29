@@ -676,6 +676,13 @@ fn mmd_side_role(side: Side, rest: &str) -> Option<(BoneRole, u8)> {
         "足首d" => (BoneRole::LeftFoot, BoneRole::RightFoot, 3),
         "つま先" => (BoneRole::LeftToe, BoneRole::RightToe, 2),
         "つま先d" => (BoneRole::LeftToe, BoneRole::RightToe, 3),
+        // Some MMD conversions expose the weighted shoe-tip/foot-tip deform
+        // bone as `足先EX` (or `足先`) instead of `つま先`. `EX` is the deform
+        // bone that carries toe skin weights, so it outranks the zero-weight
+        // `つま先` FK control bone.
+        "足先" => (BoneRole::LeftToe, BoneRole::RightToe, 2),
+        "足先d" => (BoneRole::LeftToe, BoneRole::RightToe, 3),
+        "足先ex" => (BoneRole::LeftToe, BoneRole::RightToe, 3),
         _ => return None,
     };
     Some((if left { left_role } else { right_role }, priority))
@@ -1084,6 +1091,33 @@ mod tests {
         assert!(deform_toe.priority > control_toe.priority);
         assert_eq!(classify_bone("つま先ＩＫ.L"), None);
         assert_eq!(classify_bone("親指1補助.L"), None);
+    }
+
+    #[test]
+    fn recognises_mmd_foot_tip_ex_aliases_and_ignores_helpers() {
+        assert_eq!(classify_bone("足先EX.L"), Some(BoneRole::LeftToe));
+        assert_eq!(classify_bone("足先EX.R"), Some(BoneRole::RightToe));
+        assert_eq!(classify_bone("足先.L"), Some(BoneRole::LeftToe));
+        assert_eq!(classify_bone("足先.R"), Some(BoneRole::RightToe));
+        assert_eq!(classify_bone("足先D.L"), Some(BoneRole::LeftToe));
+        assert_eq!(classify_bone("足先Ｄ.Ｒ"), Some(BoneRole::RightToe));
+
+        for helper in [
+            "_shadow_足先EX.L",
+            "_dummy_足先EX.R",
+            "_shadow_足先.L",
+            "足先EX補助.L",
+            "足先EX補助.R",
+            "つま先ＩＫ.L",
+        ] {
+            assert_eq!(classify_bone(helper), None, "{helper} must be ignored");
+        }
+
+        let control_fk = classify_bone_match("つま先.L").expect("control toe");
+        let foot_tip = classify_bone_match("足先EX.L").expect("weighted foot tip");
+        assert_eq!(control_fk.role, BoneRole::LeftToe);
+        assert_eq!(foot_tip.role, BoneRole::LeftToe);
+        assert!(foot_tip.priority > control_fk.priority);
     }
 
     #[test]

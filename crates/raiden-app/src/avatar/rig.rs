@@ -445,7 +445,9 @@ impl AvatarRig {
         // World-space rotation delta from the actual rest pose to the canonical
         // target. `alignment` maps the canonical rest direction to the actual
         // rest direction, so multiplying by its inverse cancels the rest pose
-        // (including T/A-pose and arbitrary local bone roll).
+        // (including T/A-pose and arbitrary local bone roll). Feet/toes use
+        // identity alignment, so their canonical rotation is a pure delta from
+        // the model's natural standing pose.
         let mut world_delta = [Quat::IDENTITY; ROLE_COUNT];
         for (role, state) in &self.bones {
             let canonical = absolute[role_index(*role)];
@@ -511,8 +513,8 @@ impl AvatarRig {
 }
 
 /// Child roles used to infer a bone's actual rest direction from joint world
-/// positions. Terminal roles (hand, head, foot) inherit their parent's
-/// alignment instead.
+/// positions. Terminal roles (hand, head) inherit their parent's alignment
+/// instead; feet and toes stay anchored to their own rest pose alignment.
 fn segment_child_candidates(role: BoneRole) -> &'static [BoneRole] {
     match role {
         BoneRole::Hips => &[
@@ -593,6 +595,20 @@ fn compute_alignment(
     world: &mut RestWorld<'_>,
     alignments: &BTreeMap<BoneRole, Quat>,
 ) -> Quat {
+    // Feet and toes are anchored to the model's own standing rest pose instead
+    // of being re-aligned to a horizontal canonical `+Z`. High-heeled models
+    // have an ankle-to-toe rest vector that slopes down steeply (e.g. -45.7°)
+    // while the shoe sole is already flat on the ground; forcing that vector to
+    // horizontal would rigidly twist the whole shoe upward. With identity
+    // alignment, canonical identity preserves the rest foot (`target =
+    // rest_world`), and canonical foot pitch applies only the incremental
+    // ankle rotation relative to the standing stance.
+    if matches!(
+        role,
+        BoneRole::LeftFoot | BoneRole::RightFoot | BoneRole::LeftToe | BoneRole::RightToe
+    ) {
+        return Quat::IDENTITY;
+    }
     let canonical = canonical_direction(role).vector();
     let origin = world.position(entity);
     for &child_role in segment_child_candidates(role) {
