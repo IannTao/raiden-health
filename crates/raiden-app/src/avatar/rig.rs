@@ -23,7 +23,7 @@ use raiden_exercise::ExerciseId;
 
 use crate::avatar::pose::{
     CanonicalPose, PoseTrack, ProceduralPoseTrack, ROLE_COUNT, canonical_direction,
-    canonical_parent, normalize_or_identity, role_index,
+    canonical_parent, finger_flexion_angles, normalize_or_identity, role_index,
 };
 use crate::avatar::springbone::{CoreBoneRest, SpringBoneRuntime};
 
@@ -43,6 +43,12 @@ struct BoneState {
     /// Nearest ancestor that is also one of the bound roles (through any
     /// unanimated intermediate nodes such as MMD `腕捩`/`手捩` twist bones).
     nearest_bound_ancestor: Option<BoneRole>,
+    /// Palm-ward flexion axis for a finger phalanx, expressed in this bone's
+    /// rest local frame. Zero for non-finger roles.
+    finger_flex_axis: Vec3,
+    /// Palm normal (thumb opposition axis) in this bone's rest local frame.
+    /// Zero for non-finger roles.
+    finger_opposition_axis: Vec3,
 }
 
 /// Where the procedural hip drop is applied.
@@ -246,6 +252,8 @@ impl AvatarRig {
                     alignment: Quat::IDENTITY,
                     parent_world_rotation: Quat::IDENTITY,
                     nearest_bound_ancestor: None,
+                    finger_flex_axis: Vec3::ZERO,
+                    finger_opposition_axis: Vec3::ZERO,
                 },
             );
             bound += 1;
@@ -334,16 +342,25 @@ impl AvatarRig {
             alignments.insert(role, normalize_or_identity(alignment));
         }
 
+        // Fingers are not aligned to a shared canonical vector: doing so would
+        // collapse each hand's natural fan and thumb spread. Instead derive the
+        // actual palm normal from the rest geometry and let each phalanx flex
+        // around its own rest-pose flexion axis.
+        let left_palm = compute_palm_normal(true, &role_entities, &mut world)
+            .unwrap_or_else(|| fallback_palm_normal(BoneRole::LeftHand, &alignments));
+        let right_palm = compute_palm_normal(false, &role_entities, &mut world)
+            .unwrap_or_else(|| fallback_palm_normal(BoneRole::RightHand, &alignments));
+
         for (role, state) in self.bones.iter_mut() {
             let entity = state.entity;
-            let rest_world_rotation = world.rotation(entity);
+            let rest_world_rotation = normalize_or_identity(world.rotation(entity));
             let parent_entity = parents.get(&entity).copied();
             let parent_world_rotation = parent_entity
                 .map(|parent| world.rotation(parent))
                 .unwrap_or(Quat::IDENTITY);
             let nearest_bound_ancestor = parent_entity
                 .and_then(|parent| nearest_bound_ancestor(parent, parents, &bound_entities));
-            state.rest_world_rotation = normalize_or_identity(rest_world_rotation);
+            state.rest_world_rotation = rest_world_rotation;
             state.alignment = alignments
                 .get(role)
                 .copied()
@@ -351,6 +368,21 @@ impl AvatarRig {
                 .unwrap_or(Quat::IDENTITY);
             state.parent_world_rotation = normalize_or_identity(parent_world_rotation);
             state.nearest_bound_ancestor = nearest_bound_ancestor;
+            if role.is_finger() {
+                let palm_normal = if role.is_left_finger() {
+                    left_palm
+                } else {
+                    right_palm
+                };
+                let flex_world =
+                    finger_flex_axis_world(*role, &role_entities, &mut world, palm_normal);
+                let inverse_rest = rest_world_rotation.inverse();
+                state.finger_flex_axis = normalize_or_zero(inverse_rest * flex_world);
+                state.finger_opposition_axis = normalize_or_zero(inverse_rest * palm_normal);
+            } else {
+                state.finger_flex_axis = Vec3::ZERO;
+                state.finger_opposition_axis = Vec3::ZERO;
+            }
         }
     }
 
@@ -433,6 +465,28 @@ impl AvatarRig {
             };
             transform.translation = state.translation;
 
+            if role.is_finger() {
+                // Preserve the skeleton's own rest local rotation (finger fan,
+                // thumb spread and bone roll) and apply the grip as an
+                // incremental bend around the rest-pose anatomical axes.
+                let (bend, opposition) =
+                    finger_flexion_angles(*role, pose.left_grip, pose.right_grip);
+                let flex = if bend.abs() > 1e-8 && state.finger_flex_axis.length_squared() > 1e-8 {
+                    Quat::from_axis_angle(state.finger_flex_axis, bend)
+                } else {
+                    Quat::IDENTITY
+                };
+                let delta = if opposition.abs() > 1e-8
+                    && state.finger_opposition_axis.length_squared() > 1e-8
+                {
+                    Quat::from_axis_angle(state.finger_opposition_axis, opposition) * flex
+                } else {
+                    flex
+                };
+                transform.rotation = normalize_or_identity(state.rotation * delta);
+                continue;
+            }
+
             let parent_target_world = match state.nearest_bound_ancestor {
                 Some(parent_role) => normalize_or_identity(
                     world_delta[role_index(parent_role)]
@@ -473,7 +527,12 @@ fn segment_child_candidates(role: BoneRole) -> &'static [BoneRole] {
         BoneRole::LeftShoulder => &[BoneRole::LeftUpperArm],
         BoneRole::LeftUpperArm => &[BoneRole::LeftForeArm],
         BoneRole::LeftForeArm => &[BoneRole::LeftHand],
-        BoneRole::LeftHand => &[BoneRole::LeftThumb1, BoneRole::LeftIndex1],
+        BoneRole::LeftHand => &[
+            BoneRole::LeftMiddle1,
+            BoneRole::LeftIndex1,
+            BoneRole::LeftRing1,
+            BoneRole::LeftPinky1,
+        ],
         BoneRole::LeftThumb1 => &[BoneRole::LeftThumb2],
         BoneRole::LeftThumb2 => &[BoneRole::LeftThumb3],
         BoneRole::LeftIndex1 => &[BoneRole::LeftIndex2],
@@ -487,7 +546,12 @@ fn segment_child_candidates(role: BoneRole) -> &'static [BoneRole] {
         BoneRole::RightShoulder => &[BoneRole::RightUpperArm],
         BoneRole::RightUpperArm => &[BoneRole::RightForeArm],
         BoneRole::RightForeArm => &[BoneRole::RightHand],
-        BoneRole::RightHand => &[BoneRole::RightThumb1, BoneRole::RightIndex1],
+        BoneRole::RightHand => &[
+            BoneRole::RightMiddle1,
+            BoneRole::RightIndex1,
+            BoneRole::RightRing1,
+            BoneRole::RightPinky1,
+        ],
         BoneRole::RightThumb1 => &[BoneRole::RightThumb2],
         BoneRole::RightThumb2 => &[BoneRole::RightThumb3],
         BoneRole::RightIndex1 => &[BoneRole::RightIndex2],
@@ -551,6 +615,155 @@ fn compute_alignment(
         parent = canonical_parent(parent_role);
     }
     Quat::IDENTITY
+}
+
+fn normalize_or_zero(vector: Vec3) -> Vec3 {
+    if vector.is_finite() && vector.length_squared() > 1e-10 {
+        vector.normalize()
+    } else {
+        Vec3::ZERO
+    }
+}
+
+/// Rest-pose palm normal for one hand derived from the wrist and finger roots.
+///
+/// The distal axis runs from the wrist to the middle finger root (falling back
+/// to any other non-thumb root) and the radial axis from the index root to the
+/// pinky root. Their cross product is the palm normal; handedness selects the
+/// palm-ward sign so both hands curl toward the palm rather than the back of
+/// the hand. Returns `None` when the geometry is missing or degenerate.
+fn compute_palm_normal(
+    left: bool,
+    role_entities: &BTreeMap<BoneRole, Entity>,
+    world: &mut RestWorld<'_>,
+) -> Option<Vec3> {
+    let hand_role = if left {
+        BoneRole::LeftHand
+    } else {
+        BoneRole::RightHand
+    };
+    let hand_entity = *role_entities.get(&hand_role)?;
+    let wrist = world.position(hand_entity);
+
+    let roots = if left {
+        [
+            BoneRole::LeftMiddle1,
+            BoneRole::LeftIndex1,
+            BoneRole::LeftRing1,
+            BoneRole::LeftPinky1,
+        ]
+    } else {
+        [
+            BoneRole::RightMiddle1,
+            BoneRole::RightIndex1,
+            BoneRole::RightRing1,
+            BoneRole::RightPinky1,
+        ]
+    };
+    let mut distal = None;
+    for root in roots {
+        if let Some(&entity) = role_entities.get(&root) {
+            let delta = world.position(entity) - wrist;
+            if delta.length_squared() > 1e-8 {
+                distal = Some(delta);
+                break;
+            }
+        }
+    }
+    let distal = distal?;
+
+    let radial_order = if left {
+        [
+            BoneRole::LeftIndex1,
+            BoneRole::LeftMiddle1,
+            BoneRole::LeftRing1,
+            BoneRole::LeftPinky1,
+        ]
+    } else {
+        [
+            BoneRole::RightIndex1,
+            BoneRole::RightMiddle1,
+            BoneRole::RightRing1,
+            BoneRole::RightPinky1,
+        ]
+    };
+    let mut radial_first = None;
+    let mut radial_last = None;
+    for root in radial_order {
+        if let Some(&entity) = role_entities.get(&root) {
+            let position = world.position(entity);
+            if radial_first.is_none() {
+                radial_first = Some(position);
+            }
+            radial_last = Some(position);
+        }
+    }
+    let radial = radial_first? - radial_last?;
+    let normal = distal.cross(radial);
+    if normal.length_squared() <= 1e-10 {
+        return None;
+    }
+    let normal = normal.normalize();
+    Some(if left { normal } else { -normal })
+}
+
+/// Fallback palm normal when finger geometry is unavailable: the hand's own
+/// alignment maps canonical palm `+Z` into the actual rest frame.
+fn fallback_palm_normal(hand_role: BoneRole, alignments: &BTreeMap<BoneRole, Quat>) -> Vec3 {
+    let alignment = alignments
+        .get(&hand_role)
+        .copied()
+        .map(normalize_or_identity)
+        .unwrap_or(Quat::IDENTITY);
+    normalize_or_zero(alignment * Vec3::Z)
+}
+
+/// Rest-pose world direction of a finger phalanx. Terminal phalanges inherit
+/// the direction of the parent joint segment.
+fn finger_rest_direction(
+    role: BoneRole,
+    role_entities: &BTreeMap<BoneRole, Entity>,
+    world: &mut RestWorld<'_>,
+) -> Option<Vec3> {
+    let &entity = role_entities.get(&role)?;
+    let origin = world.position(entity);
+    for &child_role in segment_child_candidates(role) {
+        let Some(&child_entity) = role_entities.get(&child_role) else {
+            continue;
+        };
+        if child_entity == entity {
+            continue;
+        }
+        let delta = world.position(child_entity) - origin;
+        if delta.length_squared() > 1e-8 {
+            return Some(delta.normalize());
+        }
+    }
+    let parent_role = canonical_parent(role)?;
+    let &parent_entity = role_entities.get(&parent_role)?;
+    if parent_entity == entity {
+        return None;
+    }
+    let delta = origin - world.position(parent_entity);
+    (delta.length_squared() > 1e-8).then(|| delta.normalize())
+}
+
+/// World-space flexion axis of one finger joint in the rest pose. Rotating the
+/// finger direction around `direction × palm_normal` by a positive angle moves
+/// it toward the palm normal.
+fn finger_flex_axis_world(
+    role: BoneRole,
+    role_entities: &BTreeMap<BoneRole, Entity>,
+    world: &mut RestWorld<'_>,
+    palm_normal: Vec3,
+) -> Vec3 {
+    let direction = finger_rest_direction(role, role_entities, world).unwrap_or(Vec3::NEG_Y);
+    let axis = direction.cross(palm_normal);
+    if axis.length_squared() > 1e-8 {
+        axis.normalize()
+    } else {
+        Vec3::NEG_X
+    }
 }
 
 /// Shortest-arc rotation taking unit vector `from` onto unit vector `to`.
@@ -704,6 +917,8 @@ mod tests {
             alignment: Quat::IDENTITY,
             parent_world_rotation: Quat::IDENTITY,
             nearest_bound_ancestor: None,
+            finger_flex_axis: Vec3::ZERO,
+            finger_opposition_axis: Vec3::ZERO,
         }
     }
 
